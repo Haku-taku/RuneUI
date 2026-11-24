@@ -17,7 +17,7 @@ fn routed(text: &str, caret_x: Option<f32>) -> Tree {
         caret_in_text: caret_x.map(|x| (FIELD.with("input"), x)),
         ..Routing::default()
     });
-    let mut cx = ui_widgets::Cx::new(&mut core, ui_style::Env::root());
+    let mut cx = ui_widgets::Cx::new(&mut core, ui_core::Env::root());
     let widget = Md3TextField::new_with(
         Md3Options::default(),
         TextFieldParams::new(FIELD, TextFieldVariant::Filled, WIDTH).text(text),

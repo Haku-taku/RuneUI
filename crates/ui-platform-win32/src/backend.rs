@@ -109,6 +109,28 @@ impl Default for Win32Backend {
 }
 
 impl Backend for Win32Backend {
+    fn capabilities(&self) -> ui_platform::app::Capabilities {
+        ui_platform::app::Capabilities {
+            popup: true,
+            panel_window: true,
+            dialog: true,
+            layer: true,
+            tray: true,
+            hotkeys: true,
+            shell_menu: true,
+            chooser: true,
+            thumbnails: true,
+            file_icons: true,
+            listings: true,
+            file_operations: true,
+            searches: true,
+            watches: true,
+            volumes: true,
+            reduced_motion: None,
+            refresh_hz: None,
+        }
+    }
+
     fn open(
         &mut self,
         spec: SurfaceSpec,
@@ -118,7 +140,7 @@ impl Backend for Win32Backend {
             SessionOptions {
                 surface: spec,
                 uncapped: options.uncapped,
-                cpu_presenter: false,
+                cpu_presenter: options.cpu_presenter,
             },
             Rc::clone(&self.paces),
             Arc::clone(&self.menu_owner),
@@ -237,6 +259,16 @@ impl Backend for Win32Backend {
 
     fn places(&mut self) -> Vec<Place> {
         crate::shell::places()
+    }
+
+    /// The registry's app colour scheme; the host polls it and wakes the windows, so a
+    /// scheme change reaches an idle one.
+    fn theme_watcher(&mut self) -> Option<Box<dyn ui_platform::theme::ThemeWatcher>> {
+        Some(Box::new(crate::theme::Win32ThemeWatcher::new()))
+    }
+
+    fn reduced_motion(&self) -> Option<bool> {
+        crate::session::client_area_animations()
     }
 
     fn devices(&mut self) -> Vec<Device> {

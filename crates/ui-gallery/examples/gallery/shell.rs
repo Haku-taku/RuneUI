@@ -6,11 +6,12 @@ pub(crate) use ui_core::draw::{Acrylic, BackdropMaterial, GradientAxis};
 pub(crate) use ui_core::geom::{Color, Corners, Insets, Point, Rect};
 pub(crate) use ui_core::layout::{AxisSize, Grow, SizeClass};
 pub(crate) use ui_core::tree::ImageFit;
-pub(crate) use ui_core::{Decl, Id, ModalTarget, NodeKind, Weight};
+pub(crate) use ui_core::{Decl, Id, ModalTarget, MotionPreference, NodeKind, Weight};
 pub(crate) use ui_i18n::Msg;
 pub(crate) use ui_platform::view::{App, AppLoop};
 pub(crate) use ui_platform::{Container, Element, from_decl};
-pub(crate) use ui_style::{Env, SliderSpec, ToggleSpec};
+pub(crate) use ui_core::Env;
+pub(crate) use ui_style::{SliderSpec, ToggleSpec};
 pub(crate) use ui_widgets::{Cx, IconSource, ScaffoldSpec, StyleKit, Widget};
 pub(crate) use ui_widgets_fluent::FluentKit;
 pub(crate) use ui_widgets_glass::HigKit;
@@ -478,7 +479,12 @@ pub(crate) fn init_locale(system: &[String]) {
     let choice = locale_argument().unwrap_or(ui_i18n::LanguageChoice::Auto);
     let language = ui_i18n::Language::builtin(choice, system)
         .expect("the built-in English catalog always builds");
-    set_i18n_env(Env::with(Some(Env::root()), language));
+    // Install the narrow message interface as a property; the `Language` parameter
+    // stays for the binary's own menu labels.
+    let mut props = ui_core::Props::new();
+    let source: std::sync::Arc<dyn ui_widgets::Messages> = language.catalog();
+    props.set(source);
+    set_i18n_env(Env::with_props(Some(Env::root()), language, props));
 }
 
 /// `--locale auto|<tag>`, read before anything else looks at the arguments.
@@ -589,9 +595,12 @@ pub(crate) fn style_scope(dark: bool) -> ui_style::StyleScope {
     }
 }
 
-/// Build this frame's theme env: the theme scope over the catalog scope.
-pub(crate) fn theme_env(dark: bool) -> std::sync::Arc<Env> {
-    Env::with_scope(Some(base_env()), style_scope(dark), ())
+/// Build this frame's theme env: the theme scope over the catalog scope, with the
+/// system motion preference where the host reported one.
+pub(crate) fn theme_env(dark: bool, motion: MotionPreference) -> std::sync::Arc<Env> {
+    let mut props = ui_core::Props::new();
+    props.set(motion);
+    ui_style::with_scope_and_props(Some(base_env()), style_scope(dark), (), props)
 }
 
 /// A column's env: only its kit's options; the theme scope is inherited from the root.

@@ -151,12 +151,9 @@ pub(crate) fn menu_flyout_page(g: &Gallery, cx: &mut Cx<'_, '_>) -> Box<dyn Elem
     let mut scoped = cx.at_scope(style_env("fluent"));
     let params = MenuFlyoutParams::new(menu_flyout_id(), Anchor::Node(menu_anchor_id()), &entries)
         .open(g.menu_open)
-        // A host can give the panel a surface of its own, so a menu near the window's edge
-        // keeps its whole height; a single-window session paints it in the parent instead.
-        .presentation(match g.host {
-            true => Presentation::Platform,
-            false => Presentation::Parent,
-        });
+        // A panel always asks for a surface of its own; where the window has none to give,
+        // the engine places it in the parent, so an edge menu keeps its whole height.
+        .presentation(Presentation::Platform);
     let control = g.fluent.menu_flyout(params, &mut scoped);
     body = body.child(scoped.element(control));
 

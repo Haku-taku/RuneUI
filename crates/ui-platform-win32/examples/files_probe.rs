@@ -12,10 +12,10 @@ fn main() {
 #[cfg(windows)]
 fn main() {
     use ui_platform::Backend;
+    use ui_platform::FileKind;
     use ui_platform::file_icons::FileIconRequest;
     use ui_platform::listing::ListingRequest;
     use ui_platform::thumbnails::ThumbnailRequest;
-    use ui_platform::FileKind;
     use windows::Win32::UI::HiDpi::GetDpiForSystem;
 
     // The picker asks for physical pixels, so the scale the window will report is what makes
@@ -66,7 +66,11 @@ fn main() {
                     picture.width * picture.height
                 );
             }
-            None => println!("  thumbnail {}: none in {:?}", entry.name, started.elapsed()),
+            None => println!(
+                "  thumbnail {}: none in {:?}",
+                entry.name,
+                started.elapsed()
+            ),
         }
     }
 
@@ -99,7 +103,11 @@ fn main() {
                         started.elapsed()
                     );
                 }
-                None => println!("  icon {} @{size}: none in {:?}", entry.name, started.elapsed()),
+                None => println!(
+                    "  icon {} @{size}: none in {:?}",
+                    entry.name,
+                    started.elapsed()
+                ),
             }
         }
     }
@@ -212,7 +220,8 @@ fn dump(
     let Some(pixels) = image.pixels() else {
         return;
     };
-    let Some(buffer) = image::RgbaImage::from_raw(image.width, image.height, pixels.to_vec()) else {
+    let Some(buffer) = image::RgbaImage::from_raw(image.width, image.height, pixels.to_vec())
+    else {
         return;
     };
     let path = std::path::Path::new(output).join(format!("{name}.png"));

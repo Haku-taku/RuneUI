@@ -8,9 +8,7 @@ use windows::Win32::Devices::Display::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
 use windows::Win32::Graphics::Dxgi::{IDXGIFactory1, IDXGIFactory2, IDXGIOutput6};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HMONITOR, MONITORINFO, MONITORINFOEXW,
-};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO, MONITORINFOEXW};
 use windows::core::Interface as _;
 
 /// What an HDR output says about its own luminance, in nits.
@@ -52,7 +50,10 @@ pub(crate) fn hdr_output(factory: &IDXGIFactory2, monitor: HMONITOR) -> Option<H
 /// The first output whose description `visit` answers, walking every adapter.
 pub(crate) fn for_each_output<T>(
     factory: &IDXGIFactory1,
-    mut visit: impl FnMut(&IDXGIOutput6, &windows::Win32::Graphics::Dxgi::DXGI_OUTPUT_DESC1) -> Option<T>,
+    mut visit: impl FnMut(
+        &IDXGIOutput6,
+        &windows::Win32::Graphics::Dxgi::DXGI_OUTPUT_DESC1,
+    ) -> Option<T>,
 ) -> Option<T> {
     let mut index = 0;
     while let Ok(adapter) = unsafe { factory.EnumAdapters1(index) } {
@@ -88,7 +89,8 @@ pub(crate) fn sdr_white_nits(monitor: HMONITOR) -> Option<f32> {
     }
     let device = wide_name(&info.szDevice);
     let (mut paths, mut modes) = (0u32, 0u32);
-    let sized = unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) };
+    let sized =
+        unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) };
     if sized.is_err() {
         return None;
     }
@@ -148,6 +150,9 @@ fn source_device(path: &DISPLAYCONFIG_PATH_INFO) -> [u16; 32] {
 
 /// A fixed-width wide name up to its terminator.
 pub(crate) fn wide_name(name: &[u16]) -> &[u16] {
-    let end = name.iter().position(|unit| *unit == 0).unwrap_or(name.len());
+    let end = name
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(name.len());
     &name[..end]
 }

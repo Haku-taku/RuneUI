@@ -1,4 +1,4 @@
-//! A window that opens the file picker: a dialog surface per pack, and the in-window fallback.
+//! A window that opens the file picker: a dialog window per pack, and the in-window fallback.
 //!
 //! Run in a nested session: `cargo run --release -p ui-picker --example picker_demo`.
 //! Knobs: `PICKER_DEMO_START=/some/dir` (default: the home place), `PICKER_DEMO_SECONDS=n`
@@ -9,7 +9,9 @@
 //! `PICKER_DEMO_DARK=0|1` to seed the appearance instead of the system's preference, and
 //! `PICKER_DEMO_MODE=open|open-files|folder|folders|save|save-files` to pick the variant.
 //! `PICKER_DEMO_EXTRAS=1` adds a caller place and two extra controls, which the platform
-//! dialogs do not offer. `PICKER_DEMO_LOG=debug` prints the platform's own steps to the
+//! dialogs do not offer. `PICKER_DEMO_NATIVE=1` asks the platform's own chooser through
+//! `AppCtx::choose_native` and draws the same request when it refuses.
+//! `PICKER_DEMO_LOG=debug` prints the platform's own steps to the
 //! console, which is how a freeze is pinned to the call it is stuck in.
 //!
 //! What only the screen can show: the dialog sits above the parent and holds its input while
@@ -19,26 +21,25 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ui_core::geom::{Color, Corners, Insets};
 use ui_core::layout::{AxisSize, Grow, SizeClass};
-use ui_core::{CursorShape, Decl, Id, ModalTarget, NodeKind, Sense};
+use ui_core::Props;
+use ui_core::{CursorShape, Decl, Env, Id, ModalTarget, MotionPreference, NodeKind, Sense};
 use ui_design::{Appearance, CommonColor, CommonMetric};
+use ui_host::{
+    App, AppCtx, AppOptions, CloseReason, Root, Script, WindowCtx, WindowId, WindowOptions,
+};
 use ui_i18n::{Args, Language, LanguageChoice, Msg};
 use ui_platform::chooser::{
     ChoiceOption, ChooserChoice, ChooserError, ChooserMode, ChooserPlace, ChooserRequest,
     ChooserSelection, FileTypeFilter,
 };
-use ui_platform::host::{Host, OpenOptions};
 use ui_platform::places::Place;
-use ui_platform::view::App;
-use ui_platform::window::SurfaceSpec;
 use ui_platform::{Container, Element, from_decl};
-use ui_picker::{
-    Chooser, MIN_SIZE, MenuStyleOf, PackOf, Picker, PickerOptions, PickerOutcome, PickerState,
-};
-use ui_style::{Env, MotionName, StyleScope};
+use ui_picker::{MIN_SIZE, MenuStyleOf, PackOf, Picker, PickerOptions, PickerOutcome, PickerState};
+use ui_style::{MotionName, StyleScope};
 use ui_widgets::{Button, Cx, Pressable, Text};
 
 const APP_ID: &str = "dev.crabsnap.ui.picker-demo";
@@ -53,6 +54,8 @@ const FALLBACK_INSET: f32 = 48.0;
 struct Shared {
     /// The pack index the next picker opens with; `None` means nothing was asked for.
     pack: Option<usize>,
+    /// A pack whose native chooser refused the request; the next turn draws it instead.
+    fallback: Option<usize>,
     /// The appearance both the page and the next picker draw in.
     dark: bool,
     /// The last answer, for the page to show. One type for both implementations, which is
@@ -100,16 +103,35 @@ fn outcome_result(outcome: PickerOutcome) -> Result<ChooserSelection, ChooserErr
         PickerOutcome::Cancelled => Err(ChooserError::Cancelled),
     }
 }
-type Embedded = Rc<RefCell<Option<PickerState>>>;
+
+/// The picker running in a window of its own.
+struct Detached {
+    window: WindowId,
+    /// The pack it draws with, so the engine's menus follow it.
+    pack: usize,
+    /// The appearance it opened in; the page's switch does not re-theme a live dialog.
+    appearance: Appearance,
+    state: PickerState,
+    /// Whether it has drawn a frame; a window refused before its first frame moves in-window.
+    shown: bool,
+}
 
 struct Demo {
     shared: SharedHandle,
-    /// The picker shown in this window when the host refused a dialog surface.
-    embedded: Embedded,
+    /// The page's window, which the dialog belongs to.
+    parent: WindowId,
+    /// The picker drawn in this window when no dialog window can exist.
+    embedded: Option<PickerState>,
+    detached: Option<Detached>,
     packs: [PackOf; 3],
     /// Each pack's engine-menu material, so a dialog's context menus follow its pack.
     menu_styles: [MenuStyleOf; 3],
     env: Arc<Env>,
+    start: PathBuf,
+    title: String,
+    /// One request for both implementations: the drawn fallback must show what the native
+    /// dialog would have been asked for, not a second configuration.
+    request: ChooserRequest,
 }
 
 fn pack_button(index: usize) -> Id {
@@ -127,6 +149,109 @@ impl Demo {
         } else {
             Appearance::Light
         }
+    }
+
+    /// The picker configured for `index` from the process's own services, drawn in
+    /// `appearance`.
+    fn picker_options(
+        &self,
+        index: usize,
+        appearance: Appearance,
+        ctx: &AppCtx,
+    ) -> Result<PickerOptions, String> {
+        let listings = ctx
+            .listings()
+            .ok_or("this host has no directory listing service")?;
+        let searches = ctx
+            .searches()
+            .ok_or("this host has no recursive search service")?;
+        let watches = ctx
+            .watches()
+            .ok_or("this host has no directory watch service")?;
+        // A dialog is its own surface and cannot see this page's env, so the options state
+        // the appearance the picker opens with; the language is the process's own.
+        let scoped =
+            ui_style::with_scope(Some(Arc::clone(&self.env)), StyleScope::new(appearance), ());
+        let options = PickerOptions::new(
+            listings,
+            self.start.clone(),
+            self.packs[index],
+            self.menu_styles[index],
+            scoped,
+        )
+        .places(ctx.places().to_vec())
+        .devices(ctx.devices().to_vec())
+        .volumes(ctx.volumes())
+        .thumbnails(ctx.thumbnails())
+        .file_icons(ctx.file_icons())
+        .searches(searches)
+        .watches(watches)
+        .for_request(&self.request);
+        // Dragging a row writes through the host's own service; a host without one leaves
+        // the rows with no payload, which the dialog shows by refusing the drag.
+        let options = match ctx.file_operations() {
+            Some(operations) => options.file_operations(operations),
+            None => options,
+        };
+        Ok(match ctx.shell_menu() {
+            Some(menu) => options.shell_menu(menu),
+            None => options,
+        })
+    }
+
+    /// Open `index` the way this host allows: the platform's chooser, a dialog window, or
+    /// this window.
+    fn open_picker(&mut self, index: usize, ctx: &mut AppCtx) {
+        // PICKER_DEMO_NATIVE=1 goes through the portable request instead of constructing the
+        // picker directly: the native dialog answers when the platform has one, and the same
+        // request falls back to this same drawn picker when it does not.
+        if std::env::var("PICKER_DEMO_NATIVE").as_deref() != Ok("1") {
+            self.show_drawn(index, ctx);
+            return;
+        }
+        let shared = Rc::clone(&self.shared);
+        ctx.choose_native(self.parent, self.request.clone(), move |answer| {
+            let mut shared = shared.borrow_mut();
+            match answer.result {
+                Err(error) if error.offers_fallback() => shared.fallback = Some(index),
+                result => shared.outcome = Some(result),
+            }
+        });
+    }
+
+    /// The drawn picker for `index`: a dialog window, or a modal in this window where the
+    /// host has none.
+    fn show_drawn(&mut self, index: usize, ctx: &mut AppCtx) {
+        let appearance = self.appearance();
+        let options = match self.picker_options(index, appearance, ctx) {
+            Ok(options) => options,
+            Err(reason) => {
+                self.shared.borrow_mut().outcome = Some(Err(ChooserError::Failed(reason)));
+                return;
+            }
+        };
+        // The in-window fallback is what a host without dialog windows sees; asking for it
+        // directly is the only way to exercise that path where the host can open one.
+        let inline = std::env::var("PICKER_DEMO_INLINE").as_deref() == Ok("1")
+            || !ctx.capabilities().dialog;
+        if inline {
+            self.embedded = Some(PickerState::new(options));
+            ctx.request_frame(self.parent);
+            return;
+        }
+        let modal = std::env::var("PICKER_DEMO_MODELESS").as_deref() != Ok("1");
+        let handle = ctx.open_window(
+            WindowOptions::dialog(APP_ID, self.title.clone(), DIALOG_SIZE, self.parent)
+                .with_modal(modal)
+                .with_min_size(MIN_SIZE),
+        );
+        self.detached = Some(Detached {
+            window: handle.id(),
+            pack: index,
+            appearance,
+            state: PickerState::new(options),
+            shown: false,
+        });
     }
 
     fn page(&self, cx: &mut Cx<'_, '_>, width: f32, height: f32) -> Box<dyn Element> {
@@ -213,7 +338,7 @@ impl Demo {
                 },
                 state_spec,
             );
-            // The dialog is its own surface and cannot see this page's env, so the demo
+            // The picker is its own surface and cannot see this page's env, so the demo
             // states the appearance the next picker opens with.
             let button = Button::new(id, cx.t(label).to_string())
                 .resolve(state, pack, lift)
@@ -260,9 +385,9 @@ impl Demo {
                     .resolve(),
             ));
         }
-        // The instruction is only true where a dialog could not be opened; say so instead of
-        // letting the reader wonder where the window went.
-        if self.embedded.borrow().is_some() {
+        // The instruction is only true where a dialog window could not be opened; say so
+        // instead of letting the reader wonder where the window went.
+        if self.embedded.is_some() {
             children.push(from_decl(
                 Text::new(
                     Id::str("demo/no-surface"),
@@ -298,49 +423,72 @@ impl Demo {
 }
 
 impl App for Demo {
-    /// The page and its in-window dialog draw with the first pack, so their menus do too.
-    fn menu_style(&self) -> Option<ui_widgets::MenuStyle> {
-        Some((self.menu_styles[0])(self.appearance()))
+    /// The page draws with the first pack; an open dialog states its own, and the engine's
+    /// menu follows the window it belongs to.
+    fn menu_style(&self, window: WindowId) -> Option<ui_widgets::MenuStyle> {
+        let open = self
+            .detached
+            .as_ref()
+            .filter(|detached| detached.window == window);
+        let (index, appearance) = match open {
+            Some(detached) => (detached.pack, detached.appearance),
+            None => (0, self.appearance()),
+        };
+        Some((self.menu_styles[index])(appearance))
     }
 
-    fn view(&mut self, cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn Element> {
+    fn view(&mut self, window: &mut WindowCtx, cx: &mut ui_core::cx::Cx<'_>) -> Root {
         let width = cx.width() as f32;
         let height = cx.height() as f32;
+        if self
+            .detached
+            .as_ref()
+            .is_some_and(|detached| detached.window == window.id())
+            && let Some(mut detached) = self.detached.take()
+        {
+            detached.shown = true;
+            let inner = detached.state.view(cx, width, height);
+            match detached.state.take_outcome() {
+                Some(outcome) => {
+                    self.shared.borrow_mut().outcome = Some(outcome_result(outcome));
+                    window.close();
+                }
+                None => self.detached = Some(detached),
+            }
+            return Root::Element(inner);
+        }
         let mut finished = None;
+        let scrim_pack = (self.packs[0])(self.appearance());
         // The modal is built first: a field's Enter can answer during the build, and this
         // frame is the one that must show the result instead of the closed modal.
-        let modal = {
-            let mut slot = self.embedded.borrow_mut();
-            slot.as_mut().map(|state| {
-                let scrim = (self.packs[0])(self.appearance())
-                    .colour_or(CommonColor::Scrim, Color::from_rgba8(0, 0, 0, 120));
-                let inner = state.view(
-                    cx,
-                    (width - 2.0 * FALLBACK_INSET).max(360.0),
-                    (height - 2.0 * FALLBACK_INSET).max(240.0),
-                );
-                finished = state.take_outcome();
-                // A global modal is placed on the window rect and centres its content with
-                // growers, so the scrim is this node's own fill and the inset is these
-                // spacers — a fixed-size child would sit at the window's top-left instead.
-                Container::from_decl(
-                    Decl::container(Id::str("demo/modal"), NodeKind::Column)
-                        .size(SizeClass::hug(0.0, 0.0))
-                        .modal(ModalTarget::Global)
-                        .cross_align(0.0)
-                        .cross_pos(0.5)
-                        .sense(Sense::CLICK)
-                        .cursor(CursorShape::Arrow)
-                        .background(scrim, Corners::ZERO),
-                )
-                .child(from_decl(grow_spacer(Id::str("demo/modal-pad-top"))))
-                .child(inner)
-                .child(from_decl(grow_spacer(Id::str("demo/modal-pad-bottom"))))
-            })
-        };
+        let modal = self.embedded.as_mut().map(|state| {
+            let scrim = scrim_pack.colour_or(CommonColor::Scrim, Color::from_rgba8(0, 0, 0, 120));
+            let inner = state.view(
+                cx,
+                (width - 2.0 * FALLBACK_INSET).max(360.0),
+                (height - 2.0 * FALLBACK_INSET).max(240.0),
+            );
+            finished = state.take_outcome();
+            // A global modal is placed on the window rect and centres its content with
+            // growers, so the scrim is this node's own fill and the inset is these
+            // spacers — a fixed-size child would sit at the window's top-left instead.
+            Container::from_decl(
+                Decl::container(Id::str("demo/modal"), NodeKind::Column)
+                    .size(SizeClass::hug(0.0, 0.0))
+                    .modal(ModalTarget::Global)
+                    .cross_align(0.0)
+                    .cross_pos(0.5)
+                    .sense(Sense::CLICK)
+                    .cursor(CursorShape::Arrow)
+                    .background(scrim, Corners::ZERO),
+            )
+            .child(from_decl(grow_spacer(Id::str("demo/modal-pad-top"))))
+            .child(inner)
+            .child(from_decl(grow_spacer(Id::str("demo/modal-pad-bottom"))))
+        });
         let modal = if let Some(outcome) = finished {
             self.shared.borrow_mut().outcome = Some(outcome_result(outcome));
-            *self.embedded.borrow_mut() = None;
+            self.embedded = None;
             None
         } else {
             modal
@@ -355,10 +503,30 @@ impl App for Demo {
         if let Some(modal) = modal {
             stack = stack.child(Box::new(modal));
         }
-        Box::new(stack)
+        Root::Element(Box::new(stack))
     }
 
-    fn changed(&mut self, id: Id, change: ui_core::Change) -> bool {
+    fn changed(
+        &mut self,
+        window: WindowId,
+        id: Id,
+        change: ui_core::Change,
+        ctx: &mut AppCtx,
+    ) -> bool {
+        if let Some(mut detached) = self.detached.take() {
+            if detached.window == window {
+                let outcome = detached.state.changed(id, change);
+                let dirty = detached.state.take_dirty();
+                if let Some(outcome) = outcome {
+                    self.shared.borrow_mut().outcome = Some(outcome_result(outcome));
+                    ctx.close(window);
+                    return true;
+                }
+                self.detached = Some(detached);
+                return dirty;
+            }
+            self.detached = Some(detached);
+        }
         if matches!(change, ui_core::Change::Activated)
             && let Some(index) = (0..3).find(|index| pack_button(*index) == id)
         {
@@ -371,43 +539,95 @@ impl App for Demo {
             self.shared.borrow_mut().dark = appearance_button(true) == id;
             return true;
         }
-        let (outcome, dirty) = {
-            let mut slot = self.embedded.borrow_mut();
-            match slot.as_mut() {
-                Some(state) => {
-                    let outcome = state.changed(id, change);
-                    let dirty = state.take_dirty();
-                    (outcome, dirty)
-                }
-                None => (None, false),
-            }
+        let Some(state) = self.embedded.as_mut() else {
+            return false;
         };
+        let outcome = state.changed(id, change);
+        let dirty = state.take_dirty();
         if let Some(outcome) = outcome {
             self.shared.borrow_mut().outcome = Some(outcome_result(outcome));
-            *self.embedded.borrow_mut() = None;
+            self.embedded = None;
             return true;
         }
         dirty
     }
 
-    fn shortcut(&mut self, id: ui_core::ShortcutId, held: ui_core::Modifiers) -> bool {
-        let (outcome, dirty) = {
-            let mut slot = self.embedded.borrow_mut();
-            match slot.as_mut() {
-                Some(state) => {
-                    let outcome = state.shortcut(id, held);
-                    let dirty = state.take_dirty();
-                    (outcome, dirty)
+    fn shortcut(
+        &mut self,
+        window: WindowId,
+        id: ui_core::ShortcutId,
+        held: ui_core::Modifiers,
+        ctx: &mut AppCtx,
+    ) -> bool {
+        if let Some(mut detached) = self.detached.take() {
+            if detached.window == window {
+                let outcome = detached.state.shortcut(id, held);
+                let dirty = detached.state.take_dirty();
+                if let Some(outcome) = outcome {
+                    self.shared.borrow_mut().outcome = Some(outcome_result(outcome));
+                    ctx.close(window);
+                    return true;
                 }
-                None => (None, false),
+                self.detached = Some(detached);
+                return dirty;
             }
+            self.detached = Some(detached);
+        }
+        let Some(state) = self.embedded.as_mut() else {
+            return false;
         };
+        let outcome = state.shortcut(id, held);
+        let dirty = state.take_dirty();
         if let Some(outcome) = outcome {
             self.shared.borrow_mut().outcome = Some(outcome_result(outcome));
-            *self.embedded.borrow_mut() = None;
+            self.embedded = None;
             return true;
         }
         dirty
+    }
+
+    fn on_turn(&mut self, ctx: &mut AppCtx) {
+        let (wanted, native_failed) = {
+            let mut shared = self.shared.borrow_mut();
+            match shared.fallback.take() {
+                // The platform's chooser refused this request; asking it again would only
+                // refuse again, so the same picker is drawn.
+                Some(index) => (Some(index), true),
+                None => (shared.pack.take(), false),
+            }
+        };
+        let Some(index) = wanted else {
+            return;
+        };
+        // A picker already on screen owns the answer it is going to give; a second one
+        // would lose the first.
+        if self.embedded.is_some() || self.detached.is_some() {
+            return;
+        }
+        if native_failed {
+            self.show_drawn(index, ctx);
+        } else {
+            self.open_picker(index, ctx);
+        }
+    }
+
+    fn window_closed(&mut self, id: WindowId, reason: CloseReason, ctx: &mut AppCtx) {
+        let Some(detached) = self.detached.take() else {
+            return;
+        };
+        if detached.window != id {
+            self.detached = Some(detached);
+            return;
+        }
+        // A dialog window the platform refused never drew a frame; the picker it held moves
+        // into this window, so the request still gets a face rather than a dead click.
+        if !detached.shown && reason == CloseReason::Platform {
+            eprintln!("picker_demo: drawing the picker in this window (the dialog window was refused)");
+            self.embedded = Some(detached.state);
+            // A refused window is not a departure the runner reports, so nothing else asks
+            // the page to draw the modal.
+            ctx.request_frame(self.parent);
+        }
     }
 }
 
@@ -420,36 +640,69 @@ fn main() {
 
 fn run() -> Result<(), String> {
     install_logging();
-    let backend = ui_host::connect()?;
-    let mut host = Host::new(Box::new(backend));
-    let listings = host
-        .listings()
-        .ok_or("this host has no directory listing service")?;
-    let searches = host
-        .searches()
-        .ok_or("this host has no recursive search service")?;
-    let watches = host
-        .watches()
-        .ok_or("this host has no directory watch service")?;
-    let places = host.places().to_vec();
-    let devices = host.devices().to_vec();
-    let volumes = host.volumes();
-    let thumbnails = host.thumbnails();
-    let file_icons = host.file_icons();
-    let file_operations = host.file_operations();
-    // The host's handle follows whichever surface it opened last, so one obtained now is
-    // still the right owner once the dialog's own window exists.
-    let shell_menu = host.shell_menu();
+    const STACK: &[&str] = &[
+        "Inter",
+        "Noto Sans SC",
+        "Noto Sans CJK SC",
+        "MiSans VF",
+        "HarmonyOS Sans SC",
+    ];
+    let mut options = AppOptions::new(WindowOptions::window(
+        APP_ID,
+        "crabsnap-ui   picker demo",
+        PARENT_SIZE,
+    ))
+    .with_stack(STACK.iter().copied())
+    .with_font(ui_host::FontFace {
+        name: "Inter".to_string(),
+        data: include_bytes!("../../assets/fonts/InterVariable.ttf")
+            .as_slice()
+            .into(),
+    })
+    .with_font(ui_host::FontFace {
+        name: "Material Symbols Outlined".to_string(),
+        data: include_bytes!("../../assets/fonts/MaterialSymbolsOutlined.ttf")
+            .as_slice()
+            .into(),
+    });
+    for (chord, id) in Picker::shortcuts() {
+        options = options.with_shortcut(chord, id);
+    }
+    // Without a bound the demo runs until its windows close, which is what an interactive
+    // look needs: a scripted run is the one that sets `PICKER_DEMO_SECONDS`.
+    let seconds = std::env::var("PICKER_DEMO_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<f32>().ok())
+        .map(Duration::from_secs_f32);
+    options = options.with_script(Script {
+        duration: seconds,
+        ..Script::default()
+    });
+    ui_host::run(options, launch)
+}
+
+fn launch(ctx: &mut AppCtx) -> Result<Demo, String> {
+    if ctx.listings().is_none() || ctx.searches().is_none() || ctx.watches().is_none() {
+        return Err(
+            "this host has no directory listing, recursive search and watch services".to_string(),
+        );
+    }
+    let Some(parent) = ctx.windows().first().copied() else {
+        return Err("the initial window was not opened".to_string());
+    };
     // The platform keeps the preferred-UI-language list; the environment is only how a POSIX
     // session states it, and a Windows launch from the shell states nothing.
-    let env = language_env(&host.languages());
-    use ui_platform::ThemeWatcher as _;
+    let motion = MotionPreference {
+        reduce: ctx.reduced_motion(),
+        ..MotionPreference::default()
+    };
+    let env = language_env(&ctx.languages(), motion);
     // The page offers the switch, but the system's own preference is what the first frame
     // opens in; `PICKER_DEMO_DARK=0|1` seeds it for a screenshot without a click.
     let dark = match std::env::var("PICKER_DEMO_DARK").ok().as_deref() {
         Some("0") => false,
         Some("1") => true,
-        _ => ui_host::ThemeWatch::new().preference().is_dark(false),
+        _ => ctx.theme().is_dark(false),
     };
     let packs: [PackOf; 3] = [
         ui_widgets_md3::pack_of,
@@ -461,7 +714,9 @@ fn run() -> Result<(), String> {
         ui_widgets_fluent::menu_style_of,
         ui_widgets_glass::menu_style_of,
     ];
-    let start = start_directory(&places);
+    let start = start_directory(ctx.places());
+    let title = dialog_title(&env);
+    let request = demo_request(demo_mode(), &start, &title);
     let shared: SharedHandle = Rc::new(RefCell::new(Shared {
         dark,
         ..Shared::default()
@@ -474,172 +729,28 @@ fn run() -> Result<(), String> {
             _ => eprintln!("picker_demo: PICKER_DEMO_OPEN must be 0, 1 or 2, not {value:?}"),
         }
     }
-    let embedded: Embedded = Rc::new(RefCell::new(None));
-
-    let demo = Demo {
-        shared: Rc::clone(&shared),
-        embedded: Rc::clone(&embedded),
+    Ok(Demo {
+        shared,
+        parent,
+        embedded: None,
+        detached: None,
         packs,
         menu_styles,
         env: Arc::clone(&env),
-    };
-    let parent = host.open(
-        SurfaceSpec::window(APP_ID, "crabsnap-ui   picker demo", PARENT_SIZE),
-        demo,
-        OpenOptions {
-            shortcuts: Picker::shortcuts(),
-            ..surface_options()
-        },
-    )?;
-
-    let title = dialog_title(&env);
-    let mode = demo_mode();
-    let request = demo_request(mode, &start, &title);
-    let modal = std::env::var("PICKER_DEMO_MODELESS").as_deref() != Ok("1");
-    // The in-window fallback is what a host without dialog surfaces sees; asking for it
-    // directly is the only way to exercise that path where the host can open a dialog.
-    let inline = std::env::var("PICKER_DEMO_INLINE").as_deref() == Ok("1");
-    host.on_turn(move |ctx, _loop| {
-        let Some(index) = shared.borrow_mut().pack.take() else {
-            return;
-        };
-        // A dialog is its own surface: it reads the appearance from the env it is given,
-        // not from the window that opened it, so this turn states the current one.
-        let appearance = if shared.borrow().dark {
-            Appearance::Dark
-        } else {
-            Appearance::Light
-        };
-        let scoped = Env::with_scope(Some(Arc::clone(&env)), StyleScope::new(appearance), ());
-        let options = PickerOptions::new(
-            listings.clone(),
-            start.clone(),
-            packs[index],
-            menu_styles[index],
-            scoped,
-        )
-            .places(places.clone())
-            .devices(devices.clone())
-            .volumes(volumes.clone())
-            .thumbnails(thumbnails.clone())
-            .file_icons(file_icons.clone())
-            .searches(searches.clone())
-            .watches(watches.clone())
-            // One request for both paths: the drawn fallback must show what the native
-            // dialog would have been asked for, not a second configuration.
-            .for_request(&request);
-        // Dragging a row writes through the host's own service; a host without one leaves
-        // the rows with no payload, which the dialog shows by refusing the drag.
-        let options = match file_operations.clone() {
-            Some(operations) => options.file_operations(operations),
-            None => options,
-        };
-        let options = match shell_menu.clone() {
-            Some(menu) => options.shell_menu(menu),
-            None => options,
-        };
-        let spec = SurfaceSpec::dialog(APP_ID, title.clone(), DIALOG_SIZE)
-            .with_modal(modal)
-            .with_min_size(MIN_SIZE);
-        // PICKER_DEMO_NATIVE=1 goes through the portable request instead of constructing
-        // the picker directly: the native dialog answers when the platform has one, and the
-        // same request falls back to this same drawn picker when it does not.
-        if std::env::var("PICKER_DEMO_NATIVE").as_deref() == Ok("1") {
-            let slot = Rc::clone(&shared);
-            let opened = Chooser::new(request.clone(), Some(options)).open(
-                ctx,
-                parent,
-                spec,
-                OpenOptions {
-                    shortcuts: Vec::new(),
-                    ..surface_options()
-                },
-                move |answer| {
-                    slot.borrow_mut().outcome = Some(answer.result);
-                },
-            );
-            if let Err(error) = opened {
-                shared.borrow_mut().outcome = Some(Err(error));
-            }
-            return;
-        }
-        // The fallback needs a second state, so the options are shared rather than moved.
-        let fallback = options.clone();
-        let answer = Rc::clone(&shared);
-        let picker = Picker::new(options, move |outcome| {
-            answer.borrow_mut().outcome = Some(match outcome {
-                PickerOutcome::Selected(selection) => Ok(selection),
-                PickerOutcome::Cancelled => Err(ChooserError::Cancelled),
-            });
-        });
-        let refusal = if inline {
-            Some("in-window mode was requested".to_string())
-        } else {
-            ctx.open_dialog(
-                parent,
-                spec,
-                Box::new(picker),
-                OpenOptions {
-                    shortcuts: Picker::shortcuts(),
-                    ..surface_options()
-                },
-            )
-            .err()
-        };
-        if let Some(reason) = refusal {
-            eprintln!("picker_demo: drawing the picker in this window ({reason})");
-            *embedded.borrow_mut() = Some(PickerState::new(fallback));
-        }
-    });
-
-    // Without a bound the demo runs until its windows close, which is what an interactive
-    // look needs: a scripted run is the one that sets `PICKER_DEMO_SECONDS`.
-    let deadline = std::env::var("PICKER_DEMO_SECONDS")
-        .ok()
-        .and_then(|value| value.parse::<f32>().ok())
-        .map(|seconds| Instant::now() + Duration::from_secs_f32(seconds));
-    let started = Instant::now();
-    let stats = host.run_until(deadline)?;
-    println!(
-        "picker_demo: {} turn(s), {} frame(s) over {:.1} s",
-        stats.turns,
-        stats.frames,
-        started.elapsed().as_secs_f32()
-    );
-    Ok(())
+        start,
+        title,
+        request,
+    })
 }
 
-/// The faces the picker draws with: text, and the Material Symbols the rows' glyphs name.
-fn surface_options() -> OpenOptions {
-    const STACK: &[&str] = &[
-        "Inter",
-        "Noto Sans SC",
-        "Noto Sans CJK SC",
-        "MiSans VF",
-        "HarmonyOS Sans SC",
-    ];
-    OpenOptions {
-        fonts: vec![
-            ui_platform::host::FontFace {
-                name: "Inter".to_string(),
-                data: include_bytes!("../../assets/fonts/InterVariable.ttf").as_slice().into(),
-            },
-            ui_platform::host::FontFace {
-                name: "Material Symbols Outlined".to_string(),
-                data: include_bytes!("../../assets/fonts/MaterialSymbolsOutlined.ttf").as_slice().into(),
-            },
-        ],
-        stack: STACK.iter().map(|family| (*family).to_string()).collect(),
-        ..OpenOptions::default()
-    }
-}
-
-fn language_env(system: &[String]) -> Arc<Env> {
+fn language_env(system: &[String], motion: MotionPreference) -> Arc<Env> {
+    let mut props = Props::new();
+    props.set(motion);
     match Language::builtin(LanguageChoice::Auto, system) {
-        Ok(language) => Env::with(Some(Env::root()), language),
+        Ok(language) => Env::with_props(Some(Env::root()), language, props),
         Err(error) => {
             eprintln!("picker_demo: no built-in catalog ({error}); the dialog stays English");
-            Env::root()
+            Env::with_props(Some(Env::root()), (), props)
         }
     }
 }

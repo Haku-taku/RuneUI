@@ -107,11 +107,7 @@ impl OperationRequest {
         }
     }
 
-    fn to(
-        kind: OperationKind,
-        sources: Vec<PathBuf>,
-        destination: impl Into<PathBuf>,
-    ) -> Self {
+    fn to(kind: OperationKind, sources: Vec<PathBuf>, destination: impl Into<PathBuf>) -> Self {
         Self {
             kind,
             sources,
@@ -262,10 +258,9 @@ impl UndoAction {
             Self::RenameBack { current, was } => {
                 Some(OperationRequest::rename(current.clone(), was.clone()))
             }
-            Self::RemoveCopy { created } => Some(OperationRequest::delete(
-                created.clone(),
-                DeleteMode::Trash,
-            )),
+            Self::RemoveCopy { created } => {
+                Some(OperationRequest::delete(created.clone(), DeleteMode::Trash))
+            }
         }
     }
 }
@@ -774,11 +769,7 @@ fn execute(
         }
         OperationKind::Delete(mode) => executor.delete(&request.sources, mode),
         kind => {
-            executor.transfer(
-                kind,
-                &request.sources,
-                request.destination.as_deref(),
-            );
+            executor.transfer(kind, &request.sources, request.destination.as_deref());
         }
     }
     executor.report
@@ -1347,10 +1338,7 @@ impl Executor<'_> {
                     .validate_name(&name)
                     .map_err(Stop::Failed)?;
                 check_name(&name)?;
-                let target = desired
-                    .parent()
-                    .unwrap_or_else(|| Path::new(""))
-                    .join(name);
+                let target = desired.parent().unwrap_or_else(|| Path::new("")).join(name);
                 if fs::symlink_metadata(&target).is_ok() {
                     Err(Stop::Failed(OpError::AlreadyExists))
                 } else {
@@ -1397,7 +1385,9 @@ fn same_file(a: &Path, b: &Path) -> bool {
 fn case_only_name(a: &Path, b: &Path) -> bool {
     match (a.file_name(), b.file_name()) {
         (Some(a), Some(b)) => {
-            a != b && a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+            a != b
+                && a.to_string_lossy()
+                    .eq_ignore_ascii_case(&b.to_string_lossy())
         }
         _ => false,
     }
@@ -1427,7 +1417,9 @@ pub fn unique_name(path: &Path) -> PathBuf {
         Some((base, number)) => (base, number),
         None => (stem, 1),
     };
-    let extension = path.extension().map(|ext| ext.to_string_lossy().into_owned());
+    let extension = path
+        .extension()
+        .map(|ext| ext.to_string_lossy().into_owned());
     let mut number = current + 1;
     loop {
         let name = match &extension {
@@ -1502,11 +1494,7 @@ mod tests {
         }
 
         fn validate_name(&self, name: &str) -> Result<(), OpError> {
-            if name.is_empty()
-                || name.contains('/')
-                || name.contains('\\')
-                || name.contains('\0')
-            {
+            if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains('\0') {
                 Err(OpError::Unsupported)
             } else {
                 Ok(())
@@ -1790,7 +1778,9 @@ mod tests {
                 ("/from/two", Some("/to/two")),
             ],
         );
-        report.failed.push((PathBuf::from("/from/three"), OpError::NotFound));
+        report
+            .failed
+            .push((PathBuf::from("/from/three"), OpError::NotFound));
         assert!(journal.record(&report));
 
         let action = journal.pop().expect("the inverse");
@@ -1829,7 +1819,10 @@ mod tests {
         assert_eq!(action.cause(), UndoCause::Copy);
         let request = action.request().expect("a delete request");
         assert_eq!(request.kind, OperationKind::Delete(DeleteMode::Trash));
-        assert_eq!(request.sources, [PathBuf::from("/b/x"), PathBuf::from("/b/y")]);
+        assert_eq!(
+            request.sources,
+            [PathBuf::from("/b/x"), PathBuf::from("/b/y")]
+        );
 
         assert!(!journal.record(&report_of(
             OperationKind::Delete(DeleteMode::Trash),

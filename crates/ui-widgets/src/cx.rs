@@ -6,10 +6,11 @@
 
 use std::sync::Arc;
 
-use ui_core::{AnimSpec, AnimStore, Id};
+use ui_core::Env;
+use ui_core::{AnimSpec, AnimStore, Id, MotionPreference};
 use ui_i18n::{Args, Catalog, Msg};
-use ui_style::Env;
 
+use crate::messages::Messages;
 use crate::state::WidgetState;
 
 /// Engine facts for one build, plus what may be written during it.
@@ -17,42 +18,73 @@ pub struct Cx<'a, 'b> {
     /// Everything the engine knows and the one door it opens, owned by `ui-core`.
     core: &'b mut ui_core::cx::Cx<'a>,
     env: Arc<Env>,
+    /// The scope's typed properties, already merged nearest-wins.
+    props: Arc<ui_core::Props>,
+    /// Derived from the snapshot, so every node view carries the same answer.
+    motion: MotionPreference,
     /// Resolved once per element build; the Env chain is not walked per lookup.
-    i18n: Option<Arc<Catalog>>,
+    messages: Option<Arc<dyn Messages>>,
+}
+
+/// A message source installed as a property wins over the `Language` parameter.
+fn resolve_messages(props: &ui_core::Props, env: &Env) -> Option<Arc<dyn Messages>> {
+    props.get::<Arc<dyn Messages>>().cloned().or_else(|| {
+        env.find::<Arc<ui_i18n::Language>>()
+            .map(|language| language.catalog() as Arc<dyn Messages>)
+    })
 }
 
 impl<'a, 'b> Cx<'a, 'b> {
     /// Wrap the engine context the app was handed; the widget layer adds scope and state.
     pub fn new(core: &'b mut ui_core::cx::Cx<'a>, env: Arc<Env>) -> Cx<'a, 'b> {
-        let i18n = env
-            .find::<Arc<ui_i18n::Language>>()
-            .map(|language| language.catalog());
-        Cx { core, env, i18n }
+        let props = env.resolved_props();
+        let motion = props.get::<MotionPreference>().copied().unwrap_or_default();
+        let messages = resolve_messages(&props, &env);
+        // The store is the one place every spec passes through: a leg a control
+        // declares, a paint transition a declaration states, or CSS's lowering.
+        core.anim_mut().set_motion(motion);
+        Cx {
+            core,
+            env,
+            props,
+            motion,
+            messages,
+        }
+    }
+
+    /// A typed context property for this scope; other properties keep inheriting.
+    pub fn context<T: 'static>(&self) -> Option<&T> {
+        self.props.get::<T>()
+    }
+
+    /// The reduced-motion setting and duration scale in force here.
+    pub fn motion(&self) -> MotionPreference {
+        self.motion
     }
 
     /// A built-in message: one array index and one refcount bump.
     pub fn t(&self, msg: Msg) -> Arc<str> {
-        self.catalog().text(msg)
+        self.messages().text(msg)
     }
 
     /// A built-in message with arguments, formatted on demand.
     pub fn t_args(&self, msg: Msg, args: &Args<'_>) -> Arc<str> {
-        self.catalog().text_with(msg, args)
+        self.messages().text_with(msg, args)
     }
 
     /// A civil date in the catalogue's locale, at CLDR's medium length.
     pub fn date(&self, year: i32, month: u8, day: u8) -> Option<Arc<str>> {
-        self.catalog().date(year, month, day)
+        self.messages().date(year, month, day)
     }
 
-    /// The app's catalog, or the built-in English one for tests and bare `Env::root()`.
-    pub(crate) fn catalog(&self) -> &Catalog {
-        if let Some(catalog) = self.i18n.as_deref() {
-            return catalog;
+    /// The installed messages, or the built-in English one for tests and `Env::root()`.
+    pub(crate) fn messages(&self) -> &dyn Messages {
+        if let Some(messages) = self.messages.as_deref() {
+            return messages;
         }
         static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            log::warn!("ui-widgets: no i18n catalog in Env; using built-in English");
+            log::warn!("ui-widgets: no i18n source in Env; using built-in English");
         }
         Catalog::english()
     }
@@ -109,13 +141,15 @@ impl<'a, 'b> Cx<'a, 'b> {
 
     /// The same frame under a narrower scope; store, clock and routing are shared.
     pub fn at_scope<'c>(&'c mut self, env: Arc<Env>) -> Cx<'a, 'c> {
-        let i18n = env
-            .find::<Arc<ui_i18n::Language>>()
-            .map(|language| language.catalog());
+        let props = env.resolved_props();
+        let motion = props.get::<MotionPreference>().copied().unwrap_or_default();
+        let messages = resolve_messages(&props, &env);
         Cx {
             core: &mut *self.core,
             env,
-            i18n,
+            props,
+            motion,
+            messages,
         }
     }
 
@@ -127,16 +161,30 @@ impl<'a, 'b> Cx<'a, 'b> {
         Box::new(crate::styled::Styled::new(control, self.env.clone()))
     }
 
+    /// The same, marked with the facts a sheet selects it by.
+    ///
+    /// The sheets themselves come from the scope: install them with
+    /// [`ui_css::sheet_layer`]. An unmarked element is not selectable.
+    pub fn element_with(
+        &self,
+        control: Box<dyn crate::widget::Widget>,
+        style: ui_css::ElementStyle,
+    ) -> Box<dyn ui_platform::Element> {
+        Box::new(crate::styled::Styled::new(control, self.env.clone()).with_style(style))
+    }
+
     /// Run a closure over a context of the same frame, for building a subtree once.
     pub fn with_cx<R>(&mut self, f: impl FnOnce(&Cx<'_, '_>) -> R) -> R {
         let env = self.env.clone();
-        let i18n = env
-            .find::<Arc<ui_i18n::Language>>()
-            .map(|language| language.catalog());
+        let props = env.resolved_props();
+        let motion = props.get::<MotionPreference>().copied().unwrap_or_default();
+        let messages = resolve_messages(&props, &env);
         let cx = Cx {
             core: &mut *self.core,
             env,
-            i18n,
+            props,
+            motion,
+            messages,
         };
         f(&cx)
     }
@@ -177,11 +225,13 @@ impl<'a, 'b> Cx<'a, 'b> {
         let caret = self.core.caret_for(id);
         let preedit = self.core.preedit_for(id);
         let selection = self.core.selection_for(id);
+        let motion = self.motion;
         NodeCx {
             id,
             state,
             scale,
             now,
+            motion,
             anim: self.core.anim_mut(),
             rec: Some(rec),
             caret,
@@ -196,6 +246,7 @@ pub struct NodeCx<'a> {
     id: Id,
     state: WidgetState,
     scale: f32,
+    motion: MotionPreference,
     anim: &'a mut ui_core::AnimStore,
     now: f64,
     /// Where animation reads are recorded, so a cached subtree can tell it went stale.
@@ -213,6 +264,7 @@ impl<'a> NodeCx<'a> {
             id,
             state,
             scale,
+            motion: MotionPreference::default(),
             anim,
             now,
             rec: None,
@@ -220,6 +272,11 @@ impl<'a> NodeCx<'a> {
             preedit: None,
             selection: None,
         }
+    }
+
+    /// The reduced-motion setting this node drives its animations under.
+    pub fn motion(&self) -> MotionPreference {
+        self.motion
     }
 
     /// This node's caret offset, when it holds focus.
@@ -401,5 +458,84 @@ mod tests {
             &*cx.t_args(ui_i18n::Msg::WIDGETS_LIST_SELECTED_COUNT, &args),
             "已选择 3 个项目"
         );
+    }
+
+    #[test]
+    fn a_context_property_is_read_at_the_nearest_scope() {
+        #[derive(Debug, PartialEq)]
+        struct Accent(u32);
+        #[derive(Debug, PartialEq)]
+        struct Scale(f32);
+
+        let mut base = ui_core::Props::new();
+        base.set(Accent(1)).set(Scale(1.5));
+        let root = Env::with_props(Some(Env::root()), (), base);
+
+        let mut anim = AnimStore::new();
+        let mut core = ui_core::cx::Cx::new(&mut anim, 0, 200, 100, 0.0, 0.0, 1.0, None);
+        let mut cx = wrap(&mut core, root.clone());
+        assert_eq!(cx.context::<Accent>(), Some(&Accent(1)));
+        assert_eq!(cx.context::<Scale>(), Some(&Scale(1.5)));
+
+        let mut over = ui_core::Props::new();
+        over.set(Accent(2));
+        let narrower = Env::with_props(Some(root), (), over);
+        let scoped = cx.at_scope(narrower);
+        assert_eq!(scoped.context::<Accent>(), Some(&Accent(2)));
+        assert_eq!(
+            scoped.context::<Scale>(),
+            Some(&Scale(1.5)),
+            "a property the inner scope leaves unset keeps inheriting"
+        );
+        assert_eq!(scoped.context::<u8>(), None);
+    }
+
+    #[test]
+    fn a_motion_preference_property_reaches_every_node_view() {
+        let mut props = ui_core::Props::new();
+        props.set(MotionPreference::new(true, 0.5));
+        let env = Env::with_props(Some(Env::root()), (), props);
+
+        let mut anim = AnimStore::new();
+        let mut core = ui_core::cx::Cx::new(&mut anim, 0, 200, 100, 0.0, 0.0, 1.0, None);
+        let mut cx = wrap(&mut core, env);
+        assert_eq!(cx.motion(), MotionPreference::new(true, 0.5));
+        let value_id = Id::str("value");
+        let spec = AnimSpec::new(0.3, ui_core::anim::Easing::Linear);
+        let landed = cx.at(Id::str("button")).animate(value_id, 1.0, spec);
+        assert_eq!(
+            landed, 1.0,
+            "the store the build context installs lands a reduced-motion leg at once"
+        );
+    }
+
+    #[test]
+    fn an_installed_message_source_wins_over_the_language_parameter() {
+        struct Stub;
+        impl Messages for Stub {
+            fn text(&self, _: Msg) -> Arc<str> {
+                Arc::from("stub")
+            }
+            fn text_with(&self, _: Msg, _: &Args<'_>) -> Arc<str> {
+                Arc::from("stub")
+            }
+            fn date(&self, _: i32, _: u8, _: u8) -> Option<Arc<str>> {
+                None
+            }
+        }
+
+        let zh: ui_i18n::LanguageIdentifier = "zh-CN".parse().expect("zh-CN");
+        let language =
+            ui_i18n::Language::builtin(ui_i18n::LanguageChoice::Fixed(zh), &[]).expect("language");
+        let parent = Env::with(Some(Env::root()), language);
+        let mut props = ui_core::Props::new();
+        let source: Arc<dyn Messages> = Arc::new(Stub);
+        props.set(source);
+        let env = Env::with_props(Some(parent), (), props);
+
+        let mut anim = AnimStore::new();
+        let mut core = ui_core::cx::Cx::new(&mut anim, 0, 200, 100, 0.0, 0.0, 1.0, None);
+        let cx = wrap(&mut core, env);
+        assert_eq!(&*cx.t(ui_i18n::Msg::MD3_DATE_PICKER_HEADER), "stub");
     }
 }

@@ -53,10 +53,7 @@ fn windows_main() -> Result<(), String> {
             data: NodeData::Text {
                 ink: colour,
                 block: std::sync::Arc::new(ui_core::TextBlock {
-                    runs: vec![ui_core::TextRun::new(
-                        value,
-                        ui_core::TextStyle::new(size),
-                    )],
+                    runs: vec![ui_core::TextRun::new(value, ui_core::TextStyle::new(size))],
                     align: ui_core::TextAlign::Start,
                     max_lines: None,
                     line_gap: 0.0,
@@ -71,6 +68,8 @@ fn windows_main() -> Result<(), String> {
                 selection: None,
                 composing: None,
                 nowrap: false,
+                inline: None,
+                wrap_width: ui_core::content::WrapWidth::Exact(f32::INFINITY),
             },
             size_class: SizeClass {
                 width: ui_core::AxisSize::hug(0.0, 900.0),
@@ -81,6 +80,8 @@ fn windows_main() -> Result<(), String> {
             ink_margin: ui_core::geom::Insets::ZERO,
             box_model: Default::default(),
             offset: ui_core::geom::Point::new(0.0, 0.0),
+            paint: ui_core::tree::PaintDecl::NONE,
+            transitions: ui_core::tree::PaintTransitions::NONE,
             cursor: None,
             sense: ui_core::Sense::NONE,
             disabled: false,
@@ -211,12 +212,7 @@ fn windows_main() -> Result<(), String> {
     }
 
     /// Assert the presented buffer at the scene's own points, in logical coordinates.
-    fn verify(
-        pixels: &[u8],
-        size: (u32, u32),
-        scale: f32,
-        target: Target,
-    ) -> Result<(), String> {
+    fn verify(pixels: &[u8], size: (u32, u32), scale: f32, target: Target) -> Result<(), String> {
         let (width, height) = size;
         let at = |x: f32, y: f32| {
             (
@@ -229,7 +225,12 @@ fn windows_main() -> Result<(), String> {
             ("[1] the red swatch is red", 32.0, 32.0, RED),
             ("[2] the green swatch is green", 104.0, 32.0, GREEN),
             ("[3] the blue swatch is blue", 176.0, 32.0, BLUE),
-            ("[4] the backdrop is the scene's", logical.0 - 8.0, logical.1 - 8.0, BACKDROP),
+            (
+                "[4] the backdrop is the scene's",
+                logical.0 - 8.0,
+                logical.1 - 8.0,
+                BACKDROP,
+            ),
         ];
         let mut failures = 0;
         for (name, x, y, want) in probes {
@@ -251,10 +252,8 @@ fn windows_main() -> Result<(), String> {
     }
 
     fn write_ppm(path: &str, width: u32, height: u32, pixels: &[u8]) -> Result<(), String> {
-        let mut file = std::fs::File::create(path)
-            .map_err(|error| format!("{path}: {error}"))?;
-        write!(file, "P6\n{width} {height}\n255\n")
-            .map_err(|error| format!("{path}: {error}"))?;
+        let mut file = std::fs::File::create(path).map_err(|error| format!("{path}: {error}"))?;
+        write!(file, "P6\n{width} {height}\n255\n").map_err(|error| format!("{path}: {error}"))?;
         for texel in pixels.as_chunks::<4>().0 {
             file.write_all(&[texel[0], texel[1], texel[2]])
                 .map_err(|error| format!("{path}: {error}"))?;

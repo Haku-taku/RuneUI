@@ -167,7 +167,10 @@ mod tests {
     fn comments_and_empty_lines_are_skipped() {
         let list = b"# a comment\r\n\r\nfile:///tmp/a.txt\r\n# another\r\nfile:///tmp/b.txt\r\n";
         let paths = decode(list).expect("the list is valid");
-        assert_eq!(paths, vec![PathBuf::from("/tmp/a.txt"), PathBuf::from("/tmp/b.txt")]);
+        assert_eq!(
+            paths,
+            vec![PathBuf::from("/tmp/a.txt"), PathBuf::from("/tmp/b.txt")]
+        );
     }
 
     #[test]

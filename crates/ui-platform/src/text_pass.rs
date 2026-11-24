@@ -580,11 +580,7 @@ impl TextPass {
         }
         // Then the platform's own choice for the generic family, the UI face ahead of the
         // plain sans: the default style asks for `SystemUi`, and this is the stack it gets.
-        take(
-            self,
-            &FontRequest::new(GenericFamily::SystemUi),
-            &mut stack,
-        );
+        take(self, &FontRequest::new(GenericFamily::SystemUi), &mut stack);
         take(
             self,
             &FontRequest::new(GenericFamily::SansSerif),
@@ -2212,7 +2208,8 @@ impl TextPass {
         if let Some(hit) = self.measured.get(&key) {
             return std::sync::Arc::clone(hit);
         }
-        let computed = std::sync::Arc::new(timed!("measure", self.layout_uncached(block, max_width)));
+        let computed =
+            std::sync::Arc::new(timed!("measure", self.layout_uncached(block, max_width)));
         self.measure_misses += 1;
         if self.measured.len() >= MEASURE_CACHE_MAX {
             self.measured.clear();

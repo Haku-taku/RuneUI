@@ -106,7 +106,10 @@ mod tests {
         // The next frame goes out before the host consumed the last signal, which is what
         // a turn that had input to dispatch does.
         pace.presented();
-        assert!(pace.take_signal(), "the stale signal is there to be drained");
+        assert!(
+            pace.take_signal(),
+            "the stale signal is there to be drained"
+        );
         assert!(!pace.can_draw(), "the frame just sent is still in flight");
     }
 }

@@ -268,7 +268,10 @@ mod tests {
             ]),
             "positions keep their order: the first one is what a menu shows"
         );
-        assert!(parse_chords("A,").is_err(), "a trailing comma names nothing");
+        assert!(
+            parse_chords("A,").is_err(),
+            "a trailing comma names nothing"
+        );
         assert!(parse_chords("A, ,B").is_err(), "and neither does a hole");
         assert!(parse_chords("A,Hyper+B").is_err(), "every chord is checked");
     }

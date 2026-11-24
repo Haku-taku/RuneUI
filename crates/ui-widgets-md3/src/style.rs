@@ -60,13 +60,13 @@ impl Md3Kit {
         }
     }
 
-    fn options_in(&self, env: &ui_style::Env) -> Md3Options {
+    fn options_in(&self, env: &ui_core::Env) -> Md3Options {
         env.find::<Md3Options>().copied().unwrap_or(self.options)
     }
 
     /// The pack for the scope in force, with any running theme transition applied.
     fn pack_in(&self, cx: &ui_widgets::Cx<'_, '_>) -> std::rc::Rc<ui_style::Style> {
-        let scope = cx.env().scope().unwrap_or(self.home);
+        let scope = ui_style::scope(cx.env()).unwrap_or(self.home);
         self.cache.get(scope, self.resolver)
     }
 
@@ -325,6 +325,16 @@ impl Md3Kit {
         let p = self.options_in(cx.env());
         let pack = self.pack_in(cx);
         Box::new(crate::Md3TextField::new_with(p, content, cx, &pack))
+    }
+
+    /// A select: the box that shows a value and asks its app to open a menu.
+    pub fn select(
+        &self,
+        content: crate::SelectParams<'_>,
+        cx: &mut ui_widgets::Cx<'_, '_>,
+    ) -> Box<dyn Widget> {
+        let pack = self.pack_in(cx);
+        Box::new(crate::Md3Select::new(content, &pack))
     }
 
     /// A search bar; the app owns the query the engine edits.

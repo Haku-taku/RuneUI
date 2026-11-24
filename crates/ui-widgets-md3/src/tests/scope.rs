@@ -6,14 +6,14 @@ use super::*;
 fn the_nearest_scope_wins() {
     let style = Md3Kit::new();
     let outer = md3_scope(2.0);
-    let middle = ui_style::Env::with(
+    let middle = ui_core::Env::with(
         Some(outer.clone()),
         Md3Options {
             outline_width: 2.0,
             ..Default::default()
         },
     );
-    let inner = ui_style::Env::with(
+    let inner = ui_core::Env::with(
         Some(middle.clone()),
         Md3Options {
             outline_width: 5.0,
@@ -41,7 +41,7 @@ fn an_instance_default_applies_when_no_scope_exists() {
             ..Default::default()
         },
     );
-    let root = ui_style::Env::root();
+    let root = ui_core::Env::root();
     // The constant default is `true`, so this instance must not match it.
     assert_ne!(
         toggle_decl(&shoot, &root, true),

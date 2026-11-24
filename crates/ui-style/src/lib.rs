@@ -17,7 +17,7 @@ pub use cache::StyleCache;
 pub use capability::Capability;
 pub use common_plane::CommonPlane;
 pub use control_metrics::{ControlKind, ControlMetrics, ControlMetricsTable, Density};
-pub use env::{Env, StyleScope};
+pub use env::{StyleScope, scope, with_scope, with_scope_and_props};
 pub use legacy::legacy_pack;
 pub use material::Material;
 pub use motion::{MotionName, MotionTable, MotionToken};

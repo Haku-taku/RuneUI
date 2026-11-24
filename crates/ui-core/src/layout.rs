@@ -272,6 +272,33 @@ impl From<Insets> for LenInsets {
     }
 }
 
+/// How a node arranges its children.
+///
+/// This is a layout fact, not a content kind: text, glyph lists and images are
+/// content implementations on a `Box` flow, not `Flow` variants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Flow {
+    /// Horizontal flow.
+    Row,
+    /// Vertical flow.
+    Column,
+    /// Children stacked on top of each other.
+    Stack,
+    /// Absolutely positioned relative to the parent.
+    Overlay,
+    /// Leaf with no flow of its own.
+    Box,
+    /// Two-dimensional track layout.
+    Grid,
+}
+
+impl Flow {
+    /// A row or a column: the flows that have a main axis and a line.
+    pub const fn is_linear(self) -> bool {
+        matches!(self, Self::Row | Self::Column)
+    }
+}
+
 /// Where a node sits: its scheme, insets and stacking order.
 ///
 /// An inset side of [`Len::Auto`] is not declared, so the solver derives it from the
@@ -451,7 +478,13 @@ pub fn place_anchored(
 }
 
 /// The placement the side, alignment and offset ask for, before any adjustment.
-fn preferred(anchor: Rect, size: crate::geom::Size, side: Side, align: OverlayAlign, offset: f32) -> Rect {
+fn preferred(
+    anchor: Rect,
+    size: crate::geom::Size,
+    side: Side,
+    align: OverlayAlign,
+    offset: f32,
+) -> Rect {
     let (x, y) = match side {
         Side::Below => (
             along(anchor.min_x(), anchor.size.w, size.w, align),
@@ -802,10 +835,10 @@ pub struct LayoutStats {
 /// no `request_discard`-style retry). A taffy-backed engine can be added later
 /// behind a feature flag.
 pub trait LayoutEngine {
-    /// Solve the tree's layout, writing each node's rect.
-    fn solve(
+    /// Solve the store's layout, writing each node's geometry.
+    fn solve<S: crate::layout_engine::LayoutStore>(
         &mut self,
-        tree: &mut crate::tree::Tree,
+        tree: &mut S,
         root: NodeIdLocal,
         constraints: Constraints,
     ) -> LayoutStats;

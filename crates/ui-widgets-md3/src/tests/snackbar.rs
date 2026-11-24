@@ -19,7 +19,7 @@ fn build(
 ) -> (Md3Snackbar, Decl) {
     let mut core = ui_core::cx::Cx::new(store, 0, 600, 200, 0.0, 0.0, 1.0, None);
     core.route(Routing::default());
-    let mut cx = ui_widgets::Cx::new(&mut core, ui_style::Env::root());
+    let mut cx = ui_widgets::Cx::new(&mut core, ui_core::Env::root());
     let control = Md3Snackbar::new_with(
         Md3Options::default(),
         SnackbarParams {
@@ -50,7 +50,7 @@ fn hovered_bar(store: &mut AnimStore) -> Decl {
         hovered_path: vec![pad],
         ..Routing::default()
     });
-    let mut cx = ui_widgets::Cx::new(&mut core, ui_style::Env::root());
+    let mut cx = ui_widgets::Cx::new(&mut core, ui_core::Env::root());
     let control = Md3Snackbar::new_with(
         Md3Options::default(),
         SnackbarParams {

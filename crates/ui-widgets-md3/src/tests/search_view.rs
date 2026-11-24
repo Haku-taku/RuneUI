@@ -26,7 +26,7 @@ fn build_at(
 ) -> (Md3SearchView, Decl) {
     let mut core = ui_core::cx::Cx::new(store, 0, 480, 600, now, 0.0, 1.0, None);
     core.route(routing);
-    let mut cx = ui_widgets::Cx::new(&mut core, ui_style::Env::root());
+    let mut cx = ui_widgets::Cx::new(&mut core, ui_core::Env::root());
     let params = SearchViewParams::new(VIEW, COLLAPSED, OPEN)
         .text("query")
         .hint("Search")

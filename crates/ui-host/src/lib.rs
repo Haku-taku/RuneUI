@@ -22,6 +22,34 @@ pub use ui_platform_win32::{
 // on the platform side would give one app two structs that drift apart.
 pub use ui_platform::{HostSession, SessionOptions, Tick};
 
+// The application contract: one app, one window type, options at creation and explicit
+// methods for what may change while the process runs.
+pub use ui_platform::app::{
+    App, AppCtx, AppOptions, Capabilities, CloseReason, LanguagePolicy, MotionPolicy, QuitPolicy,
+    RendererOptions, Root, Script, ThemePolicy, TrayHandle, WindowCtx, WindowHandle, WindowId,
+    WindowOptions,
+};
+// The notification area's vocabulary: an app builds an icon and a menu here and names them
+// in `AppCtx::add_tray`, without reaching into the portable crate.
+pub use ui_platform::tray::{Icon, Menu, MenuEntry, TrayEvent, TrayId};
+pub use ui_platform::host::FontFace;
+pub use ui_platform::theme::{ThemeHandle, ThemePreference};
+pub use ui_platform::window::{
+    Anchor, AutoHide, ColourPolicy, Constraint, ExclusiveZone, KeyboardMode, Layer, LayerSpec,
+    SurfaceRole, SurfaceSpec,
+};
+
+/// Run one app until the process quits.
+///
+/// The backend for this target is opened here; it is the only place the choice appears.
+pub fn run<A: App + 'static>(
+    options: AppOptions,
+    launch: impl FnOnce(&mut AppCtx) -> Result<A, String>,
+) -> Result<(), String> {
+    let backend = connect()?;
+    ui_platform::runner::run(Box::new(backend), options, launch)
+}
+
 // The classic shell menu is a capability, not a backend choice: the portable row and host
 // contracts are re-exported so an app needs only this crate to name them.
 pub use ui_platform::shell_menu::{ShellMenuHost, ShellMenuRow};

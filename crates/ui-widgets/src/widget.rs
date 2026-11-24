@@ -104,7 +104,7 @@ impl<T: Widget + ?Sized> Widget for &T {
 mod tests {
     use super::*;
     use ui_core::{Id, NodeKind};
-    use ui_style::Env;
+    use ui_core::Env;
 
     /// A bare context for tests that do not care which node is hot.
     pub(crate) fn test_env() -> std::sync::Arc<Env> {

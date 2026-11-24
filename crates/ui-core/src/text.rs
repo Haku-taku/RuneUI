@@ -20,6 +20,14 @@ impl Weight {
     pub const BLACK: Self = Self(900);
 }
 
+/// The `font-style` value a template may state; `TextStyle` keeps the resolved flag.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FontStyle {
+    #[default]
+    Normal,
+    Italic,
+}
+
 /// Visual style of one run.
 ///
 /// Rich text (Markdown/HTML/XML) reduces to many runs sharing a small set of styles, so

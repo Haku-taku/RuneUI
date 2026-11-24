@@ -7,15 +7,13 @@ use ui_widgets_glass::{GlassSheetDetent, detent_id_of};
 
 pub(crate) struct Gallery {
     pub(crate) page: Page,
-    /// Whether the gallery runs on the host, where a panel can have a surface of its own.
-    /// `GALLERY_HOST=1` turns it on; a single-window session cannot honour the request, so
-    /// the pages that would use it keep painting in the parent.
-    pub(crate) host: bool,
     pub(crate) on: bool,
     pub(crate) value: f32,
     /// Whether the whole gallery renders in the light or the dark appearance. The toolbar's
     /// toggle flips it; nothing else in the demo changes.
     pub(crate) dark: bool,
+    /// The system's reduced-motion setting, read from the host once at startup.
+    pub(crate) motion: MotionPreference,
     /// Each MD3 variant's own on-value, seeded to the requested defaults: icon switches start
     /// off, plain ones on. A click flips just that variant.
     pub(crate) variant_on: [bool; 4],
@@ -221,8 +219,10 @@ pub(crate) struct Gallery {
     pub(crate) theme_from: Option<bool>,
     /// Force the transition to restart from 0 on the next frame.
     pub(crate) theme_snap: bool,
-    /// Host light/dark watcher: the desktop's own signal on either backend.
-    pub(crate) theme_watch: Option<ThemeWatch>,
+    /// The desktop's scheme when the probe's watcher saw it change; consumed once, so a
+    /// manual toggle in the probe lane is not overwritten by the next frame.
+    pub(crate) probe_theme: Option<ui_host::ThemePreference>,
+    pub(crate) probe_reduced: bool,
 }
 
 /// The Windows hover time before a tooltip opens: `SPI_GETMOUSEHOVERTIME`, 400 ms by default.
@@ -361,16 +361,14 @@ impl Gallery {
                 .iter()
                 .any(|page| STYLES.iter().any(|(tag, _)| switch_id(*page, tag) == id))
     }
-    pub(crate) fn new(system: Vec<String>) -> Self {
-        use ui_platform::ThemeWatcher as _;
+    pub(crate) fn new(system: Vec<String>, theme: ui_host::ThemePreference) -> Self {
         // Publish the catalog scope before the first frame builds any page.
         init_locale(&system);
-        let theme_watch = ThemeWatch::new();
         // `GALLERY_DARK=0|1` seeds the appearance, so a light-theme screenshot needs no click.
         let dark = match std::env::var("GALLERY_DARK").ok().as_deref() {
             Some("0") => false,
             Some("1") => true,
-            _ => theme_watch.preference().is_dark(false),
+            _ => theme.is_dark(false),
         };
         Self {
             // `GALLERY_PAGE=slider` opens straight on a page, for screenshots of one section.
@@ -378,10 +376,10 @@ impl Gallery {
                 .ok()
                 .and_then(|want| PAGES.into_iter().find(|p| p.tag() == want))
                 .unwrap_or(Page::Switch),
-            host: std::env::var_os("GALLERY_HOST").is_some(),
             on: false,
             value: 0.35,
             dark,
+            motion: MotionPreference::default(),
             variant_on: [false, true, false, true],
             checked: [
                 ui_widgets_md3::CheckState::Off,
@@ -534,22 +532,27 @@ impl Gallery {
             frames: 0,
             theme_from: None,
             theme_snap: false,
-            theme_watch: Some(theme_watch),
+            probe_theme: None,
+            probe_reduced: false,
         }
     }
 
-    /// Pull any host colour-scheme change into the gallery's own dark flag.
-    fn sync_system_theme(&mut self) {
-        use ui_platform::ThemeWatcher;
-        if let Some(watch) = self.theme_watch.as_mut()
-            && watch.poll().is_some()
-        {
-            let want = watch.preference().is_dark(false);
-            if want != self.dark {
-                self.theme_from = Some(self.dark);
-                self.theme_snap = true;
-                self.dark = want;
-            }
+    /// The probe's watcher saw the desktop scheme change.
+    pub(crate) fn note_system_theme(&mut self, theme: ui_host::ThemePreference) {
+        self.probe_theme = Some(theme);
+    }
+
+    pub(crate) fn note_reduced_motion(&mut self, reduced: bool) {
+        self.probe_reduced = reduced;
+    }
+
+    /// Blend toward the appearance the process's theme policy resolves to.
+    fn sync_theme(&mut self, theme: ui_host::ThemePreference) {
+        let want = theme.is_dark(false);
+        if want != self.dark {
+            self.theme_from = Some(self.dark);
+            self.theme_snap = true;
+            self.dark = want;
         }
     }
 
@@ -581,16 +584,54 @@ impl Gallery {
     }
 }
 
-impl App for Gallery {
+impl ui_host::App for Gallery {
     /// The menu look `view` resolved this frame; the engine copies it before painting.
-    fn menu_style(&self) -> Option<ui_widgets::MenuStyle> {
+    fn menu_style(&self, _window: ui_host::WindowId) -> Option<ui_widgets::MenuStyle> {
         Some(self.menu_style.clone())
     }
 
-    fn view(&mut self, info: &mut ui_core::cx::Cx<'_>) -> Box<dyn Element> {
+    fn view(
+        &mut self,
+        window: &mut ui_host::WindowCtx,
+        info: &mut ui_core::cx::Cx<'_>,
+    ) -> ui_host::Root {
+        // The frame follows the process-wide policies: a system scheme change arrives as a
+        // different resolved appearance, and the same path serves the toolbar's own switch.
+        self.sync_theme(window.theme());
+        ui_host::Root::Element(self.build(info, window.reduced_motion()))
+    }
+
+    fn changed(
+        &mut self,
+        _window: ui_host::WindowId,
+        on: Id,
+        change: ui_widgets::Change,
+        ctx: &mut ui_host::AppCtx,
+    ) -> bool {
+        let was_dark = self.dark;
+        let handled = self.apply_change(on, change);
+        // A frame built by the engine cannot mutate the loop; the toggle therefore states
+        // its decision as the process's theme policy, which every window follows.
+        if self.dark != was_dark {
+            ctx.set_theme(if self.dark {
+                ui_host::ThemePolicy::Dark
+            } else {
+                ui_host::ThemePolicy::Light
+            });
+        }
+        handled
+    }
+}
+
+impl Gallery {
+    /// One frame's tree; whoever presents it supplies the two policies it draws with.
+    pub(crate) fn build(
+        &mut self,
+        info: &mut ui_core::cx::Cx<'_>,
+        reduced_motion: bool,
+    ) -> Box<dyn Element> {
         self.frames += 1;
-        // Sync the host appearance, then advance the theme tween before any `style_env` read.
-        self.sync_system_theme();
+        self.motion.reduce = reduced_motion;
         let theme_t = self.advance_theme(info);
         THEME_FROM.with(|c| c.set(self.theme_from));
         THEME_T.with(|c| c.set(theme_t));
@@ -599,7 +640,7 @@ impl App for Gallery {
             info.invalidate_decls();
         }
         // The theme env is the outermost layer: everything below inherits its appearance.
-        set_root_env(theme_env(self.dark));
+        set_root_env(theme_env(self.dark, self.motion));
         // The app no longer owns a store: it builds straight through the context it was
         // handed, which carries the engine's store, clock and routing.
         let mut cx = Cx::new(info, root_env());
@@ -738,7 +779,8 @@ impl App for Gallery {
         Box::new(root)
     }
 
-    fn changed(&mut self, on: Id, mut change: ui_widgets::Change) -> bool {
+    /// The app's answer to one reported change, whichever lane presented the frame.
+    fn apply_change(&mut self, on: Id, mut change: ui_widgets::Change) -> bool {
         use ui_widgets::Change as C;
         // The in-place editor is one input over the whole source, so an edit arrives as the
         // whole new document; the app replaces its own copy and reparses next frame.
@@ -1464,7 +1506,8 @@ impl App for Gallery {
                     self.chip_glass_gone = true;
                     return true;
                 }
-                // The app bar's trailing action flips the whole gallery's appearance.
+                // The app bar's trailing action flips the whole gallery's appearance; the
+                // change handler states that as the process's theme policy.
                 if picked == Id::str("toolbar/appearance") {
                     self.dark = !self.dark;
                     self.theme_from = Some(!self.dark);
@@ -1676,5 +1719,26 @@ impl App for Gallery {
             _ => return false,
         }
         true
+    }
+}
+
+/// The element lane, used only by the scripted probe.
+///
+/// The probe drives the engine directly so it can read the tree and the draw list; the
+/// tree it builds is the same one the process lane presents.
+impl App for Gallery {
+    fn menu_style(&self) -> Option<ui_widgets::MenuStyle> {
+        Some(self.menu_style.clone())
+    }
+
+    fn view(&mut self, info: &mut ui_core::cx::Cx<'_>) -> Box<dyn Element> {
+        if let Some(theme) = self.probe_theme.take() {
+            self.sync_theme(theme);
+        }
+        self.build(info, self.probe_reduced)
+    }
+
+    fn changed(&mut self, on: Id, change: ui_widgets::Change) -> bool {
+        self.apply_change(on, change)
     }
 }

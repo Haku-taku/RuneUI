@@ -8,7 +8,7 @@
 use image::ImageEncoder;
 use ui_core::clipboard::ClipboardContent;
 use ui_platform::transfer::{Selection, SelectionReader};
-use windows::Win32::Foundation::{HANDLE, HWND, GlobalFree};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
 use windows::Win32::Graphics::Gdi::{BI_BITFIELDS, BI_RGB, BITMAPINFOHEADER, BITMAPV5HEADER};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
@@ -85,7 +85,11 @@ fn registered_available(format: u32) -> bool {
 fn clipboard_effect() -> ui_core::DropEffect {
     let cut = registered("Preferred DropEffect")
         .and_then(block)
-        .and_then(|bytes| bytes.get(..4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+        .and_then(|bytes| {
+            bytes
+                .get(..4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        })
         .is_some_and(|effect| effect & 0x2 != 0);
     if cut {
         ui_core::DropEffect::Move
@@ -588,7 +592,12 @@ fn cf_html(fragment: &str) -> Vec<u8> {
 
 /// The `CF_HTML` header: four byte offsets, each ten digits so the header's own length is
 /// independent of the values it carries.
-fn header(start_html: usize, end_html: usize, start_fragment: usize, end_fragment: usize) -> String {
+fn header(
+    start_html: usize,
+    end_html: usize,
+    start_fragment: usize,
+    end_fragment: usize,
+) -> String {
     format!(
         "Version:0.9\r\nStartHTML:{start_html:010}\r\nEndHTML:{end_html:010}\r\n\
          StartFragment:{start_fragment:010}\r\nEndFragment:{end_fragment:010}\r\n"
@@ -707,7 +716,9 @@ unsafe fn clipboard_text() -> Option<String> {
 fn as_bytes<T>(value: &T) -> &[u8] {
     // SAFETY: the DIB headers are plain `repr(C)` integers, so every byte of one is
     // initialised and reading it as a byte slice cannot observe another type's padding.
-    unsafe { std::slice::from_raw_parts((value as *const T).cast::<u8>(), std::mem::size_of::<T>()) }
+    unsafe {
+        std::slice::from_raw_parts((value as *const T).cast::<u8>(), std::mem::size_of::<T>())
+    }
 }
 
 #[cfg(test)]
@@ -796,13 +807,15 @@ mod tests {
     /// share is the UNC prefix the format expects.
     #[test]
     fn uri_list_paths_become_shell_paths() {
-        let paths = ui_platform::uri_list::decode(
-            b"file:///C:/one.png\r\nfile://build/share/two.png\r\n",
-        )
-        .expect("the list decodes");
+        let paths =
+            ui_platform::uri_list::decode(b"file:///C:/one.png\r\nfile://build/share/two.png\r\n")
+                .expect("the list decodes");
         assert_eq!(
             windows_paths(paths),
-            [r"C:\one.png".to_owned(), r"\\build\share\two.png".to_owned()]
+            [
+                r"C:\one.png".to_owned(),
+                r"\\build\share\two.png".to_owned()
+            ]
         );
     }
 }

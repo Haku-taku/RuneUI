@@ -11,9 +11,7 @@ use std::mem::ManuallyDrop;
 use std::rc::Rc;
 
 use ui_core::Event;
-use ui_core::dnd::{
-    DndEvent, DragData, DragItem, DropEffect, DropEffects, DropOutcome, Performer,
-};
+use ui_core::dnd::{DndEvent, DragData, DragItem, DropEffect, DropEffects, DropOutcome, Performer};
 use ui_core::geom::{Point, Rect};
 use ui_platform::view::{DragImage, NativeDrag};
 use windows::Win32::Foundation::{
@@ -329,11 +327,10 @@ fn carried_button(keys: MODIFIERKEYS_FLAGS) -> ui_core::PointerButton {
 /// element, which at least shows the right pixels when nothing overlaps. OLE copies the
 /// bitmap and owns it from the moment the helper takes it.
 fn attach_image(hwnd: HWND, drag: &NativeDrag, object: &IDataObject) {
-    let rendered = drag
-        .image
-        .as_ref()
-        .and_then(image_bitmap)
-        .or_else(|| drag.bounds.and_then(|bounds| capture(hwnd, bounds, drag.origin)));
+    let rendered = drag.image.as_ref().and_then(image_bitmap).or_else(|| {
+        drag.bounds
+            .and_then(|bounds| capture(hwnd, bounds, drag.origin))
+    });
     let Some((bitmap, width, height, hotspot)) = rendered else {
         return;
     };
@@ -471,10 +468,8 @@ fn section(dc: HDC, width: i32, height: i32) -> Option<(HBITMAP, *mut std::ffi::
     };
     let mut bits = std::ptr::null_mut();
     // SAFETY: the header describes a 32-bit DIB and the out-pointer is writable.
-    let bitmap = unsafe {
-        CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
-    }
-    .ok()?;
+    let bitmap =
+        unsafe { CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) }.ok()?;
     if bits.is_null() {
         // SAFETY: the bitmap was created here and has not been handed to anyone.
         unsafe {
@@ -492,7 +487,9 @@ fn section(dc: HDC, width: i32, height: i32) -> Option<(HBITMAP, *mut std::ffi::
 /// is what every other consumer (a window, a PPM) wants.
 fn image_bitmap(image: &DragImage) -> Option<(HBITMAP, i32, i32, (i32, i32))> {
     let (width, height) = (image.size.0 as i32, image.size.1 as i32);
-    let length = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    let length = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
     if width <= 0 || height <= 0 || image.bgra.len() < length {
         return None;
     }
@@ -507,9 +504,11 @@ fn image_bitmap(image: &DragImage) -> Option<(HBITMAP, i32, i32, (i32, i32))> {
     }
     let (bitmap, bits) = section?;
     // SAFETY: the section is `width * height` pixels of four bytes, top down.
-    let pixels =
-        unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), length) };
-    for (source, pixel) in image.bgra[..length].chunks_exact(4).zip(pixels.chunks_exact_mut(4)) {
+    let pixels = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), length) };
+    for (source, pixel) in image.bgra[..length]
+        .chunks_exact(4)
+        .zip(pixels.chunks_exact_mut(4))
+    {
         let alpha = u32::from(source[3]);
         pixel[0] = (u32::from(source[0]) * alpha / 255) as u8;
         pixel[1] = (u32::from(source[1]) * alpha / 255) as u8;
@@ -755,7 +754,9 @@ impl IDropTarget_Impl for DropTarget_Impl {
         let data = pdataobj.ok()?;
         let types = offered_types(data);
         // SAFETY: OLE passes a readable in-out parameter, which is the documented contract.
-        let offered = unsafe { pdweffect.as_ref() }.copied().unwrap_or(DROPEFFECT_NONE);
+        let offered = unsafe { pdweffect.as_ref() }
+            .copied()
+            .unwrap_or(DROPEFFECT_NONE);
         let effects = match drop_effects(offered) {
             effects if effects.is_empty() => DropEffects::COPY,
             effects => effects,
@@ -774,10 +775,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
             let answer = if effects.contains(DropEffect::Copy) {
                 DROPEFFECT_COPY
             } else {
-                effects
-                    .iter()
-                    .next()
-                    .map_or(DROPEFFECT_NONE, ole_effect)
+                effects.iter().next().map_or(DROPEFFECT_NONE, ole_effect)
             };
             self.queue.effect.set(answer.0);
         }

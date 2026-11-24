@@ -7,7 +7,6 @@ license.workspace = true
 
 [dependencies]
 ui-core = { path = "../ui-core" }
-ui-platform = { path = "../ui-platform" }
 # The window and its loop are the host's; this crate only configures them.
 ui-host = { path = "../ui-host" }
 # The wallpaper is decoded by the host, not the engine: one decoder per format it accepts.

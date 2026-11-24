@@ -26,29 +26,79 @@ fn windows_main() -> Result<(), String> {
 
     use ui_core::event::{Key, Modifiers};
     use ui_core::shortcut::{KeyChord, ShortcutId};
-    use ui_platform::host::{Effect, Host};
+    use ui_core::{Id, NodeKind};
+    use ui_platform::app::{App, AppCtx, AppOptions, Root, WindowCtx};
+    use ui_platform::Container;
     use ui_platform_win32::Win32Backend;
 
     const PIPE: &str = "crabsnap-host-services-probe";
     const HOTKEY: ShortcutId = ShortcutId("probe.hotkey");
 
-    let events = Arc::new(Mutex::new(Vec::<String>::new()));
-    let mut host = Host::new(Box::new(Win32Backend::new()));
+    /// A process with no window: it exists for its channel and its global hotkey. The
+    /// client on another thread proves both doors, so the loop only has to stay up.
+    struct Probe {
+        events: Arc<Mutex<Vec<String>>>,
+        started: Instant,
+    }
 
-    let seen = Arc::clone(&events);
-    host.listen(PIPE, move |reply, bytes, _context| {
-        let message = String::from_utf8_lossy(bytes).into_owned();
-        seen.lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(format!("message:{message}"));
-        let answer = format!("pong:{message}");
-        if let Err(error) = reply.send(answer.as_bytes()) {
-            seen.lock()
+    impl Probe {
+        fn record(&self, text: String) {
+            self.events
+                .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(format!("reply-failed:{error}"));
+                .push(text);
         }
-        Effect::None
-    })?;
+    }
+
+    impl App for Probe {
+        fn view(&mut self, _window: &mut WindowCtx, _cx: &mut ui_core::cx::Cx<'_>) -> Root {
+            // A daemon opens no surface, so this root is never drawn; it exists because
+            // every app must be able to draw one.
+            Root::Element(Box::new(Container::new(Id::str("daemon"), NodeKind::Column)))
+        }
+
+        fn message(
+            &mut self,
+            bytes: &[u8],
+            reply: &mut dyn ui_platform::ipc::Reply,
+            _ctx: &mut AppCtx,
+        ) {
+            let message = String::from_utf8_lossy(bytes).into_owned();
+            self.record(format!("message:{message}"));
+            let answer = format!("pong:{message}");
+            if let Err(error) = reply.send(answer.as_bytes()) {
+                self.record(format!("reply-failed:{error}"));
+            }
+        }
+
+        fn hotkey(&mut self, id: ShortcutId, _ctx: &mut AppCtx) -> bool {
+            self.record(format!("hotkey:{}", id.0));
+            true
+        }
+
+        fn on_turn(&mut self, ctx: &mut AppCtx) {
+            let events = self
+                .events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let answered = events.iter().any(|event| event == "reply:pong:ping");
+            let pressed = events.iter().any(|event| event == "hotkey:probe.hotkey");
+            drop(events);
+            if (answered && pressed) || self.started.elapsed() > Duration::from_secs(2) {
+                ctx.quit();
+            }
+        }
+
+        fn quit(&mut self, _ctx: &mut AppCtx) {
+            let events = self
+                .events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for event in events.iter() {
+                println!("{event}");
+            }
+        }
+    }
 
     let chord = KeyChord::new(
         Key::Char('p'),
@@ -58,41 +108,7 @@ fn windows_main() -> Result<(), String> {
             ..Modifiers::NONE
         },
     );
-    let seen = Arc::clone(&events);
-    host.on_hotkey(move |id, _context| {
-        seen.lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(format!("hotkey:{}", id.0));
-        Effect::None
-    });
-    // Hotkeys are bound through the loop's own door, which the first turn reaches before
-    // the client has posted anything. The same turn callback ends the run: this daemon owns
-    // no surface, so `run_until` would return before the client has connected.
-    let started = Instant::now();
-    let mut bound = false;
-    let seen = Arc::clone(&events);
-    let watched = Arc::clone(&events);
-    host.on_turn(move |context, event_loop| {
-        if !bound {
-            bound = true;
-            let result = context.bind_hotkey(chord, HOTKEY);
-            seen.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(match result {
-                    Ok(()) => String::from("bound"),
-                    Err(error) => format!("bind-failed:{error:?}"),
-                });
-        }
-        let events = watched
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let answered = events.iter().any(|event| event == "reply:pong:ping");
-        let pressed = events.iter().any(|event| event == "hotkey:probe.hotkey");
-        if (answered && pressed) || started.elapsed() > Duration::from_secs(2) {
-            event_loop.quit();
-        }
-    });
-
+    let events = Arc::new(Mutex::new(Vec::<String>::new()));
     let client_events = Arc::clone(&events);
     let client = std::thread::spawn(move || {
         let record = |text: String| {
@@ -115,22 +131,30 @@ fn windows_main() -> Result<(), String> {
         }
     });
 
-    let stats = host.run()?;
+    // A bind the platform refuses fails the run, which replaces the old "bound" report:
+    // reaching the loop at all means the chord was taken.
+    let options = AppOptions::daemon()
+        .with_channel(PIPE)
+        .with_hotkey(chord, HOTKEY);
+    let result = ui_platform::runner::run(Box::new(Win32Backend::new()), options, |ctx| {
+        let started = Instant::now();
+        // A daemon has no window to turn the loop, so the end-of-run safety net is one
+        // explicit wake: without it a client that never connects would block forever.
+        ctx.set_deadline(Some(started + Duration::from_secs(2)));
+        Ok(Probe {
+            events: Arc::clone(&events),
+            started,
+        })
+    });
     client.join().map_err(|_| "the client thread panicked")?;
+    result?;
 
     let events = events
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
-    for event in &events {
-        println!("{event}");
-    }
-    println!("run: {} turn(s), {} frame(s)", stats.turns, stats.frames);
     let answered = events.iter().any(|event| event == "reply:pong:ping");
     let pressed = events.iter().any(|event| event == "hotkey:probe.hotkey");
-    if !events.iter().any(|event| event == "bound") {
-        return Err(String::from("the chord was never bound"));
-    }
     if !answered {
         return Err(String::from("the channel never answered the client"));
     }

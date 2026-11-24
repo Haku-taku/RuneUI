@@ -24,9 +24,8 @@ pub(crate) fn arm(pump: &mut dyn FnMut()) {
     // SAFETY: the host keeps the closure alive for the whole step, and a modal loop runs on
     // this thread and calls back only while that step is on the stack. The lifetime is
     // erased, not the validity.
-    let erased: *mut dyn FnMut() = unsafe {
-        std::mem::transmute::<*mut dyn FnMut(), *mut dyn FnMut()>(pump)
-    };
+    let erased: *mut dyn FnMut() =
+        unsafe { std::mem::transmute::<*mut dyn FnMut(), *mut dyn FnMut()>(pump) };
     OTHERS.with(|slot| slot.set(Some(erased)));
 }
 

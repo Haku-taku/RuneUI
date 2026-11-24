@@ -15,7 +15,7 @@ fn build(params: IconButtonParams) -> Decl {
     let mut store = AnimStore::new();
     let mut core = ui_core::cx::Cx::new(&mut store, 0, 600, 800, 0.0, 0.0, 1.0, None);
     core.route(ui_core::cx::Routing::default());
-    let mut cx = ui_widgets::Cx::new(&mut core, ui_style::Env::root());
+    let mut cx = ui_widgets::Cx::new(&mut core, ui_core::Env::root());
     let control = Md3IconButton::new_with(params, &mut cx, crate::pack::pack());
     cx.with_cx(|cx| control.decl(cx))
 }
@@ -29,7 +29,7 @@ fn build_hot(params: IconButtonParams) -> Decl {
         hovered_path: vec![params.id],
         ..ui_core::cx::Routing::default()
     });
-    let mut cx = ui_widgets::Cx::new(&mut core, ui_style::Env::root());
+    let mut cx = ui_widgets::Cx::new(&mut core, ui_core::Env::root());
     let control = Md3IconButton::new_with(params, &mut cx, crate::pack::pack());
     cx.with_cx(|cx| control.decl(cx))
 }

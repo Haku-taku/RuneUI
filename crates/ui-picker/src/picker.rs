@@ -39,7 +39,8 @@ use ui_platform::view::App;
 use ui_platform::volumes::{Volumes, VolumesState};
 use ui_platform::watch::{Watch, Watches};
 use ui_platform::{Element, KeepAlive};
-use ui_style::{Env, Style, StyleScope};
+use ui_core::Env;
+use ui_style::{Style, StyleScope};
 use ui_widgets::RowHeights;
 
 use crate::model::{typed_path, Action, Model, RangeShape, Subfolders};
@@ -3890,7 +3891,7 @@ mod tests {
                 root,
                 ui_widgets_md3::pack_of,
                 ui_widgets_md3::menu_style_of,
-                ui_style::Env::root(),
+                ui_core::Env::root(),
             )
             .searches(Matches(std::sync::Mutex::new(SearchState::Idle))),
         )
@@ -3935,7 +3936,7 @@ mod tests {
             "/root",
             ui_widgets_md3::pack_of,
             ui_widgets_md3::menu_style_of,
-            ui_style::Env::root(),
+            ui_core::Env::root(),
         ))
     }
 

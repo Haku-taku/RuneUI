@@ -4831,7 +4831,7 @@ mod tests {
             start,
             pack,
             ui_widgets_md3::menu_style_of,
-            ui_style::Env::root(),
+            ui_core::Env::root(),
         )
         .places(places.clone())
         .devices(vec![device.clone()])
@@ -4909,7 +4909,7 @@ mod tests {
             start,
             pack,
             ui_widgets_md3::menu_style_of,
-            ui_style::Env::root(),
+            ui_core::Env::root(),
         );
         let mut state = PickerState::new(options);
         let mut store = ui_core::AnimStore::new();
@@ -4961,7 +4961,7 @@ mod tests {
             start.clone(),
             pack,
             ui_widgets_md3::menu_style_of,
-            ui_style::Env::root(),
+            ui_core::Env::root(),
         )
         .filters(vec![
             FileTypeFilter::all_files(),
@@ -5025,7 +5025,7 @@ mod tests {
             dir.clone(),
             pack,
             ui_widgets_md3::menu_style_of,
-            ui_style::Env::root(),
+            ui_core::Env::root(),
         );
         let mut state = PickerState::new(options);
         let mut store = ui_core::AnimStore::new();
@@ -5054,7 +5054,7 @@ mod tests {
             start,
             pack,
             ui_widgets_md3::menu_style_of,
-            ui_style::Env::root(),
+            ui_core::Env::root(),
         );
         let mut state = PickerState::new(options);
         let outcome = state.changed(crumb_id(Path::new("/")), Change::Activated);
@@ -5076,7 +5076,7 @@ mod tests {
             start,
             pack,
             ui_widgets_md3::menu_style_of,
-            ui_style::Env::root(),
+            ui_core::Env::root(),
         )
         .devices(vec![device.clone()]);
         let mut state = PickerState::new(options);
@@ -5096,7 +5096,7 @@ mod tests {
             PathBuf::from("/a/b"),
             pack,
             ui_widgets_md3::menu_style_of,
-            ui_style::Env::root(),
+            ui_core::Env::root(),
         );
         let mut state = PickerState::new(options);
         let mut store = ui_core::AnimStore::new();
@@ -5167,7 +5167,7 @@ mod tests {
             start.clone(),
             ui_widgets_md3::pack_of,
             ui_widgets_md3::menu_style_of,
-            ui_style::Env::root(),
+            ui_core::Env::root(),
         );
         let mut app = AppLoop::new(Panel(PickerState::new(options)));
         let mut target = OffscreenTarget::new(900, 600);
@@ -5216,7 +5216,7 @@ mod tests {
             start.clone(),
             ui_widgets_md3::pack_of,
             ui_widgets_md3::menu_style_of,
-            ui_style::Env::root(),
+            ui_core::Env::root(),
         );
         let mut app = AppLoop::new(Panel(PickerState::new(options)));
         let mut target = OffscreenTarget::new(900, 600);

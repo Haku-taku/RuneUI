@@ -13,7 +13,7 @@ fn build(mode: DatePickerMode) -> Decl {
     let mut store = AnimStore::new();
     let mut core = ui_core::cx::Cx::new(&mut store, 0, 600, 800, 0.0, 0.0, 1.0, None);
     core.route(ui_core::cx::Routing::default());
-    let mut cx = ui_widgets::Cx::new(&mut core, ui_style::Env::root());
+    let mut cx = ui_widgets::Cx::new(&mut core, ui_core::Env::root());
     let mut params = DatePickerParams::new(PICKER, Date::new(2026, 10, 30).unwrap());
     params.mode = mode;
     params.headline = Some("Oct 24, 2026".into());

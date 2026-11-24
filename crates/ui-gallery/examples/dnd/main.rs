@@ -11,11 +11,10 @@ use ui_core::cx::Cx;
 use ui_core::geom::{Color, Corners, Insets};
 use ui_core::layout::SizeClass;
 use ui_core::{Decl, DragData, Id, NodeKind, Weight};
-use ui_platform::view::{App, AppLoop};
-use ui_platform::window::SurfaceSpec;
-use ui_platform::{Container, Element, SessionOptions};
+use ui_host::{App, AppCtx, Root, WindowCtx, WindowId};
+use ui_platform::{Container, Element};
 
-use ui_host::Session;
+use ui_demo::Demo;
 
 const BACKDROP: Color = Color::from_rgba8(20, 22, 28, 255);
 const CARD: Color = Color::from_rgba8(38, 41, 50, 255);
@@ -109,7 +108,7 @@ fn zone(cx: &mut Cx<'_>) -> Box<dyn Element> {
 }
 
 impl App for Dnd {
-    fn view(&mut self, cx: &mut Cx<'_>) -> Box<dyn Element> {
+    fn view(&mut self, _window: &mut WindowCtx, cx: &mut Cx<'_>) -> Root {
         let width = cx.width() as f32;
         let height = cx.height() as f32;
         let mut left = Container::new(Id::str("left"), NodeKind::Column)
@@ -157,10 +156,10 @@ impl App for Dnd {
             MUTED,
             (width - 24.0 * 2.0 - 200.0 - 320.0 - 24.0 * 2.0).max(120.0),
         ));
-        Box::new(body)
+        Root::Element(Box::new(body))
     }
 
-    fn changed(&mut self, id: Id, change: Change) -> bool {
+    fn changed(&mut self, _window: WindowId, id: Id, change: Change, _ctx: &mut AppCtx) -> bool {
         match change {
             Change::DroppedOn(report) => {
                 let data = &report.data;
@@ -193,34 +192,13 @@ impl App for Dnd {
 }
 
 fn main() {
-    let mut lp = AppLoop::with_stack(Dnd::default(), &["Inter"]);
-    // The engine ships no faces; the host supplies the one the demo's text asks for.
-    lp.register_font(
-        "Inter",
-        include_bytes!("../../../assets/fonts/InterVariable.ttf")
-            .as_slice()
-            .into(),
-    );
-    let opts = SessionOptions {
-        surface: SurfaceSpec::window(
-            "dev.crabsnap.ui.dnd",
-            "crabsnap-ui   drag and drop",
-            (900, 560),
-        ),
-        uncapped: false,
-        cpu_presenter: std::env::var("DND_CPU").is_ok(),
-    };
-    let mut session = match Session::open(lp, opts) {
-        Ok(session) => session,
-        Err(error) => {
-            eprintln!("{error}");
-            std::process::exit(1);
-        }
-    };
-    while !session.finished() {
-        if let Err(error) = session.tick() {
-            eprintln!("{error}");
-            std::process::exit(1);
-        }
-    }
+    Demo::new(
+        "crabsnap-ui   drag and drop",
+        "dev.crabsnap.ui.dnd",
+        900,
+        560,
+    )
+    .stack(&["Inter"])
+    .font("Inter", ui_demo::INTER)
+    .run(Dnd::default());
 }

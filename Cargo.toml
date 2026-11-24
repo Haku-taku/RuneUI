@@ -31,6 +31,9 @@ ui-platform-wayland = { path = "crates/ui-platform-wayland" }
 ui-platform-win32 = { path = "crates/ui-platform-win32" }
 # Engine-internal maps and content digests: keys are ours, so SipHash buys nothing.
 rustc-hash = "2"
+# Inline child lists; most nodes have few children, and a Vec per node is the cost
+# the template arena exists to avoid.
+smallvec = "1"
 
 # Must match the main project's profile verbatim.
 [profile.dev]

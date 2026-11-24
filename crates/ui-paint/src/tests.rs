@@ -94,6 +94,7 @@ mod contracts {
             prim(40.0, 0.0, 20.0, 60.0, Color::from_rgba8(255, 255, 255, 255)),
         );
         list.push_backdrop(ui_core::draw::BackdropEntry {
+            owner: nid(2),
             rect: Rect::new(10.0, 10.0, 100.0, 40.0),
             clip: Rect::new(10.0, 10.0, 100.0, 40.0),
             corners: Corners::ZERO,
@@ -141,6 +142,7 @@ mod contracts {
                 prim(6.0, 0.0, 54.0, 60.0, Color::from_rgba8(255, 255, 255, 255)),
             );
             list.push_backdrop(ui_core::draw::BackdropEntry {
+                owner: nid(2),
                 rect: Rect::new(0.0, 0.0, 40.0, 40.0),
                 clip: Rect::new(0.0, 0.0, 40.0, 40.0),
                 corners,
@@ -189,6 +191,7 @@ mod contracts {
         );
         // Logical (0, 0, 30, 30) is device (0, 0, 60, 60) at scale 2.
         list.push_backdrop(ui_core::draw::BackdropEntry {
+            owner: nid(2),
             rect: Rect::new(0.0, 0.0, 30.0, 30.0),
             clip: Rect::new(0.0, 0.0, 30.0, 30.0),
             corners: Corners::ZERO,
@@ -227,6 +230,7 @@ mod contracts {
             Corners::ZERO,
         );
         list.push_backdrop(ui_core::draw::BackdropEntry {
+            owner: nid(2),
             rect: Rect::new(60.0, 10.0, 50.0, 40.0),
             clip: Rect::new(60.0, 10.0, 50.0, 40.0),
             corners: Corners::ZERO,

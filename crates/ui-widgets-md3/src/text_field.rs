@@ -59,6 +59,9 @@ pub struct TextFieldParams<'a> {
     pub label: &'a str,
     /// Shown in place of the label while the field is focused and empty.
     pub placeholder: &'a str,
+    /// Shows the placeholder while the field is empty and unfocused too: a field whose
+    /// empty state *means* the value in the hint, not "nothing chosen yet".
+    pub hint_always: bool,
     /// Helper or error line under the field; empty means none.
     pub supporting: &'a str,
     pub leading: Option<IconSource>,
@@ -67,6 +70,9 @@ pub struct TextFieldParams<'a> {
     pub disabled: bool,
     /// A secret buffer: drawn as marks, not copyable, and hidden from the input method.
     pub secure: bool,
+    /// A number: the input method offers digits and a sign. The buffer stays the app's, so
+    /// rejecting a non-numeric edit is still the app's call.
+    pub numeric: bool,
     /// Full width, icon slots included.
     pub width: f32,
     /// Rows this field offers on a right click, above the engine's own text rows.
@@ -82,12 +88,14 @@ impl<'a> TextFieldParams<'a> {
             text: "",
             label: "",
             placeholder: "",
+            hint_always: false,
             supporting: "",
             leading: None,
             trailing: None,
             error: false,
             disabled: false,
             secure: false,
+            numeric: false,
             width,
             menu: Vec::new(),
         }
@@ -111,6 +119,12 @@ impl<'a> TextFieldParams<'a> {
 
     pub fn placeholder(mut self, hint: &'a str) -> Self {
         self.placeholder = hint;
+        self
+    }
+
+    /// Show the placeholder while the field is empty, whether or not it has focus.
+    pub fn hint_always(mut self, always: bool) -> Self {
+        self.hint_always = always;
         self
     }
 
@@ -142,6 +156,12 @@ impl<'a> TextFieldParams<'a> {
     /// Hide the value: marks on screen, no copy, and no surrounding text for an input method.
     pub fn secure(mut self, secure: bool) -> Self {
         self.secure = secure;
+        self
+    }
+
+    /// Tell the input method this buffer holds a number.
+    pub fn numeric(mut self, numeric: bool) -> Self {
+        self.numeric = numeric;
         self
     }
 }
@@ -281,6 +301,7 @@ pub struct Md3TextField {
     text: std::sync::Arc<str>,
     label: String,
     placeholder: String,
+    hint_always: bool,
     supporting: String,
     leading: Option<(IconSource, Color)>,
     trailing: Option<(IconSource, Color)>,
@@ -311,6 +332,7 @@ pub struct Md3TextField {
     focused: bool,
     disabled: bool,
     secure: bool,
+    numeric: bool,
     /// Rows this field offers on a right click.
     menu: Vec<ui_core::MenuItem>,
 }
@@ -329,12 +351,14 @@ impl Md3TextField {
             text,
             label,
             placeholder,
+            hint_always,
             supporting,
             leading,
             trailing,
             error,
             disabled: off,
             secure,
+            numeric,
             width,
             menu,
         } = content;
@@ -393,6 +417,7 @@ impl Md3TextField {
             text: text.into(),
             label: label.to_string(),
             placeholder: placeholder.to_string(),
+            hint_always,
             supporting: supporting.to_string(),
             leading: leading.map(|f| (f, spec_ink(pack, rest.leading, rest.leading_op))),
             trailing: trailing.map(|f| (f, spec_ink(pack, rest.trailing, rest.trailing_op))),
@@ -420,6 +445,7 @@ impl Md3TextField {
             focused,
             disabled,
             secure,
+            numeric,
             menu,
         }
     }
@@ -662,7 +688,7 @@ impl Widget for Md3TextField {
             painted: self.painted.clone(),
             placeholder: &self.placeholder,
             obscure: self.secure,
-            hint_always: false,
+            hint_always: self.hint_always,
             focused: self.focused,
             size: self.input_size,
             weight: self.input_weight,
@@ -715,6 +741,9 @@ impl Widget for Md3TextField {
             .text_input(self.text.clone());
         if self.secure {
             field = field.text_input_hidden();
+        }
+        if self.numeric {
+            field = field.text_input_purpose(ui_core::ime::ContentPurpose::Number);
         }
         if let Some((source, ink)) = self.leading {
             field = field.child(icon_slot(

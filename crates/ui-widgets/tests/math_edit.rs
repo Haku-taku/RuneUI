@@ -20,7 +20,7 @@ struct Host {
 
 impl App for Host {
     fn view(&mut self, cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn Element> {
-        let widgets = ui_widgets::Cx::new(cx, ui_style::Env::root());
+        let widgets = ui_widgets::Cx::new(cx, ui_core::Env::root());
         let formula = ui_widgets::Math::new(FORMULA, self.source.clone(), self.size, Color::WHITE)
             .editable()
             .resolve_in(&widgets);
@@ -217,7 +217,7 @@ const PAYLOAD: &str = r"\frac{1}{2}";
 
 impl App for Embedded {
     fn view(&mut self, cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn Element> {
-        let widgets = ui_widgets::Cx::new(cx, ui_style::Env::root());
+        let widgets = ui_widgets::Cx::new(cx, ui_core::Env::root());
         let start = DOC_SOURCE
             .find(PAYLOAD)
             .expect("the payload is in the document");

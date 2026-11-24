@@ -29,6 +29,8 @@ fn fixed(id: &'static str, w: f32, h: f32, colour: Color) -> Decl {
         ink_margin: Insets::ZERO,
         box_model: Default::default(),
         offset: ui_core::geom::Point::new(0.0, 0.0),
+        paint: ui_core::tree::PaintDecl::NONE,
+        transitions: ui_core::tree::PaintTransitions::NONE,
         cursor: None,
         sense: ui_core::Sense::NONE,
         disabled: false,

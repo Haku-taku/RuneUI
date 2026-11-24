@@ -5,8 +5,9 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use crate::text_pass::TextPass;
-use ui_core::collections::{FastHasher, FastMap, FastSet};
-use ui_core::draw::{DrawList, PrimKind, RectPrim, TextPrim};
+use ui_core::collections::{FastMap, FastSet};
+use ui_core::content::Content;
+use ui_core::draw::{DrawList, RectPrim};
 use ui_core::geom::{Color, Insets, Rect, Size};
 use ui_core::hit::{HitBehavior, HitIndex};
 use ui_core::layout::{
@@ -138,6 +139,14 @@ pub trait App {
     /// Produce this frame's live control tree; the engine turns it into declarations.
     fn view(&mut self, cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn crate::element::Element>;
 
+    /// This frame's root, when the app may also return a template for it.
+    ///
+    /// The process runner's adapter overrides this; a plain element app leaves it at the
+    /// default, which is its element view.
+    fn root(&mut self, cx: &mut ui_core::cx::Cx<'_>) -> crate::app::Root {
+        crate::app::Root::Element(self.view(cx))
+    }
+
     /// A control reported a semantic change. The engine already resolved which node and
     /// what the new value is, so the app never parses a gesture or hit-tests.
     fn changed(&mut self, _id: Id, _change: ui_core::change::Change) -> bool {
@@ -164,6 +173,10 @@ pub trait App {
 impl App for Box<dyn App> {
     fn view(&mut self, cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn crate::element::Element> {
         (**self).view(cx)
+    }
+
+    fn root(&mut self, cx: &mut ui_core::cx::Cx<'_>) -> crate::app::Root {
+        (**self).root(cx)
     }
 
     fn changed(&mut self, id: Id, change: ui_core::change::Change) -> bool {
@@ -1049,16 +1062,11 @@ impl std::fmt::Debug for DragImage {
     }
 }
 
-/// A picture the app handed the engine, and the build that last asked for it.
-struct RegisteredImage {
-    entry: ui_core::draw::ImageEntry,
-    /// The build that registered it, or `None` for a picture [`AppLoop::register_image`]
-    /// keeps for the run.
-    seen: Option<u64>,
-}
-
+/// A picture the app handed the engine, resolved by [`ui_core::images::ImageTable`].
 pub struct AppLoop<A: App> {
     app: A,
+    /// The template lane, when this window runs one instead of the element tree.
+    template: Option<crate::template_frame::TemplateFrame>,
     tree: Tree,
     engine: BuiltinLayout<Box<dyn ui_core::TextMeasure>>,
     renderer: CpuRenderer,
@@ -1123,22 +1131,15 @@ pub struct AppLoop<A: App> {
     /// Pictures the app registered, keyed by stable id. A build's own pictures live for that
     /// frame; [`AppLoop::register_image`] keeps one for the run. Without the split, a picker
     /// that shows a new thumbnail every row grows this table until the app exits.
-    images: FastMap<u64, RegisteredImage>,
-    /// Canvases this frame declared, in declaration order.
-    canvases: Vec<ui_core::draw::Canvas>,
-    /// Canvas versions already painted by the target, keyed by id: `(version, size)`.
-    canvas_state: FastMap<u64, (u64, (u32, u32))>,
+    images: ui_core::images::ImageTable,
+    /// Canvases this frame declared, and the revision each target last painted.
+    canvases: crate::canvases::CanvasTable,
     /// A canvas's pixels on the CPU path, keyed by id; the target owns them on the GPU.
     canvas_pixels: FastMap<u64, std::sync::Arc<Vec<u8>>>,
-    /// This frame's canvas versions, for the image fingerprint that decides damage.
-    canvas_versions: FastMap<u64, u64>,
     /// Press splats the engine owns; they outlive the press that made them.
     splats: Vec<Splat>,
-    /// Per-frame texture index, so one texture is uploaded once per frame. Keyed by the
-    /// picture and its sampling: the same file drawn smooth and pixelated is two entries.
-    image_slots: FastMap<(u64, ui_core::draw::Sampling), u32>,
-    /// Last frame's ink rect and content hash per node id, for damage diffing.
-    node_prints: FastMap<Id, (Rect, u64)>,
+    /// Last frame's ink, layer and backdrop fingerprints, diffed to find the damage.
+    prints: ui_core::damage::FramePrints<Id>,
     /// The content box and viewport each scroller had when a build last read them; a list
     /// windows its rows from them, so a frame that resizes one owes the next.
     scroller_boxes: FastMap<Id, (Size, Size)>,
@@ -1149,17 +1150,14 @@ pub struct AppLoop<A: App> {
     /// own, `false` for the parent's. Absent means the host has not decided yet, and the
     /// panel is held back rather than painted somewhere it would have to move from.
     panel_presentation: FastMap<ui_core::NodeId, bool>,
-    /// The backdrop each node painted last frame. A frost writes no primitive of its own,
-    /// so it is absent from `node_prints` and must be diffed on its own.
-    backdrops: FastMap<Id, ui_core::draw::BackdropEntry>,
-    /// This frame's backdrops, collected while painting.
-    backdrops_now: FastMap<Id, ui_core::draw::BackdropEntry>,
     /// Set while `paint_panels` paints a panel's list: that list is shown on a surface of its
     /// own, so nothing of the window is behind it for a backdrop to read.
     painting_panel: bool,
-    /// Last frame's offscreen layers. Their opacity and effects live outside every primitive,
-    /// so a change to them alone would otherwise produce no damage at all.
-    layer_prints: Vec<(Rect, Vec<ui_core::Effect>)>,
+    /// Whether the last frame folded a presence shift into the tree; the fold has to run
+    /// once more after the last node lands, or a settled look keeps its old displacement.
+    presence_folded: bool,
+    /// The same for a visual offset channel: fold once more when its last leg lands.
+    paint_shift_folded: bool,
     /// Node under the pointer last frame.
     hovered: Option<Id>,
     /// A click completed on this node since the last frame; consumed by the next frame.
@@ -1327,26 +1325,9 @@ pub struct AppLoop<A: App> {
 }
 
 impl<A: App> AppLoop<A> {
-    /// How a node kind participates in hit testing. An engine rule, not an app one:
-    /// text paints but must not swallow the pointer, or a label steals its container's
-    /// hover and every click lands on the wrong node.
-    /// Text paints but must not swallow the pointer, or a label steals its control's hover.
+    /// The engine's hit rule, so the old tree and the template tree cannot diverge.
     fn hit_behavior_of(kind: NodeKind, sense: ui_core::Sense, disabled: bool) -> HitBehavior {
-        // An inert node takes nothing: no press, no hover, no drop.
-        if disabled {
-            return HitBehavior::Ignore;
-        }
-        // A node that lets hover through stays in the index but never ends the search.
-        if sense.contains(ui_core::Sense::PASS_THROUGH) {
-            return HitBehavior::PassThrough;
-        }
-        match kind {
-            // Only text that asked to be selectable takes the pointer; every other label
-            // stays inert so it cannot steal the click of the control it sits in.
-            NodeKind::Text if sense.contains(ui_core::Sense::SELECT) => HitBehavior::Opaque,
-            NodeKind::Text => HitBehavior::Ignore,
-            _ => HitBehavior::Opaque,
-        }
+        ui_core::hit::hit_behavior(kind, sense, disabled)
     }
 
     /// Loop whose text uses an explicit font stack.
@@ -1364,6 +1345,7 @@ impl<A: App> AppLoop<A> {
         let text = Rc::new(RefCell::new(TextPass::new()));
         Self {
             app,
+            template: None,
             tree: Tree::new(),
             engine: BuiltinLayout::new(Box::new(MonospaceMeasure::default())),
             renderer: CpuRenderer::new(),
@@ -1377,13 +1359,10 @@ impl<A: App> AppLoop<A> {
             scrolled_since: FastSet::default(),
             scrollbar_fade: FastMap::default(),
             scrollbar_awake: false,
-            images: FastMap::default(),
-            canvases: Vec::new(),
-            canvas_state: FastMap::default(),
+            images: ui_core::images::ImageTable::default(),
+            canvases: crate::canvases::CanvasTable::default(),
             canvas_pixels: FastMap::default(),
-            canvas_versions: FastMap::default(),
             splats: Vec::new(),
-            image_slots: FastMap::default(),
             scale: 1.0,
             supersample: 1,
             atlas_version: u64::MAX,
@@ -1401,14 +1380,13 @@ impl<A: App> AppLoop<A> {
             anim_store: ui_core::AnimStore::new(),
             damage: DamageAccum::new(),
             frame: 0,
-            node_prints: FastMap::default(),
+            prints: ui_core::damage::FramePrints::default(),
             scroller_boxes: FastMap::default(),
             panel_views: Vec::new(),
             panel_presentation: FastMap::default(),
-            backdrops: FastMap::default(),
-            backdrops_now: FastMap::default(),
             painting_panel: false,
-            layer_prints: Vec::new(),
+            presence_folded: false,
+            paint_shift_folded: false,
             hovered: None,
             pressed: None,
             secondary: None,
@@ -1488,6 +1466,21 @@ impl<A: App> AppLoop<A> {
         }
     }
 
+    /// Run this window on the template lane; the element tree is never built.
+    ///
+    /// The lane paints through this loop's text pass, so layout, hit testing and paint all
+    /// see one set of faces. `signals` is the process's store: the lane reads it for frame
+    /// demand and hands it to the build.
+    pub fn enable_template(&mut self, signals: ui_core::SharedSignals) {
+        let lane = crate::template_frame::TemplateFrame::with_text(Rc::clone(&self.text), signals);
+        self.template = Some(lane);
+    }
+
+    /// Whether this window draws the template lane.
+    pub fn runs_template(&self) -> bool {
+        self.template.is_some()
+    }
+
     /// Replace the fallback menu's look with the design system's own.
     pub fn set_menu_style(&mut self, style: crate::menu::MenuStyle) {
         self.menu_style = style;
@@ -1520,17 +1513,29 @@ impl<A: App> AppLoop<A> {
 
     /// Clipboard work this frame's events asked for; the host hands it to the platform.
     pub fn take_clipboard_commands(&mut self) -> Vec<crate::clipboard::ClipboardCommand> {
-        std::mem::take(&mut self.clipboard)
+        let mut commands = std::mem::take(&mut self.clipboard);
+        if let Some(lane) = self.template.as_mut() {
+            commands.extend(lane.take_copies());
+        }
+        commands
     }
 
     /// Whether the app asked for its surface to close; takes the request.
     pub fn take_close(&mut self) -> bool {
-        std::mem::take(&mut self.close)
+        let mut close = std::mem::take(&mut self.close);
+        if let Some(lane) = self.template.as_mut() {
+            close |= lane.take_close();
+        }
+        close
     }
 
     /// Pointer steps the last build asked for, oldest first; takes them.
     pub fn take_pointer_steps(&mut self) -> Vec<(f32, f32)> {
-        std::mem::take(&mut self.pointer_steps)
+        let mut steps = std::mem::take(&mut self.pointer_steps);
+        if let Some(lane) = self.template.as_mut() {
+            steps.extend(lane.take_nudges());
+        }
+        steps
     }
 
     /// The platform menu a build asked the host to run, waiting for the frame to present.
@@ -1684,18 +1689,86 @@ impl<A: App> AppLoop<A> {
         hovered != self.hovered || self.cursor_shape_at(p) != self.cursor_sent
     }
 
-    /// Whether an event since the last call requires a build; takes the flag.
-    /// Whether something asked for a frame that no build has drawn yet.
+    /// Whether a build is owed before the loop may block.
     ///
-    /// A loop that is about to block must wake at once while this holds: the demand came
-    /// from input or a dismissal that arrived after the last build, and nothing else will
-    /// arrive to carry it.
+    /// Input and dismissals set `dispatched`. An entrance also owes its following frames:
+    /// while an animation is live the clock has moved past the last frame that was built,
+    /// so the next build would show a later step even without a new event. A host that
+    /// only watches `dispatched` sleeps through a menu's slide and the popup presents the
+    /// first step for ever.
     pub fn frame_due(&self) -> bool {
         self.dispatched
+            || self.is_animating()
+            || self.template.as_ref().is_some_and(|lane| lane.is_dirty())
+    }
+
+    /// When the engine's next time-based step is due, if one is.
+    ///
+    /// A tween's end is known from the animation that owns it; the caret and the scroller
+    /// name their own deadlines below. A live tween with no calculable end is reported as
+    /// `now`, so the loop turns again rather than sleeping past it.
+    pub fn next_wake(&self) -> Option<std::time::Duration> {
+        let mut next = self.animation_deadline();
+        if let Some(after) = self.template.as_ref().and_then(|lane| lane.next_wake()) {
+            next = Some(next.map_or(after, |current: std::time::Duration| current.min(after)));
+        }
+        let caret = if !self.caret_painted || self.editing.is_none() {
+            None
+        } else {
+            let elapsed = (self.frame_now - self.caret_blink_at).max(0.0);
+            Some(std::time::Duration::from_secs_f64(
+                CARET_BLINK - elapsed % CARET_BLINK,
+            ))
+        };
+        // A snapping scroller owes the frame that settles it once its burst has gone quiet;
+        // nothing else would wake the loop for it.
+        let snap = self
+            .snap_pending
+            .values()
+            .map(|burst| (burst.at + SNAP_IDLE - self.frame_now).max(0.0))
+            .min_by(f64::total_cmp)
+            .map(std::time::Duration::from_secs_f64);
+        for deadline in [caret, snap] {
+            if let Some(at) = deadline {
+                next = Some(next.map_or(at, |current: std::time::Duration| current.min(at)));
+            }
+        }
+        next
+    }
+
+    /// The next end among the engine's live tweens, if one is.
+    ///
+    /// A tween reports its progress and duration; what is left of it is the time until the
+    /// entrance lands. Springs and splats have no known end, so a live one asks for the next
+    /// turn rather than a calculated deadline.
+    fn animation_deadline(&self) -> Option<std::time::Duration> {
+        if !self.element_motion() {
+            return None;
+        }
+        let now = self.clock.live();
+        let tweens = self
+            .anim_store
+            .moving(now)
+            .into_iter()
+            .filter_map(|motion| {
+                let ui_core::anim::Moving::Tween {
+                    progress,
+                    duration,
+                    delay,
+                    ..
+                } = motion
+                else {
+                    return None;
+                };
+                let left = ((1.0 - progress) * duration + delay).max(0.0) as f64;
+                Some(std::time::Duration::from_secs_f64(left))
+            });
+        tweens.min().or(Some(std::time::Duration::ZERO))
     }
 
     pub fn take_dispatched(&mut self) -> bool {
-        std::mem::take(&mut self.dispatched)
+        let lane = self.template.as_ref().is_some_and(|lane| lane.is_dirty());
+        std::mem::take(&mut self.dispatched) || lane
     }
 
     /// Ask for a rebuild with no event behind it: an app that changed its own state says so.
@@ -1705,6 +1778,15 @@ impl<A: App> AppLoop<A> {
 
     /// Whether anything in the engine still wants the next frame.
     pub fn is_animating(&self) -> bool {
+        self.element_motion()
+            || self
+                .template
+                .as_ref()
+                .is_some_and(|lane| lane.is_animating())
+    }
+
+    /// The element lane's own motion: tweens, splats, coasts, and clock-reading controls.
+    fn element_motion(&self) -> bool {
         self.anim_store.is_animating(self.clock.now())
             || !self.splats.is_empty()
             || !self.scroll_motion.is_empty()
@@ -1729,30 +1811,6 @@ impl<A: App> AppLoop<A> {
     fn caret_blink_lit(&self, now: f64) -> bool {
         let elapsed = (now - self.caret_blink_at).max(0.0);
         ((elapsed / CARET_BLINK) as u64).is_multiple_of(2)
-    }
-
-    /// How long the engine itself wants to be woken, with no input: the caret's next toggle.
-    pub fn next_wake(&self) -> Option<std::time::Duration> {
-        let caret = if !self.caret_painted || self.editing.is_none() {
-            None
-        } else {
-            let elapsed = (self.frame_now - self.caret_blink_at).max(0.0);
-            Some(std::time::Duration::from_secs_f64(
-                CARET_BLINK - elapsed % CARET_BLINK,
-            ))
-        };
-        // A snapping scroller owes the frame that settles it once its burst has gone quiet;
-        // nothing else would wake the loop for it.
-        let snap = self
-            .snap_pending
-            .values()
-            .map(|burst| (burst.at + SNAP_IDLE - self.frame_now).max(0.0))
-            .min_by(f64::total_cmp)
-            .map(std::time::Duration::from_secs_f64);
-        match (caret, snap) {
-            (Some(caret), Some(snap)) => Some(caret.min(snap)),
-            (caret, snap) => caret.or(snap),
-        }
     }
 
     pub fn anim_report(&self) -> String {
@@ -1857,13 +1915,11 @@ impl<A: App> AppLoop<A> {
     /// A picture a build produced goes through [`crate::cx::Cx::register_image`] instead: the
     /// engine keeps it for that frame only, so a list of many pictures does not accumulate.
     pub fn register_image(&mut self, entry: ui_core::draw::ImageEntry) {
-        self.images.insert(
-            entry.id,
-            RegisteredImage {
-                entry,
-                seen: None,
-            },
-        );
+        if let Some(lane) = self.template.as_mut() {
+            lane.surface_mut().register_image(entry);
+            return;
+        }
+        self.images.register(entry);
     }
 
     /// Register font bytes under `name`; runs naming that family resolve to them.
@@ -1876,6 +1932,9 @@ impl<A: App> AppLoop<A> {
             // A new family moves metrics, so a node laid out before it must be laid out
             // again — the same reason a stack change drops every declaration.
             self.decls_stale = true;
+            if let Some(lane) = self.template.as_mut() {
+                lane.invalidate();
+            }
         }
         ok
     }
@@ -1893,6 +1952,9 @@ impl<A: App> AppLoop<A> {
     pub fn set_font_stack(&mut self, families: &[&str]) {
         self.text.borrow_mut().set_families(families);
         self.decls_stale = true;
+        if let Some(lane) = self.template.as_mut() {
+            lane.invalidate();
+        }
     }
 
     /// Installed and registered family names, for a font picker.
@@ -1941,6 +2003,9 @@ impl<A: App> AppLoop<A> {
         target: &mut dyn crate::present::SceneTarget,
         pointer: Option<ui_core::geom::Point>,
     ) -> Result<SceneFrameOutcome, String> {
+        if self.template.is_some() {
+            return self.template_frame_scene(target, pointer);
+        }
         let (outcome, damage, ime, ime_changed) =
             timed!("build", self.begin_frame(target.size(), pointer, None));
         // Before the early return: a pointer crossing between a claimed area and bare
@@ -1960,23 +2025,48 @@ impl<A: App> AppLoop<A> {
                 presented: None,
             });
         }
-        let canvases = self.resolve_canvases();
-        let text = self.text.borrow();
+        let text = std::rc::Rc::clone(&self.text);
+        let mut text = text.borrow_mut();
+        let canvases = self.canvases.resolve(&mut text);
         let presented = timed!(
             "present",
             target.present_scene(&self.resolved, &text, &damage, &canvases)
         )?;
         drop(text);
-        for canvas in &canvases {
-            if canvas.changed {
-                self.canvas_state
-                    .insert(canvas.id.0, (canvas.version, canvas.size));
-            }
-        }
+        self.canvases.painted(&canvases);
         Ok(SceneFrameOutcome {
             outcome,
             presented: Some(presented),
         })
+    }
+
+    /// The template lane's scene frame: build, then present only what changed.
+    fn template_frame_scene(
+        &mut self,
+        target: &mut dyn crate::present::SceneTarget,
+        pointer: Option<ui_core::geom::Point>,
+    ) -> Result<SceneFrameOutcome, String> {
+        let (outcome, damage, ime, ime_changed) = self.begin_frame(target.size(), pointer, None);
+        let Some(lane) = self.template.as_mut() else {
+            return Err(String::from("no template lane"));
+        };
+        // Before any early return: the shape can change on a frame that paints nothing.
+        target.set_pointer_inside(lane.pointer_inside());
+        let areas = lane.consumer_areas();
+        target.set_input_region(&areas);
+        target.set_cursor(outcome.cursor);
+        target.set_ime(ime);
+        // Still frames hand nothing over; an animating one must commit even with no damage,
+        // because that commit is what requests the callback the loop paces on.
+        if damage.is_none() && !outcome.animating && !ime_changed && !target.commit_pending() {
+            lane.skip();
+            return Ok(SceneFrameOutcome {
+                outcome,
+                presented: None,
+            });
+        }
+        let presented = Some(lane.present(target)?);
+        Ok(SceneFrameOutcome { outcome, presented })
     }
 
     /// The panels the last layout put on a surface of the platform's own.
@@ -2047,11 +2137,17 @@ impl<A: App> AppLoop<A> {
     /// wins over this answer.
     pub fn set_pointer_hint(&mut self, pointer: Option<ui_core::geom::Point>) {
         self.pointer_hint = pointer;
+        if let Some(lane) = self.template.as_mut() {
+            lane.set_pointer(pointer);
+        }
     }
 
     /// Drop a hint no build took, so it cannot outlive the turn that resolved it.
     pub fn clear_pointer_hint(&mut self) {
         self.pointer_hint = None;
+        if let Some(lane) = self.template.as_mut() {
+            lane.set_pointer(None);
+        }
     }
 
     /// Whether the last build painted a list for this panel.
@@ -2150,6 +2246,7 @@ impl<A: App> AppLoop<A> {
             }
         }
         let now = self.frame_now;
+        let mut travelling = false;
         for nid in self.tree.animated().to_vec() {
             let Some((id, enter, presence)) = self
                 .tree
@@ -2161,6 +2258,8 @@ impl<A: App> AppLoop<A> {
             let value = self
                 .anim_store
                 .travel(id.with("presence"), presence, 1.0, enter.spec, now);
+            // A slide owes every frame it moves on; a fade alone has no displacement to fold.
+            travelling |= enter.offset != ui_core::geom::Point::ZERO && value < 1.0;
             // A scale on its own clock: WinUI fades its dialog in 83 ms and scales it over
             // 250, and one shared value would make one of the two wrong.
             let scale_value = match enter.scale_spec {
@@ -2195,6 +2294,7 @@ impl<A: App> AppLoop<A> {
                 if space == ui_core::ExitSpace::Collapse {
                     self.collapse_held(nid, value);
                 }
+                travelling |= exit.offset != ui_core::geom::Point::ZERO;
                 let scale_value = match exit.scale_spec {
                     Some(spec) => {
                         self.anim_store
@@ -2205,6 +2305,41 @@ impl<A: App> AppLoop<A> {
                 self.paint_presence(nid, exit, value, scale_value);
             }
         }
+        // Presence is declared on one node and painted on its whole subtree: a slide has to
+        // travel down the tree, or the panel moves out from under its own text.
+        if travelling || self.presence_folded {
+            self.tree.fold_presence();
+        }
+        self.presence_folded = travelling;
+    }
+
+    /// Advance every paint property still travelling.
+    ///
+    /// The declaration states the target; the current values live on the node, so a settled
+    /// property costs no declaration work and asks for no frame.
+    fn resolve_paint(&mut self) {
+        for (id, property) in self.tree.take_paint_resets() {
+            property.forget(&mut self.anim_store, id);
+        }
+        let now = self.frame_now;
+        let mut translate_travelling = false;
+        for nid in self.tree.paint_nodes().to_vec() {
+            let Some(node) = self.tree.get(nid) else {
+                continue;
+            };
+            let mut state = node.paint;
+            state.advance(&mut self.anim_store, node.id, now);
+            translate_travelling |= state.spec(ui_core::PaintProperty::Translate).is_some();
+            if let Some(node) = self.tree.get_mut(nid) {
+                node.paint = state;
+            }
+        }
+        // A translate is painted on the whole subtree; like presence it folds, and it folds
+        // once more after the last leg lands.
+        if translate_travelling || self.paint_shift_folded {
+            self.tree.fold_presence();
+        }
+        self.paint_shift_folded = translate_travelling;
     }
 
     /// Shrink a collapsing node's slot with its exit, so its siblings travel with it.
@@ -2270,7 +2405,7 @@ impl<A: App> AppLoop<A> {
     /// Everything a frame needs before it can be drawn: size, build, damage, IME state.
     fn begin_frame(
         &mut self,
-        (dw, dh): (u32, u32),
+        size: (u32, u32),
         pointer: Option<ui_core::geom::Point>,
         step: Option<f32>,
     ) -> (
@@ -2279,6 +2414,10 @@ impl<A: App> AppLoop<A> {
         crate::present::ImeState,
         bool,
     ) {
+        if self.template.is_some() {
+            return self.begin_template_frame(size, pointer, step);
+        }
+        let (dw, dh) = size;
         // Layout runs in logical units; the buffer is larger by the scale factor.
         let scale = self.scale;
         let logical = (
@@ -2304,6 +2443,75 @@ impl<A: App> AppLoop<A> {
             self.last_ime = ime.clone();
         }
         (outcome, damage, ime, ime_changed)
+    }
+
+    /// The template lane's frame: the clock, the app's root and one build.
+    ///
+    /// The clock advances here exactly as the element build advances it, so the two lanes
+    /// agree on time and the driver's step cap. The lane owns the damage; IME is not routed
+    /// in this lane yet, so the state is the disabled one.
+    fn begin_template_frame(
+        &mut self,
+        (dw, dh): (u32, u32),
+        pointer: Option<ui_core::geom::Point>,
+        step: Option<f32>,
+    ) -> (
+        FrameOutcome,
+        ui_core::Damage,
+        crate::present::ImeState,
+        bool,
+    ) {
+        let scale = self.scale;
+        let (w, h) = (
+            (dw as f32 / scale).round() as u32,
+            (dh as f32 / scale).round() as u32,
+        );
+        if self.last_size != (dw, dh) {
+            self.last_size = (dw, dh);
+        }
+        match step {
+            Some(dt) => self.clock.advance_by(dt as f64),
+            None => {
+                self.clock.tick();
+            }
+        }
+        let previous_now = self.frame_now;
+        self.frame_now = self.clock.now();
+        self.frame_step = (self.frame_now - previous_now).clamp(0.0, 0.05) as f32;
+        let dt = step.unwrap_or(self.frame_step);
+        let now = self.frame_now;
+
+        let app = &mut self.app;
+        let Some(lane) = self.template.as_mut() else {
+            return (
+                FrameOutcome::default(),
+                ui_core::Damage::None,
+                crate::present::ImeState::default(),
+                false,
+            );
+        };
+        let damage = lane.build((w, h), scale, now, dt, pointer, |cx| {
+            match app.root(cx) {
+                crate::app::Root::Template(root) => root,
+                crate::app::Root::Element(_) => {
+                    // The window was opened on this lane, so an element root can only be a
+                    // bug in the app; painting nothing says so where a log would be missed.
+                    log::error!("ui-platform: an element root reached the template lane");
+                    Box::new(ui_core::div())
+                }
+            }
+        });
+        self.dispatched = false;
+        self.frame += 1;
+        self.time_driven = false;
+        let outcome = FrameOutcome {
+            damage: damage.clone(),
+            nodes: lane.node_count(),
+            hit: lane.hit_route(),
+            animating: lane.is_animating(),
+            cursor: lane.cursor(),
+        };
+        (outcome, damage, crate::present::ImeState::default(), false)
     }
 
     /// Give the CPU rasterizer this frame's scale and glyph atlases.
@@ -2345,6 +2553,9 @@ impl<A: App> AppLoop<A> {
         pointer: Option<ui_core::geom::Point>,
         step: Option<f32>,
     ) -> FrameOutcome {
+        if self.template.is_some() {
+            return self.template_present(target, pointer, step);
+        }
         let scale = self.scale;
         let (outcome, damage, ime, ime_changed) = self.begin_frame(target.size(), pointer, step);
         target.set_pointer_inside(self.pointer_inside(pointer));
@@ -2362,7 +2573,11 @@ impl<A: App> AppLoop<A> {
 
         // Canvases before the list: it samples their pixels this frame. The CPU path keeps
         // them in memory; the GPU path hands the same frames to the target.
-        let canvases = self.resolve_canvases();
+        let canvases = {
+            let text = std::rc::Rc::clone(&self.text);
+            let mut text = text.borrow_mut();
+            self.canvases.resolve(&mut text)
+        };
         self.paint_canvases(&canvases);
 
         let target_pixels = target.pixels_mut();
@@ -2375,42 +2590,33 @@ impl<A: App> AppLoop<A> {
         outcome
     }
 
-    /// Resolve this frame's canvas lists at 1:1, and say which targets have to be painted.
-    ///
-    /// A canvas is in its content's pixels, so text is shaped at scale 1: the pin's zoom
-    /// only ever scales the finished texture. An unchanged canvas hands over no primitives,
-    /// which is what keeps a still frame free of canvas work.
-    fn resolve_canvases(&mut self) -> Vec<crate::present::CanvasFrame> {
-        let canvases = std::mem::take(&mut self.canvases);
-        // A target only survives while the frame names it, so the recorded state goes with
-        // it: a canvas that comes back is repainted rather than assumed intact.
-        self.canvas_state
-            .retain(|id, _| canvases.iter().any(|canvas| canvas.id.0 == *id));
-        let mut frames = Vec::with_capacity(canvases.len());
-        for canvas in canvases {
-            let size = canvas.size;
-            let changed =
-                self.canvas_state.get(&canvas.id.0) != Some(&(canvas.version, canvas.size));
-            let mut list = ui_core::draw::DrawList::new(ui_core::geom::Rect::new(
-                0.0,
-                0.0,
-                size.0 as f32,
-                size.1 as f32,
-            ));
-            if changed {
-                self.text
-                    .borrow_mut()
-                    .resolve_into(&canvas.list, 1.0, &mut list);
-            }
-            frames.push(crate::present::CanvasFrame {
-                id: canvas.id,
-                size,
-                version: canvas.version,
-                changed,
-                list,
-            });
+    /// The template lane's CPU frame: rasterize the lane's list when it changed.
+    fn template_present(
+        &mut self,
+        target: &mut dyn PresentTarget,
+        pointer: Option<ui_core::geom::Point>,
+        step: Option<f32>,
+    ) -> FrameOutcome {
+        let scale = self.scale;
+        let (outcome, damage, ime, ime_changed) = self.begin_frame(target.size(), pointer, step);
+        let Some(lane) = self.template.as_mut() else {
+            return outcome;
+        };
+        target.set_pointer_inside(lane.pointer_inside());
+        let areas = lane.consumer_areas();
+        target.set_input_region(&areas);
+        target.set_cursor(outcome.cursor);
+        target.set_ime(ime);
+        if damage.is_none() && !outcome.animating && !ime_changed {
+            lane.skip();
+            return outcome;
         }
-        frames
+        if let Err(error) = lane.present_cpu(&mut self.renderer, target, scale) {
+            // The gesture that runs inside this call is the one place a failed raster must
+            // not end the surface; the next turn reports it the ordinary way.
+            log::error!("ui-platform: the template frame was not presented: {error}");
+        }
+        outcome
     }
 
     /// Paint changed canvases into CPU buffers, then point the list's canvas entries at
@@ -2432,9 +2638,8 @@ impl<A: App> AppLoop<A> {
             let bytes = ui_paint::encode_rgba_straight(&pixels);
             self.canvas_pixels
                 .insert(frame.id.0, std::sync::Arc::new(bytes));
-            self.canvas_state
-                .insert(frame.id.0, (frame.version, frame.size));
         }
+        self.canvases.painted(frames);
         self.renderer.set_scale(scale);
         let live: FastSet<u64> = frames.iter().map(|frame| frame.id.0).collect();
         self.canvas_pixels.retain(|id, _| live.contains(id));
@@ -2758,6 +2963,10 @@ impl<A: App> AppLoop<A> {
                 selection: Rc::clone(&info.selection),
                 preedit: info.preedit.clone(),
                 hovered_path: info.hovered_path().to_vec(),
+                hovered_scopes: Vec::new(),
+                focused_scopes: Vec::new(),
+                dragging_scopes: Vec::new(),
+                drag_target_scopes: Vec::new(),
                 pressed_path: info.pressed_path_field().to_vec(),
                 drag_owner,
                 drag_started: info.drag_started,
@@ -2771,26 +2980,28 @@ impl<A: App> AppLoop<A> {
             if !cx.settle_outside() {
                 cx.invalidate_decls();
             }
-            let (root, app_decl, decl, time_driven, pointer_read, modifier_read) = timed!("decl", {
-                // Two different costs: what the app builds, and what the engine makes of it.
-                let root = timed!("view", self.app.view(&mut cx));
-                // Asked here, before paint: the menu and the content share this frame's look.
-                if let Some(style) = self.app.menu_style() {
-                    self.menu_style = style;
-                }
-                let app_decl = timed!("root_decl", root.decl(&mut cx));
-                self.app_root = Some(app_decl.id);
-                let menu = menu_panel_decl(&mut cx, &mut self.menu, &self.menu_style, &self.text);
-                let decl = timed!("surface", with_menu(app_decl.clone(), menu));
-                (
-                    root,
-                    app_decl,
-                    decl,
-                    cx.take_time_driven(),
-                    cx.take_pointer_read(),
-                    cx.take_modifier_read(),
-                )
-            });
+            let (root, app_decl, decl, time_driven, pointer_read, modifier_read) =
+                timed!("decl", {
+                    // Two different costs: what the app builds, and what the engine makes of it.
+                    let root = timed!("view", self.app.view(&mut cx));
+                    // Asked here, before paint: the menu and the content share this frame's look.
+                    if let Some(style) = self.app.menu_style() {
+                        self.menu_style = style;
+                    }
+                    let app_decl = timed!("root_decl", root.decl(&mut cx));
+                    self.app_root = Some(app_decl.id);
+                    let menu =
+                        menu_panel_decl(&mut cx, &mut self.menu, &self.menu_style, &self.text);
+                    let decl = timed!("surface", with_menu(app_decl.clone(), menu));
+                    (
+                        root,
+                        app_decl,
+                        decl,
+                        cx.take_time_driven(),
+                        cx.take_pointer_read(),
+                        cx.take_modifier_read(),
+                    )
+                });
             (
                 root,
                 app_decl,
@@ -2817,21 +3028,11 @@ impl<A: App> AppLoop<A> {
         // texture slot from this table, and a pin that zoomed this frame draws its new raster
         // now rather than a frame late. They name this build, so the next one drops them.
         for entry in images {
-            self.images.insert(
-                entry.id,
-                RegisteredImage {
-                    entry,
-                    seen: Some(self.frame),
-                },
-            );
+            self.images.register_for_frame(entry, self.frame);
         }
         // Canvases are known before paint as well: the image fingerprint hashes their
         // version, which is what makes a canvas change damage the node that draws it.
-        self.canvases = canvases;
-        self.canvas_versions.clear();
-        for canvas in &self.canvases {
-            self.canvas_versions.insert(canvas.id.0, canvas.version);
-        }
+        self.canvases.declare(canvases);
         // A control's copy button asks through the same door a shortcut uses: the platform
         // owns the clipboard, and the host drains these after the frame.
         for content in copies {
@@ -2919,6 +3120,10 @@ impl<A: App> AppLoop<A> {
             // 2d. Presence: an entering node is painted from its declared start values, which
             // layout never sees; presence reaches 1 and the node matches its declaration again.
             self.resolve_presence();
+
+            // 2e. Paint properties: opacity, translate, scale, fill and radii travel
+            // between declarations; layout never sees them.
+            self.resolve_paint();
         });
 
         // 3. Layout.
@@ -2946,7 +3151,8 @@ impl<A: App> AppLoop<A> {
                 .iter()
                 .map(|panel| panel.node)
                 .collect();
-            self.panel_presentation.retain(|node, _| live.contains(node));
+            self.panel_presentation
+                .retain(|node, _| live.contains(node));
             if self
                 .tree
                 .platform_panels()
@@ -3092,6 +3298,10 @@ impl<A: App> AppLoop<A> {
                 selection: Rc::clone(&info.selection),
                 preedit: info.preedit.clone(),
                 hovered_path: info.hovered_path().to_vec(),
+                hovered_scopes: Vec::new(),
+                focused_scopes: Vec::new(),
+                dragging_scopes: Vec::new(),
+                drag_target_scopes: Vec::new(),
                 pressed_path: info.pressed_path_field().to_vec(),
                 drag_owner,
                 drag_started: info.drag_started,
@@ -3104,7 +3314,13 @@ impl<A: App> AppLoop<A> {
             let was_muted = cx.mute();
             timed!(
                 "changes",
-                collect_changes(root_element.as_ref(), &app_decl, &self.tree, &cx, &mut changes,)
+                collect_changes(
+                    root_element.as_ref(),
+                    &app_decl,
+                    &self.tree,
+                    &cx,
+                    &mut changes,
+                )
             );
             cx.unmute(was_muted);
             // A control reports its own activation; a bare node has nobody but the engine.
@@ -3186,8 +3402,7 @@ impl<A: App> AppLoop<A> {
 
         // 4. Paint into the draw list.
         self.list.clear();
-        self.image_slots.clear();
-        self.backdrops_now.clear();
+        self.images.begin_frame();
         self.list.canvas = Rect::new(0.0, 0.0, w as f32, h as f32);
         timed!("paint", self.paint_tree(root));
 
@@ -3242,8 +3457,7 @@ impl<A: App> AppLoop<A> {
         // app's to hand over again, and a list that scrolls past them owes nothing. The
         // surface's texture is evicted by the next present that does not name it.
         let frame = self.frame;
-        self.images
-            .retain(|_, image| image.seen.is_none_or(|seen| seen == frame));
+        self.images.end_frame(frame);
 
         // Springs are integrated, so the scheduler steps them: one left to a widget that
         // stopped building it would never land, and would ask for frames for ever.
@@ -3337,16 +3551,9 @@ impl<A: App> AppLoop<A> {
                 // A new gesture starts with no movement banked: the previous drag's slice
                 // must not be added to this one if both fall inside a single frame.
                 self.drag_step = None;
-                let node = self
-                    .tree
-                    .find_by_id(on)
-                    .and_then(|nid| self.tree.get(nid));
+                let node = self.tree.find_by_id(on).and_then(|nid| self.tree.get(nid));
                 let (data, native, bounds) = match node {
-                    Some(node) => (
-                        node.drag.clone(),
-                        node.drag_out,
-                        Some(node.visual_rect()),
-                    ),
+                    Some(node) => (node.drag.clone(), node.drag_out, Some(node.visual_rect())),
                     None => (None, false, None),
                 };
                 match data {
@@ -3506,7 +3713,11 @@ impl<A: App> AppLoop<A> {
         use ui_core::DndEvent;
         use ui_core::change::Change;
         match event {
-            DndEvent::Entered { pos, types, effects } => {
+            DndEvent::Entered {
+                pos,
+                types,
+                effects,
+            } => {
                 self.pointer = Some(pos);
                 self.drag_session = Some(DragSession {
                     source: None,
@@ -3983,6 +4194,9 @@ impl<A: App> AppLoop<A> {
     /// Takes the point rather than reading the live one: a move has to know what shape it
     /// is moving to before it is stored, and the answer is a pixel-independent effect.
     pub fn cursor_shape_at(&self, p: ui_core::geom::Point) -> ui_core::CursorShape {
+        if let Some(lane) = self.template.as_ref() {
+            return lane.cursor_shape_at(p);
+        }
         let mut cur = self.hit.topmost_consumer(p);
         while let Some(nid) = cur {
             let Some(node) = self.tree.get(nid) else {
@@ -4388,11 +4602,16 @@ impl<A: App> AppLoop<A> {
         let ui_core::NodeData::Text { block, ink, .. } = &node.data else {
             return None;
         };
+        let wrap = ui_core::content::resolve_wrap_width(
+            ui_core::content::Content::wrap_width(&node.data),
+            node.rect.size.w,
+            node.box_model.padding,
+        );
         Some(ui_core::draw::TextPrim {
             block: block.clone(),
             origin: text_origin(node),
-            max_width: node.wrap_width,
-            layout: node.inline.clone(),
+            max_width: wrap,
+            layout: ui_core::content::Content::inline_layout(&node.data).cloned(),
             height: text_height(node),
             ink: *ink,
             caret: None,
@@ -4904,19 +5123,14 @@ impl<A: App> AppLoop<A> {
     /// Only the extend chords: a read-only block has no editable caret, so a bare arrow
     /// still walks focus. The anchor stays wherever the last press or Ctrl+A put it, and
     /// the head crosses into the neighbouring block when it reaches that block's edge.
-    fn extend_readonly_selection(
-        &mut self,
-        id: ui_core::ShortcutId,
-    ) -> Option<(bool, bool)> {
+    fn extend_readonly_selection(&mut self, id: ui_core::ShortcutId) -> Option<(bool, bool)> {
         use ui_core::ShortcutId as S;
         if self.editing.is_some() {
             return None;
         }
         let ends = self.selection?;
         let blocks = self.selectable_blocks();
-        let rank = blocks
-            .iter()
-            .position(|(block, _)| *block == ends.head.0)?;
+        let rank = blocks.iter().position(|(block, _)| *block == ends.head.0)?;
         let block = blocks[rank].0;
         let value = self.text_value(block)?;
         let head = ui_core::text_input::clamp(&value, ends.head.1);
@@ -5607,11 +5821,7 @@ impl<A: App> AppLoop<A> {
     ///
     /// The panel keeps its point and does not run its entrance again; a menu that belongs to
     /// someone else, or to nobody, is left as it is.
-    pub fn replace_menu_items(
-        &mut self,
-        owner: Id,
-        items: Vec<ui_core::menu::MenuItem>,
-    ) -> bool {
+    pub fn replace_menu_items(&mut self, owner: Id, items: Vec<ui_core::menu::MenuItem>) -> bool {
         let Some(menu) = self.menu.as_mut().filter(|menu| menu.owner == owner) else {
             return false;
         };
@@ -5820,11 +6030,9 @@ impl<A: App> AppLoop<A> {
 
     /// A menu panel's surface was taken back: close that flyout, or the whole menu.
     fn menu_dismissed(&mut self, id: Id) -> bool {
-        let Some(depth) = self
-            .menu
-            .as_ref()
-            .and_then(|menu| (0..=menu.depth()).find(|depth| crate::menu::Menu::panel_id(*depth) == id))
-        else {
+        let Some(depth) = self.menu.as_ref().and_then(|menu| {
+            (0..=menu.depth()).find(|depth| crate::menu::Menu::panel_id(*depth) == id)
+        }) else {
             return false;
         };
         if depth == 0 {
@@ -5942,7 +6150,7 @@ fn menu_level_decl(
                     - 2.0 * style.pad_x
                     - check.unwrap_or(0.0)
                     - crate::menu::trailing_width(style, item, width_of))
-                    .max(0.0);
+                .max(0.0);
                 menu_row(id, item, hovered_item, check, style, label_width)
             }
         });
@@ -6042,7 +6250,13 @@ fn menu_row(
         row = row.background(style.hover, ui_core::geom::Corners::all(style.radius));
     }
     if let Some(width) = check {
-        row = row.child(menu_check(id.with("check"), item.checked, width, ink, style));
+        row = row.child(menu_check(
+            id.with("check"),
+            item.checked,
+            width,
+            ink,
+            style,
+        ));
     }
     let mut label = Decl::container(id.with("label"), NodeKind::Column)
         .size(SizeClass {
@@ -6213,12 +6427,7 @@ fn menu_check(
         .cross_align(0.0)
         .cross_pos(0.5);
     if checked {
-        slot = slot.child(menu_text(
-            id.with("mark"),
-            style.check_block(),
-            ink,
-            width,
-        ));
+        slot = slot.child(menu_text(id.with("mark"), style.check_block(), ink, width));
     }
     slot
 }
@@ -6251,12 +6460,7 @@ fn menu_separator(id: Id, style: &crate::menu::MenuStyle) -> Decl {
 /// The size class is the text's own: a plain container hugs at zero, and a nowrap line is
 /// capped by that hint, so the node would measure and place at no width at all. `max_width`
 /// is the room the line owns; a line past it ends with an ellipsis.
-fn menu_text(
-    id: Id,
-    mut block: ui_core::text::TextBlock,
-    ink: Color,
-    max_width: f32,
-) -> Decl {
+fn menu_text(id: Id, mut block: ui_core::text::TextBlock, ink: Color, max_width: f32) -> Decl {
     block.max_lines = Some(1);
     let size = block.runs.first().map_or(0.0, |run| run.style.size);
     let mut decl = Decl::container(id, NodeKind::Text).size(SizeClass {
@@ -6272,6 +6476,8 @@ fn menu_text(
         selection: None,
         composing: None,
         nowrap: true,
+        inline: None,
+        wrap_width: ui_core::content::WrapWidth::Exact(f32::INFINITY),
     };
     decl
 }
@@ -6417,11 +6623,9 @@ impl<A: App> AppLoop<A> {
         // as `Change::Paste`. Latest request wins, so a read that never answers cannot
         // misroute a later paste.
         if id == S::PASTE {
-            self.paste_target = match self.editing {
-                Some(_) => None,
-                // The app's own root, not the surface wrapper the menu hangs beside.
-                None => self.focused.or(self.app_root),
-            };
+            // The app's own root, not the surface wrapper the menu hangs beside. A caret
+            // does not take this away: a file list is not text, and the caret would drop it.
+            self.paste_target = self.focused.or(self.app_root);
             self.clipboard
                 .push(crate::clipboard::ClipboardCommand::RequestPaste {
                     kind: crate::clipboard::ClipboardKind::Selection,
@@ -6633,9 +6837,19 @@ impl<A: App> AppLoop<A> {
     /// painted behind the dialog instead of freezing on its last frame.
     pub fn set_input_blocked(&mut self, blocked: bool) {
         self.input_blocked = blocked;
+        if let Some(lane) = self.template.as_mut() {
+            lane.set_blocked(blocked);
+        }
     }
 
     pub fn dispatch(&mut self, event: ui_core::Event) -> bool {
+        if let Some(lane) = self.template.as_mut() {
+            let ran = lane.handle(&event);
+            // The lane asks for a frame when routing moved or a handler wrote a signal;
+            // the loop reads the same flag for both lanes.
+            self.dispatched |= lane.is_dirty();
+            return ran;
+        }
         if self.input_blocked {
             return false;
         }
@@ -6831,8 +7045,7 @@ impl<A: App> AppLoop<A> {
                 self.wheel_lock = None;
                 if *button == ui_core::PointerButton::Primary {
                     // Where this press stands in its burst, decided before anything it means.
-                    self.pressed_clicks =
-                        self.click_burst(ui_core::PointerButton::Primary, *pos);
+                    self.pressed_clicks = self.click_burst(ui_core::PointerButton::Primary, *pos);
                     // A press outside an open popup asks it to close: the light dismiss every
                     // flyout has, judged here because only the engine knows both rectangles.
                     self.dismissed = match self.menu.as_ref() {
@@ -6871,12 +7084,9 @@ impl<A: App> AppLoop<A> {
                             // not a control press, so it never splats ink or reports a click.
                             // A text view inside an input is not one: its press places the caret.
                             let inside = !self.modifiers.shift
-                                && self
-                                    .text_index_at(node, *pos)
-                                    .is_some_and(|index| {
-                                        self.span_of(node)
-                                            .is_some_and(|span| span.covers(index))
-                                    });
+                                && self.text_index_at(node, *pos).is_some_and(|index| {
+                                    self.span_of(node).is_some_and(|span| span.covers(index))
+                                });
                             if inside {
                                 // A press inside the selection is how the text leaves as a
                                 // drag; a click that never travels collapses it on release.
@@ -6887,13 +7097,12 @@ impl<A: App> AppLoop<A> {
                                 self.select_drag = None;
                             } else {
                                 self.selection_drag = None;
-                                requested |=
-                                    self.begin_selection(
-                                        node,
-                                        *pos,
-                                        self.modifiers.shift,
-                                        self.pressed_clicks,
-                                    );
+                                requested |= self.begin_selection(
+                                    node,
+                                    *pos,
+                                    self.modifiers.shift,
+                                    self.pressed_clicks,
+                                );
                             }
                             self.pressed = None;
                             self.press_at = None;
@@ -7035,8 +7244,7 @@ impl<A: App> AppLoop<A> {
                     let request = self.menu_for(*pos).is_none().then_some(hit).flatten();
                     match (owner, transfer) {
                         (Some(node), _) => {
-                            let clicks =
-                                self.click_burst(ui_core::PointerButton::Secondary, *pos);
+                            let clicks = self.click_burst(ui_core::PointerButton::Secondary, *pos);
                             self.secondary = Some(SecondaryPress {
                                 node: Some(node),
                                 at: *pos,
@@ -7045,18 +7253,11 @@ impl<A: App> AppLoop<A> {
                                 request,
                             });
                             if let Some(on) = drag {
-                                self.drag.press(
-                                    on,
-                                    *pos,
-                                    ui_core::PointerButton::Secondary,
-                                );
+                                self.drag.press(on, *pos, ui_core::PointerButton::Secondary);
                             }
                             requested |= self.app_changed(
                                 node,
-                                ui_core::change::Change::Secondary {
-                                    down: true,
-                                    clicks,
-                                },
+                                ui_core::change::Change::Secondary { down: true, clicks },
                             );
                         }
                         (None, Some(on)) => {
@@ -7086,9 +7287,9 @@ impl<A: App> AppLoop<A> {
                     // declared `MIDDLE` hears the press, and nothing else does.
                     let owner = self.hit.topmost_consumer(*pos).and_then(|nid| {
                         self.tree.get(nid).map(|n| n.id).and_then(|id| {
-                            self.tree
-                                .find_by_id(id)
-                                .and_then(|nid| self.ancestor_with_sense(nid, ui_core::Sense::MIDDLE))
+                            self.tree.find_by_id(id).and_then(|nid| {
+                                self.ancestor_with_sense(nid, ui_core::Sense::MIDDLE)
+                            })
                         })
                     });
                     if let Some(node) = owner {
@@ -7096,10 +7297,7 @@ impl<A: App> AppLoop<A> {
                         self.middle = Some((node, clicks));
                         requested |= self.app_changed(
                             node,
-                            ui_core::change::Change::Middle {
-                                down: true,
-                                clicks,
-                            },
+                            ui_core::change::Change::Middle { down: true, clicks },
                         );
                     }
                 }
@@ -7292,6 +7490,7 @@ impl<A: App> AppLoop<A> {
                 match content.text().filter(|_| self.editing.is_some()) {
                     Some(text) => {
                         self.goal_x = None;
+                        self.paste_target = None;
                         if let Some((owner, sel)) = self.editing
                             && let Some(value) = self.text_input_value(owner)
                         {
@@ -7311,7 +7510,8 @@ impl<A: App> AppLoop<A> {
                         }
                     }
                     // No caret took it, so the whole payload belongs to the app: a file
-                    // list has no text for an editor to insert.
+                    // list has no text for an editor to insert, and a caret open elsewhere
+                    // must not swallow it.
                     None => match self.paste_target.take() {
                         Some(target) => {
                             requested |= self.app_changed(
@@ -9238,301 +9438,29 @@ impl<A: App> AppLoop<A> {
         self.editing
     }
 
-    /// Per-node fingerprint of the painted primitives from last frame.
+    /// Diff this frame's pixels against the last frame's and collect the damage.
     ///
     /// Geometry alone is not enough: changing a label, a colour or a glyph position
-    /// leaves the rect identical while the pixels differ.
-    /// Backdrop read distance for `id`, or `None` when it does not filter its backdrop.
-    fn backdrop_pad(&self, id: Id) -> Option<f32> {
-        self.tree
-            .find_by_id(id)
-            .and_then(|nid| self.tree.get(nid))
-            .and_then(|n| n.data.params())
-            .and_then(|p| p.backdrop_blur)
-            .map(|b| b.radius as f32)
-    }
-
+    /// leaves the rect identical while the pixels differ, and layer opacity and backdrops
+    /// live outside every primitive. All three travel in one [`ui_core::damage::FramePrints`].
     fn compute_damage(&mut self) {
-        let current = self.prim_fingerprints();
-        // Backdrop nodes are resolved after the ordinary ones: their pixels depend on what
-        // changed, not on their own primitives, so they inherit damage rather than claim it.
-        let mut frosts: Vec<(Rect, f32)> = Vec::new();
-        for (id, (ink_now, fp_now)) in &current {
-            match self.node_prints.get(id) {
-                // An identical fingerprint means this node contributes identical pixels.
-                Some((_, fp_before)) if fp_before == fp_now => {
-                    if let Some(pad) = self.backdrop_pad(*id) {
-                        frosts.push((*ink_now, pad));
-                    }
-                }
-                Some((ink_before, _)) => {
-                    // old ∪ new: the vacated area must be cleared too.
-                    self.damage.add(*ink_before);
-                    self.damage.add(*ink_now);
-                }
-                None => self.damage.add(*ink_now),
-            }
-        }
-        for (id, (ink_before, _)) in &self.node_prints {
-            if !current.contains_key(id) {
-                self.damage.add(*ink_before);
-            }
-        }
-        self.node_prints = current;
-        // A layer's opacity and effects are not primitives: a change to them alone leaves
-        // every fingerprint intact, so the layer's own area has to be claimed here.
-        let layers: Vec<(Rect, Vec<ui_core::Effect>)> = self
-            .resolved
-            .layers
-            .iter()
-            .map(|l| (l.bounds, l.effects.clone()))
-            .collect();
-        for (bounds, effects) in &layers {
-            let same = self
-                .layer_prints
-                .iter()
-                .any(|(b, e)| b == bounds && e == effects);
-            if !same {
-                self.damage.add(*bounds);
-            }
-        }
-        // A layer that disappears still changes the pixels under it, so its old bounds
-        // need damage; a settled fade drops its layer on exactly the last frame shown.
-        for (bounds, _) in &self.layer_prints {
-            if !layers.iter().any(|(b, _)| b == bounds) {
-                self.damage.add(*bounds);
-            }
-        }
-        self.layer_prints = layers;
-        // A backdrop writes no primitive of its own, so a node that only frosts never enters
-        // `node_prints`: moving it, retuning it or removing it would leave its blur behind.
-        // The whole entry is compared — rect, clip, corners, radius, sigma and material — so
-        // any change to what the frost paints counts as one.
-        let now = std::mem::take(&mut self.backdrops_now);
-        for (id, entry) in &now {
-            match self.backdrops.get(id) {
-                Some(before) if before == entry => {}
-                Some(before) => {
-                    self.damage.add(before.rect);
-                    self.damage.add(entry.rect);
-                }
-                None => self.damage.add(entry.rect),
-            }
-        }
-        for (id, before) in &self.backdrops {
-            if !now.contains_key(id) {
-                self.damage.add(before.rect);
-            }
-        }
-        // A settled frost with no primitives of its own still has to inherit damage from
-        // what it blurs; the loop above only covers nodes that appear in `node_prints`.
-        for (id, entry) in &now {
-            if !self.node_prints.contains_key(id) && self.backdrops.get(id) == Some(entry) {
-                frosts.push((entry.rect, entry.radius as f32));
-            }
-        }
-        self.backdrops = now;
-        // A frost only needs repainting where something under it actually changed.
-        // Take the snapshot once: a frost must react to what changed under it, not to the
-        // damage other frosts have already inherited.
-        let inherited = self.damage.snapshot();
-        let margin = |pad: f32| ui_core::geom::Insets::all(pad);
-        for (ink, pad) in frosts {
-            // The widened rect is a *probe* only: it decides whether a change can reach the
-            // frost. What gets painted is always the change clipped back to the frost.
-            let probe = margin(pad).expand(ink);
-            let reached = inherited
-                .rects(ink)
-                .iter()
-                .any(|r| r.intersection(probe).is_some());
-            // Any change within the kernel's reach alters every output pixel, because the
-            // convolution re-reads a neighbourhood around each one. The whole frost is the
-            // damaged region, not just the overlap.
-            if reached {
-                self.damage.add(ink);
-            }
-        }
+        let current = ui_core::damage::FramePrints {
+            nodes: self.prim_fingerprints(),
+            layers: ui_core::damage::layer_prints(&self.resolved),
+            backdrops: ui_core::damage::backdrop_prints(&self.resolved, |nid| {
+                self.tree.get(nid).map(|node| node.id)
+            }),
+        };
+        ui_core::damage::diff_frame(&current, &mut self.prints, &mut self.damage);
     }
 
     /// Union ink rect and content hash per owning node, taken from the resolved list.
     fn prim_fingerprints(&self) -> FastMap<Id, (Rect, u64)> {
-        use std::hash::{Hash, Hasher};
-
-        let list = &self.resolved;
-        let mut acc: FastMap<Id, (Rect, FastHasher)> = FastMap::default();
-        let mut note = |nid: ui_core::NodeId, ink: Rect, fill: &mut dyn FnMut(&mut FastHasher)| {
-            let Some(node) = self.tree.get(nid) else {
-                return;
-            };
-            let entry = acc.entry(node.id).or_insert_with(|| {
-                let mut hasher = FastHasher::default();
-                // The node id seeds the hash so two nodes never collide by content alone.
-                node.id.hash(&mut hasher);
-                (Rect::ZERO, hasher)
-            });
-            entry.0 = union_rect(entry.0, ink);
-            fill(&mut entry.1);
-        };
-
-        for op in &list.ops {
-            let ui_core::draw::Op::Prim(prim) = op else {
-                continue;
-            };
-            match prim.kind {
-                PrimKind::Shadow => {
-                    let i = prim.index as usize;
-                    let p = &list.prims.shadows[i];
-                    // The shader pads the quad past `rect`; damage has to claim all of it.
-                    note(list.owners.shadows[i], p.painted(), &mut |h| {
-                        hash_rect(&p.rect, h);
-                        hash_color(&p.colour, h);
-                        p.blur.to_bits().hash(h);
-                        p.dy.to_bits().hash(h);
-                    });
-                }
-                PrimKind::Image => {
-                    let i = prim.index as usize;
-                    let p = &list.prims.images[i];
-                    // The texture slot is minted afresh every frame; the picture behind it
-                    // is identified by its buffer, which an app replaces without moving the
-                    // node — or, for a canvas, by the version that painted it.
-                    let (picture, canvas) =
-                        list.images.get(p.texture as usize).map_or((0, 0), |entry| {
-                            match &entry.source {
-                                ui_core::draw::ImageSource::Pixels(_) => (entry.picture_id(), 0),
-                                ui_core::draw::ImageSource::Canvas(id) => (
-                                    id.0 as usize,
-                                    self.canvas_versions.get(&id.0).copied().unwrap_or(0),
-                                ),
-                            }
-                        });
-                    note(list.owners.images[i], p.rect, &mut |h| {
-                        hash_rect(&p.rect, h);
-                        h.write(&p.texture.to_le_bytes());
-                        hash_rect(&p.src, h);
-                        picture.hash(h);
-                        canvas.hash(h);
-                    });
-                }
-                PrimKind::Rect => {
-                    let i = prim.index as usize;
-                    let p = &list.prims.rects[i];
-                    let owner = list.owners.rects[i];
-                    note(owner, p.rect, &mut |h| {
-                        hash_rect(&p.rect, h);
-                        for c in [p.radius.tl, p.radius.tr, p.radius.br, p.radius.bl] {
-                            c.to_bits().hash(h);
-                        }
-                        hash_color(&p.fill, h);
-                        match &p.border {
-                            Some((c, w)) => {
-                                true.hash(h);
-                                hash_color(c, h);
-                                w.to_bits().hash(h);
-                            }
-                            None => false.hash(h),
-                        }
-                    });
-                }
-                PrimKind::Sector => {
-                    let i = prim.index as usize;
-                    let p = &list.prims.sectors[i];
-                    note(list.owners.sectors[i], p.bounds, &mut |h| {
-                        hash_rect(&p.bounds, h);
-                        hash_color(&p.colour, h);
-                        let s = &p.sector;
-                        for v in [
-                            s.centre.x,
-                            s.centre.y,
-                            s.radius,
-                            s.thickness,
-                            s.trim.0,
-                            s.trim.1,
-                        ] {
-                            v.to_bits().hash(h);
-                        }
-                        s.round_caps.hash(h);
-                    });
-                }
-                PrimKind::Ellipse => {
-                    let i = prim.index as usize;
-                    let p = &list.prims.ellipses[i];
-                    note(list.owners.ellipses[i], p.bounds, &mut |h| {
-                        hash_rect(&p.bounds, h);
-                        hash_color(&p.fill, h);
-                        hash_color(&p.colour, h);
-                        for v in [p.centre.x, p.centre.y, p.radii.0, p.radii.1, p.thickness] {
-                            v.to_bits().hash(h);
-                        }
-                    });
-                }
-                PrimKind::Line => {
-                    let i = prim.index as usize;
-                    let p = &list.prims.lines[i];
-                    note(list.owners.lines[i], p.bounds(), &mut |h| {
-                        for v in [p.from.x, p.from.y, p.to.x, p.to.y, p.thickness] {
-                            v.to_bits().hash(h);
-                        }
-                        hash_color(&p.colour, h);
-                    });
-                }
-                PrimKind::Glyph => {
-                    let i = prim.index as usize;
-                    let p = &list.prims.glyphs[i];
-                    let owner = list.owners.glyphs[i];
-                    note(owner, p.rect, &mut |h| {
-                        hash_rect(&p.rect, h);
-                        hash_rect(&p.atlas, h);
-                        p.alpha.to_bits().hash(h);
-                        hash_color(&p.color, h);
-                    });
-                }
-                PrimKind::Text => {
-                    let i = prim.index as usize;
-                    let p = &list.prims.texts[i];
-                    let owner = list.owners.texts[i];
-                    // The width is only an estimate, and the digest only has to be stable:
-                    // flattening the block for either would build its span table, and this
-                    // runs for every text on the page every frame.
-                    let chars: usize = p.block.runs.iter().map(|r| r.text.chars().count()).sum();
-                    let style = p
-                        .block
-                        .runs
-                        .first()
-                        .map_or_else(Default::default, |r| r.style);
-                    let ink = Rect::new(
-                        p.origin.x,
-                        p.origin.y,
-                        style.size * chars as f32 * 0.6,
-                        style.size * 1.3,
-                    );
-                    note(owner, ink, &mut |h| {
-                        for run in &p.block.runs {
-                            run.text.hash(h);
-                        }
-                        style.size.to_bits().hash(h);
-                        hash_color(&p.ink, h);
-                    });
-                }
-                PrimKind::Math => {
-                    let i = prim.index as usize;
-                    let p = &list.prims.maths[i];
-                    let owner = list.owners.maths[i];
-                    let ink =
-                        Rect::new(p.origin.x, p.origin.y, p.formula.width, p.formula.height());
-                    note(owner, ink, &mut |h| {
-                        // The display list is what pixels depend on; the family picks glyphs.
-                        format!("{:?}", p.formula).hash(h);
-                        p.family.hash(h);
-                        hash_color(&p.ink, h);
-                    });
-                }
-            }
-        }
-
-        acc.into_iter()
-            .map(|(id, (ink, hasher))| (id, (ink, hasher.finish())))
-            .collect()
+        ui_core::damage::fingerprints(
+            &self.resolved,
+            |nid| self.tree.get(nid).map(|node| node.id),
+            |id| self.canvases.version(id),
+        )
     }
 
     /// Paint the subtree, wrapping group-opacity nodes in an offscreen layer.
@@ -9562,7 +9490,10 @@ impl<A: App> AppLoop<A> {
     /// A panel the host has not placed yet counts as one: it is held back for the frame
     /// the host decided in, rather than painted in the window and moved out of it.
     fn is_platform_panel(&self, nid: ui_core::NodeId) -> bool {
-        self.tree.platform_panels().iter().any(|panel| panel.node == nid)
+        self.tree
+            .platform_panels()
+            .iter()
+            .any(|panel| panel.node == nid)
             && self.panel_presentation.get(&nid) != Some(&false)
     }
 
@@ -9614,9 +9545,6 @@ impl<A: App> AppLoop<A> {
                 .resolve_into(&list, scale, &mut resolved);
             self.panel_views.push((panel.node, resolved));
         }
-        // The root's damage has already been diffed; a panel's frosts belong to the surface
-        // that shows the panel, and would otherwise be diffed into the root next frame.
-        self.backdrops_now.clear();
     }
 
     /// Whether a kernel layer is large enough that reusing its output beats recomputing it.
@@ -9643,7 +9571,9 @@ impl<A: App> AppLoop<A> {
         if node.mask.is_empty() && !is_root {
             return;
         }
-        // A presence scale wraps the whole subtree: shapes, clips, layers and glyphs alike.
+        // A presence scale wraps the whole subtree about its centre. A declared scale sits
+        // inside it and turns about the node's own top-left, so the box keeps growing down
+        // and right from where layout put it.
         let outer = self.list.transform;
         let outer_shape = self.list.shape_scale;
         if (node.presence_scale - 1.0).abs() > 1e-6 {
@@ -9654,17 +9584,14 @@ impl<A: App> AppLoop<A> {
                 None => own,
             });
         }
-        // A declared scale sits inside the presence one and turns about the node's own
-        // top-left, so the box keeps growing down and right from where layout put it.
-        if let Some(params) = node.data.params()
-            && (params.scale - 1.0).abs() > 1e-6
-        {
-            let own = ui_core::draw::Transform::about(node.visual_rect().origin, params.scale);
+        let declared_scale = node.paint.current.scale;
+        if (declared_scale - 1.0).abs() > 1e-6 {
+            let own = ui_core::draw::Transform::about(node.visual_rect().origin, declared_scale);
             self.list.transform = Some(match self.list.transform {
                 Some(outer) => outer.then(own),
                 None => own,
             });
-            self.list.shape_scale *= params.scale;
+            self.list.shape_scale *= declared_scale;
         }
 
         // Layout intersected every declared clip down the tree; paint has to honour it.
@@ -9683,8 +9610,11 @@ impl<A: App> AppLoop<A> {
         let backdrops_before = self.list.backdrops.len();
         // Presence folds into group opacity, so an entering subtree fades as one unit.
         let (opacity, effects) = match &node.data {
-            NodeData::Container(p) => (p.opacity * node.presence_alpha, p.effects.clone()),
-            _ => (1.0, Vec::new()),
+            NodeData::Container(p) => (
+                node.paint.current.opacity * node.presence_alpha,
+                p.effects.clone(),
+            ),
+            _ => (node.paint.current.opacity, Vec::new()),
         };
         let offscreen = matches!(&node.data, NodeData::Container(p) if p.offscreen);
         // A kernel re-reads its neighbours, which is the work worth keeping; an opacity-only
@@ -9801,6 +9731,7 @@ impl<A: App> AppLoop<A> {
                 }
                 _ => {
                     let entry = ui_core::draw::BackdropEntry {
+                        owner: nid,
                         rect: visual,
                         // The frost is cut by the same clip as the box it shades: a panel
                         // sliding inside its window must not blur the page it hangs over.
@@ -9811,7 +9742,6 @@ impl<A: App> AppLoop<A> {
                         material: blur.material,
                     };
                     self.list.push_backdrop(entry);
-                    self.backdrops_now.insert(node.id, entry);
                 }
             }
         }
@@ -9823,83 +9753,28 @@ impl<A: App> AppLoop<A> {
             } => Some(spec),
             _ => None,
         }) {
-            let key = (spec.id, spec.sampling);
-            if !self.image_slots.contains_key(&key)
-                && let Some(image) = self.images.get(&spec.id)
-            {
-                let slot = self.list.push_image(ui_core::draw::ImageEntry {
-                    sampling: spec.sampling,
-                    ..image.entry.clone()
-                });
-                self.image_slots.insert(key, slot);
-            }
+            self.images.prepare(&mut self.list, spec);
         }
         let images = &self.images;
-        let slots = &self.image_slots;
         ui_core::draw::push_shapes(&mut self.list, nid, node, visual, |spec, dest| {
-            let entry = &images.get(&spec.id)?.entry;
-            let (dest, src) = spec.fit.place(dest, (entry.width, entry.height));
-            Some(ui_core::draw::ImagePrim {
-                rect: dest,
-                corners,
-                texture: *slots.get(&(spec.id, spec.sampling))?,
-                src,
-            })
+            images.prim(spec, dest, corners)
         });
-        if let ui_core::NodeData::Text {
-            block,
-            ink,
-            caret,
-            selection,
-            composing,
-            ..
-        } = &node.data
-        {
-            // A caret blinks while an input is being edited; the engine owns the clock, so
-            // every field on every design system blinks the same way without a timer each.
-            // Recorded before the gate: the dark half still owes the engine a wake, or the
-            // caret would go out and never come back.
-            self.caret_painted |= caret.is_some() && self.editing.is_some();
-            let caret = if self.editing.is_some() && !self.caret_blink_lit(self.frame_now) {
-                None
-            } else {
-                *caret
-            };
-            self.list.push_text(
-                nid,
-                TextPrim {
-                    block: block.clone(),
-                    origin: text_origin(node),
-                    max_width: node.wrap_width,
-                    layout: node.inline.clone(),
-                    height: text_height(node),
-                    ink: *ink,
-                    caret,
-                    selection: selection.clone(),
-                    composing: composing.clone(),
-                    zoom: None,
-                    shape_scale: 1.0,
-                },
-            );
+        // A caret blinks while an input is being edited; the engine owns the clock, so
+        // every field on every design system blinks the same way without a timer each.
+        // Recorded before the gate: the dark half still owes the engine a wake, or the
+        // caret would go out and never come back.
+        let editing = self.editing.is_some_and(|(id, _)| id == node.id);
+        if editing {
+            self.caret_painted = true;
         }
-        if let ui_core::NodeData::Math {
-            formula,
-            family,
-            ink,
-        } = &node.data
-        {
-            self.list.push_math(
-                nid,
-                ui_core::draw::MathPrim {
-                    formula: formula.clone(),
-                    family: family.clone(),
-                    origin: text_origin(node),
-                    ink: *ink,
-                    zoom: None,
-                    shape_scale: 1.0,
-                },
-            );
-        }
+        let blink = editing.then(|| self.caret_blink_lit(self.frame_now));
+        node.data.paint(&mut ui_core::content::PaintCtx {
+            list: &mut self.list,
+            owner: nid,
+            rect: visual,
+            padding: node.box_model.padding,
+            blink,
+        });
     }
 
     /// A scrollbar's opacity this frame: the fade's value for a bar the engine fades, full
@@ -10375,19 +10250,8 @@ fn composed_input(value: &str, preedit: Option<&ui_core::Preedit>, caret: usize)
 
 /// Corner shape this node clips and paints with; `Corners::ZERO` when it has none.
 fn node_corners(node: &ui_core::Node) -> ui_core::Corners {
-    // A declared curve wins: the shapes are what this frame happens to paint, and a hover
-    // layer or a ripple outliving its state layer would otherwise move the curve.
-    if let Some(stated) = node.data.params().and_then(|p| p.corners) {
-        return stated;
-    }
-    // The clip curve follows the node's own box shape; sub-shapes never clip children.
-    node.shapes
-        .iter()
-        .find_map(|s| match s {
-            ui_core::draw::Shape::Box { corners, .. } => Some(*corners),
-            _ => None,
-        })
-        .unwrap_or(ui_core::Corners::ZERO)
+    // The resolved radius already follows the declaration, including a running leg.
+    node.paint.current.radius
 }
 
 /// The rect and curve of one painted shape, in the node's own space; a shadow has neither.
@@ -10397,9 +10261,9 @@ fn node_shape_rect(
     index: usize,
 ) -> Option<(Rect, ui_core::geom::Corners)> {
     match node.shapes.get(index)? {
-        ui_core::draw::Shape::Box { corners, .. } => Some((
+        ui_core::draw::Shape::Box { .. } => Some((
             Rect::from_origin_size(ui_core::geom::Point::ZERO, visual.size),
-            *corners,
+            node.paint.current.radius,
         )),
         ui_core::draw::Shape::Rect { rect, corners, .. } => Some((*rect, *corners)),
         ui_core::draw::Shape::Outline { corners, .. } => Some((
@@ -10426,19 +10290,4 @@ fn union_rect(a: Rect, b: Rect) -> Rect {
     let max_x = a.max_x().max(b.max_x());
     let max_y = a.max_y().max(b.max_y());
     Rect::new(min_x, min_y, max_x - min_x, max_y - min_y)
-}
-
-fn hash_rect(r: &Rect, h: &mut impl std::hash::Hasher) {
-    use std::hash::Hash;
-    r.origin.x.to_bits().hash(h);
-    r.origin.y.to_bits().hash(h);
-    r.size.w.to_bits().hash(h);
-    r.size.h.to_bits().hash(h);
-}
-
-fn hash_color(c: &ui_core::geom::Color, h: &mut impl std::hash::Hasher) {
-    use std::hash::Hash;
-    for v in [c.r, c.g, c.b, c.a] {
-        v.to_bits().hash(h);
-    }
 }

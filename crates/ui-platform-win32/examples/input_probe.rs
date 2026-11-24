@@ -74,17 +74,27 @@ fn windows_main() -> Result<(), String> {
     );
     ok &= expect(
         "a press names the primary button",
-        events.iter().any(|event| matches!(
-            event,
-            Event::PointerPressed { button: PointerButton::Primary, .. }
-        )),
+        events.iter().any(|event| {
+            matches!(
+                event,
+                Event::PointerPressed {
+                    button: PointerButton::Primary,
+                    ..
+                }
+            )
+        }),
     );
     ok &= expect(
         "a release follows the press",
-        events.iter().any(|event| matches!(
-            event,
-            Event::PointerReleased { button: PointerButton::Primary, .. }
-        )),
+        events.iter().any(|event| {
+            matches!(
+                event,
+                Event::PointerReleased {
+                    button: PointerButton::Primary,
+                    ..
+                }
+            )
+        }),
     );
     ok &= expect(
         "a notch scrolls down by one step",
@@ -94,9 +104,9 @@ fn windows_main() -> Result<(), String> {
     );
     ok &= expect(
         "a wheel tilted right scrolls sideways by one step",
-        events
-            .iter()
-            .any(|event| matches!(event, Event::Scroll { delta, .. } if *delta == Point::new(48.0, 0.0))),
+        events.iter().any(
+            |event| matches!(event, Event::Scroll { delta, .. } if *delta == Point::new(48.0, 0.0)),
+        ),
     );
     ok &= expect(
         "a character arrives as text",

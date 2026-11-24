@@ -5,9 +5,9 @@ use ui_core::geom::Color;
 use ui_core::layout::{AxisSize, Grow, SizeClass};
 use ui_core::tree::ImageFit;
 use ui_core::{Id, NodeKind, Sense};
-use ui_platform::view::App;
+use ui_host::{App, AppCtx, Root, WindowCtx, WindowId};
 use ui_platform::{Container, Element};
-use ui_style::{Env, Style, StyleScope};
+use ui_style::{Style, StyleScope};
 use ui_widgets::Cx;
 use ui_widgets_glass::{BAR_H, GlassTab, GlassTabBar, pack_of};
 
@@ -117,8 +117,8 @@ pub(crate) fn ink_muted() -> Color {
 }
 
 impl App for LiquidGlassApp {
-    fn view(&mut self, info: &mut ui_core::cx::Cx<'_>) -> Box<dyn Element> {
-        let env = Env::with_scope(
+    fn view(&mut self, _window: &mut WindowCtx, info: &mut ui_core::cx::Cx<'_>) -> Root {
+        let env = ui_style::with_scope(
             None,
             StyleScope {
                 appearance: ui_design::Appearance::Dark,
@@ -132,7 +132,7 @@ impl App for LiquidGlassApp {
         let bar = self.tab_bar(&mut cx);
         // The photo is the surface every pane refracts: the reference's scaffold paints
         // one behind the whole app.
-        Box::new(
+        Root::Element(Box::new(
             Container::new(Id::str("root"), NodeKind::Column)
                 .size(SizeClass {
                     width: AxisSize::fill(0.0, 0.0),
@@ -157,10 +157,16 @@ impl App for LiquidGlassApp {
                         .child(body),
                 ))
                 .child(bar),
-        )
+        ))
     }
 
-    fn changed(&mut self, id: Id, change: Change) -> bool {
+    fn changed(
+        &mut self,
+        _window: WindowId,
+        id: Id,
+        change: Change,
+        _ctx: &mut AppCtx,
+    ) -> bool {
         match change {
             Change::Selected(Some(target)) => {
                 if let Some(tab) = Tab::all().into_iter().find(|t| t.id() == target) {

@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use ui_platform::watch::{DirectoryWatcher, WatchGuard};
-use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
     FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
@@ -103,7 +105,10 @@ fn run(path: &Path, stop: SharedHandle, changed: Arc<dyn Fn() + Send + Sync>) {
     } {
         Ok(handle) => handle,
         Err(error) => {
-            log::warn!("ui-platform-win32: cannot watch {}: {error}", path.display());
+            log::warn!(
+                "ui-platform-win32: cannot watch {}: {error}",
+                path.display()
+            );
             return;
         }
     };

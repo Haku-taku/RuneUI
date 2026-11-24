@@ -1,8 +1,51 @@
 //! Hit testing: which node receives a pointer event.
 
+use crate::content::Content;
 use crate::geom::{Point, Rect};
 use crate::id::NodeId;
-use crate::tree::Tree;
+use crate::sense::Sense;
+use crate::tree::{NodeKind, Tree};
+
+/// How a node kind participates in hit testing. An engine rule, not an app one:
+/// text paints but must not swallow the pointer, or a label steals its container's
+/// hover and every click lands on the wrong node.
+pub fn hit_behavior(kind: NodeKind, sense: Sense, disabled: bool) -> HitBehavior {
+    // An inert node takes nothing: no press, no hover, no drop.
+    if disabled {
+        return HitBehavior::Ignore;
+    }
+    // A node that lets hover through stays in the index but never ends the search.
+    if sense.contains(Sense::PASS_THROUGH) {
+        return HitBehavior::PassThrough;
+    }
+    match kind {
+        // Only text that asked to be selectable takes the pointer; every other label
+        // stays inert so it cannot steal the click of the control it sits in.
+        NodeKind::Text if sense.contains(Sense::SELECT) => HitBehavior::Opaque,
+        NodeKind::Text => HitBehavior::Ignore,
+        _ => HitBehavior::Opaque,
+    }
+}
+
+/// How an element participates in hit testing, after the engine's own rules.
+///
+/// Disabled and pass-through are engine rules; what the content takes is the content's
+/// own answer, so a label stays inert without the engine naming a content type.
+pub fn content_hit_behavior(
+    content: Option<&dyn Content>,
+    sense: Sense,
+    disabled: bool,
+) -> HitBehavior {
+    // An inert node takes nothing: no press, no hover, no drop.
+    if disabled {
+        return HitBehavior::Ignore;
+    }
+    // A node that lets hover through stays in the index but never ends the search.
+    if sense.contains(Sense::PASS_THROUGH) {
+        return HitBehavior::PassThrough;
+    }
+    content.map_or(HitBehavior::Opaque, |content| content.hit_behavior(sense))
+}
 
 /// How a node participates in hit testing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -245,6 +288,55 @@ impl HitIndex {
                 z: order as u32,
             });
         }
+    }
+}
+
+/// The node a pointer at `point` lands on in a laid-out template tree.
+///
+/// Paint order decides: a child is drawn over its parent and a later sibling over
+/// an earlier one, so the deepest, latest consumer inside the clip wins. A node
+/// whose behaviour is not [`HitBehavior::Opaque`] takes nothing.
+pub fn hit_test_template(
+    reconciler: &crate::reconcile::Reconciler,
+    point: Point,
+) -> Option<NodeId> {
+    let mut found = None;
+    if let Some(root) = reconciler.root() {
+        test_template_node(reconciler, root, point, &mut found);
+    }
+    found
+}
+
+fn test_template_node(
+    reconciler: &crate::reconcile::Reconciler,
+    id: NodeId,
+    point: Point,
+    found: &mut Option<NodeId>,
+) {
+    let Some(node) = reconciler.node(id) else {
+        return;
+    };
+    let interaction = &node.element.interaction;
+    let behavior = content_hit_behavior(
+        node.element.content.as_deref(),
+        interaction.sense,
+        interaction.disabled,
+    );
+    // The box and the clip answer first; a content with a non-rectangular shape refines it.
+    let visual = node.element.state.visual_rect();
+    if behavior == HitBehavior::Opaque
+        && visual.contains(point)
+        && node.element.state.clip.mask.contains(point)
+        && node
+            .element
+            .content
+            .as_deref()
+            .is_none_or(|content| content.hit_test(visual, point))
+    {
+        *found = Some(id);
+    }
+    for child in &node.children {
+        test_template_node(reconciler, *child, point, found);
     }
 }
 

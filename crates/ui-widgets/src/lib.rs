@@ -12,6 +12,7 @@ mod icon_codepoints;
 pub mod list;
 pub mod markdown;
 pub mod math;
+pub mod messages;
 pub mod pressable;
 pub mod scaffold;
 pub mod scroll;
@@ -26,6 +27,7 @@ pub mod widget;
 
 pub use button::Button;
 pub use cx::{Cx, NodeCx};
+pub use ui_core::MotionPreference;
 pub use group::GroupPosition;
 pub use file_icon::file_icon;
 pub use icon::{Icon, IconSet, IconSource, SF_SYMBOLS_FAMILY};
@@ -34,6 +36,7 @@ pub use markdown::{
     CodeHeight, CodeOptions, CodeStyle, ImageSource, ImageTexture, Markdown, MathEditing,
 };
 pub use math::{Math, MathErrorStyle};
+pub use messages::Messages;
 pub use pressable::Pressable;
 pub use scaffold::ScaffoldSpec;
 pub use scroll::{RowHeights, RowWindow, Scroll};

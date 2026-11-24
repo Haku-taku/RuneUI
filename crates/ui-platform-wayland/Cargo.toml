@@ -59,7 +59,3 @@ global-hotkeys = []
 file-icons = ["dep:ui-icon-theme"]
 default = ["global-hotkeys"]
 system-fonts = ["ui-text-fontique/system", "ui-platform/system-fonts"]
-
-[[example]]
-name = "window_gpu"
-required-features = ["gpu"]

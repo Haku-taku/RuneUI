@@ -16,7 +16,7 @@ fn build(
 ) -> (Box<dyn Widget>, Decl, ui_widgets::WidgetState) {
     let mut core = ui_core::cx::Cx::new(store, 0, 400, 200, now, 0.0, 1.0, None);
     core.route(routing);
-    let mut cx = ui_widgets::Cx::new(&mut core, ui_style::Env::root());
+    let mut cx = ui_widgets::Cx::new(&mut core, ui_core::Env::root());
     let control =
         Md3Kit::with_scope(ui_style::StyleScope::default(), params).radio(ID, selected, &mut cx);
     let state = cx.state(ID);

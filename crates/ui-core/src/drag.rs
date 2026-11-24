@@ -19,29 +19,37 @@ pub fn past_threshold(from: Point, to: Point) -> bool {
 }
 
 /// Where a drag currently is.
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
-pub enum DragState {
+///
+/// Generic over the handle naming the owner: the element lane keys by the user's [`Id`],
+/// the template lane by the retained [`crate::NodeId`]. The gesture is the same either way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DragState<T = Id> {
     /// Nothing pressed.
-    #[default]
     Idle,
     /// Pressed on `on` at `at` with `button`, but not yet past the threshold.
     Pressed {
-        on: Id,
+        on: T,
         at: Point,
         button: PointerButton,
     },
     /// Moving; `on` keeps receiving moves even outside its own rect.
     Dragging {
-        on: Id,
+        on: T,
         from: Point,
         current: Point,
         button: PointerButton,
     },
 }
 
-impl DragState {
+impl<T> Default for DragState<T> {
+    fn default() -> Self {
+        DragState::Idle
+    }
+}
+
+impl<T: Copy> DragState<T> {
     /// The node that owns this drag, if any.
-    pub fn owner(&self) -> Option<Id> {
+    pub fn owner(&self) -> Option<T> {
         match self {
             DragState::Idle => None,
             DragState::Pressed { on, .. } | DragState::Dragging { on, .. } => Some(*on),
@@ -67,14 +75,14 @@ impl DragState {
 
 /// What the framework tells the app about a drag.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum DragEvent {
+pub enum DragEvent<T = Id> {
     /// The press passed the threshold; the drag is live.
     ///
     /// `local` is the press point in the dragged node's own space. The tracker has no tree,
     /// so it fills it with the surface point and the platform rewrites it. `button` is the
     /// one that started the gesture, so a right drag is distinguishable from a left one.
     Started {
-        on: Id,
+        on: T,
         from: Point,
         local: Point,
         button: PointerButton,
@@ -82,34 +90,42 @@ pub enum DragEvent {
     /// The pointer moved; `delta` is from the press point, `step` is since the previous
     /// event, `local` is the current pointer.
     Moved {
-        on: Id,
+        on: T,
         delta: Point,
         step: Point,
         local: Point,
     },
     /// Released over `target` (or over nothing), at `at`.
     Dropped {
-        on: Id,
-        target: Option<Id>,
+        on: T,
+        target: Option<T>,
         at: Point,
         button: PointerButton,
     },
     /// Cancelled by `Escape`; the app should restore its starting state.
-    Cancelled { on: Id },
+    Cancelled { on: T },
 }
 
 /// The drag state machine, fed one pointer event at a time.
-#[derive(Clone, Debug, Default)]
-pub struct DragTracker {
-    state: DragState,
+#[derive(Clone, Debug)]
+pub struct DragTracker<T = Id> {
+    state: DragState<T>,
 }
 
-impl DragTracker {
+impl<T> Default for DragTracker<T> {
+    fn default() -> Self {
+        Self {
+            state: DragState::Idle,
+        }
+    }
+}
+
+impl<T: Copy> DragTracker<T> {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn state(&self) -> DragState {
+    pub fn state(&self) -> DragState<T> {
         self.state
     }
 
@@ -118,12 +134,12 @@ impl DragTracker {
     }
 
     /// A button went down on `on`.
-    pub fn press(&mut self, on: Id, at: Point, button: PointerButton) {
+    pub fn press(&mut self, on: T, at: Point, button: PointerButton) {
         self.state = DragState::Pressed { on, at, button };
     }
 
     /// The pointer moved to `to`; returns `Started` exactly once per drag.
-    pub fn moved(&mut self, to: Point) -> Option<DragEvent> {
+    pub fn moved(&mut self, to: Point) -> Option<DragEvent<T>> {
         match self.state {
             DragState::Idle => None,
             DragState::Pressed { on, at, button } => {
@@ -169,7 +185,7 @@ impl DragTracker {
     ///
     /// A press that never passed the threshold produces nothing: it was a click, and
     /// the click path already handled it.
-    pub fn release(&mut self, target: Option<Id>, at: Point) -> Option<DragEvent> {
+    pub fn release(&mut self, target: Option<T>, at: Point) -> Option<DragEvent<T>> {
         let state = std::mem::take(&mut self.state);
         match state {
             DragState::Idle | DragState::Pressed { .. } => None,
@@ -183,7 +199,7 @@ impl DragTracker {
     }
 
     /// `Escape` while dragging; restores `Idle` and reports the cancellation.
-    pub fn cancel(&mut self) -> Option<DragEvent> {
+    pub fn cancel(&mut self) -> Option<DragEvent<T>> {
         let state = std::mem::take(&mut self.state);
         match state {
             DragState::Idle | DragState::Pressed { .. } => None,

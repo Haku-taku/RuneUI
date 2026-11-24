@@ -180,7 +180,10 @@ fn windows_main() -> Result<(), String> {
 
     if let Some(kept) = kept {
         let restored = window.write_clipboard(ClipboardContent::Text(kept));
-        println!("the earlier clipboard text was {}", if restored { "restored" } else { "lost" });
+        println!(
+            "the earlier clipboard text was {}",
+            if restored { "restored" } else { "lost" }
+        );
     }
     if !ok {
         return Err(String::from("one or more probes failed"));

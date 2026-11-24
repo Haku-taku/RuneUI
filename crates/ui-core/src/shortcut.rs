@@ -54,6 +54,48 @@ impl KeyChord {
     }
 }
 
+/// Where a declared binding is live.
+///
+/// Two levels only: a `Node` binding answers while its declaring node is on the focus or
+/// hover chain (Qt's widget-with-children context); a `Window` binding answers anywhere in
+/// the window (Qt's window context). The process table stays the app-level tier.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ShortcutScope {
+    /// The declaring node or one of its descendants holds focus, or is hovered.
+    #[default]
+    Node,
+    /// Anywhere in the window.
+    Window,
+}
+
+/// One declared binding: a chord, the scope it answers in, and the id it reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ShortcutBinding {
+    pub scope: ShortcutScope,
+    pub chord: KeyChord,
+    pub id: ShortcutId,
+}
+
+impl ShortcutBinding {
+    /// A binding live while its declaring node holds focus or hover.
+    pub const fn node(chord: KeyChord, id: ShortcutId) -> Self {
+        Self {
+            scope: ShortcutScope::Node,
+            chord,
+            id,
+        }
+    }
+
+    /// A binding live anywhere in the window.
+    pub const fn window(chord: KeyChord, id: ShortcutId) -> Self {
+        Self {
+            scope: ShortcutScope::Window,
+            chord,
+            id,
+        }
+    }
+}
+
 /// The id the table answers for this press: the most specific match, the first registered
 /// among equals.
 ///

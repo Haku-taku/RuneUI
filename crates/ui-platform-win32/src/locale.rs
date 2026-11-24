@@ -11,7 +11,8 @@ pub fn system_languages() -> Vec<String> {
     let mut count = 0u32;
     let mut units = 0u32;
     // The first call asks for the buffer's size; both numbers come back together.
-    if unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, None, &mut units) }.is_err()
+    if unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, None, &mut units) }
+        .is_err()
     {
         return Vec::new();
     }

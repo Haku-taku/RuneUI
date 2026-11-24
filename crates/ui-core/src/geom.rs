@@ -272,6 +272,34 @@ impl Insets {
     }
 }
 
+/// CSS shorthand order, so a builder takes the same spellings as a `padding` value.
+impl From<f32> for Insets {
+    fn from(all: f32) -> Self {
+        Self::all(all)
+    }
+}
+
+impl From<(f32, f32)> for Insets {
+    /// `(vertical, horizontal)`.
+    fn from((vertical, horizontal): (f32, f32)) -> Self {
+        Self::new(horizontal, vertical, horizontal, vertical)
+    }
+}
+
+impl From<(f32, f32, f32)> for Insets {
+    /// `(top, horizontal, bottom)`.
+    fn from((top, horizontal, bottom): (f32, f32, f32)) -> Self {
+        Self::new(horizontal, top, horizontal, bottom)
+    }
+}
+
+impl From<(f32, f32, f32, f32)> for Insets {
+    /// `(top, right, bottom, left)`.
+    fn from((top, right, bottom, left): (f32, f32, f32, f32)) -> Self {
+        Self::new(left, top, right, bottom)
+    }
+}
+
 /// Straight (non-premultiplied) sRGB colour, 0..=1 per channel.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Color {
@@ -400,6 +428,42 @@ impl Color {
     }
 }
 
+/// `0xRRGGBBAA`; six digits cannot be told from eight, so colour without alpha uses a tuple.
+impl From<u32> for Color {
+    fn from(packed: u32) -> Self {
+        Self::from_rgba8(
+            (packed >> 24) as u8,
+            (packed >> 16) as u8,
+            (packed >> 8) as u8,
+            packed as u8,
+        )
+    }
+}
+
+impl From<[u8; 3]> for Color {
+    fn from([r, g, b]: [u8; 3]) -> Self {
+        Self::from_rgba8(r, g, b, 255)
+    }
+}
+
+impl From<[u8; 4]> for Color {
+    fn from([r, g, b, a]: [u8; 4]) -> Self {
+        Self::from_rgba8(r, g, b, a)
+    }
+}
+
+impl From<(u8, u8, u8)> for Color {
+    fn from((r, g, b): (u8, u8, u8)) -> Self {
+        Self::from_rgba8(r, g, b, 255)
+    }
+}
+
+impl From<(u8, u8, u8, u8)> for Color {
+    fn from((r, g, b, a): (u8, u8, u8, u8)) -> Self {
+        Self::from_rgba8(r, g, b, a)
+    }
+}
+
 /// Corner curve family, following CSS `corner-shape`.
 ///
 /// The curve is a superellipse whose exponent is `2^k`, so named shapes are presets on
@@ -501,6 +565,25 @@ impl Corners {
             br: self.br.clamp(0.0, lim),
             bl: self.bl.clamp(0.0, lim),
             shape: self.shape,
+        }
+    }
+}
+
+impl From<f32> for Corners {
+    fn from(all: f32) -> Self {
+        Self::all(all)
+    }
+}
+
+impl From<(f32, f32, f32, f32)> for Corners {
+    /// `(top-left, top-right, bottom-right, bottom-left)`, the `border-radius` order.
+    fn from((tl, tr, br, bl): (f32, f32, f32, f32)) -> Self {
+        Self {
+            tl,
+            tr,
+            br,
+            bl,
+            shape: CornerShape::ROUND,
         }
     }
 }

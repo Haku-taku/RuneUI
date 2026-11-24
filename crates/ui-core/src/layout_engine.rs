@@ -1,9 +1,18 @@
 //! Single-pass deterministic layout.
 
+use std::sync::Arc;
+
+use crate::content::{Content, MeasureCtx, MeasureHost, PlaceCtx};
 use crate::geom::{Insets, Rect, Size};
 use crate::id::NodeId;
-use crate::layout::{Align, Constraints, LayoutStats, OverlayAlign, SizeClass};
-use crate::tree::{NodeData, NodeKind, Tree};
+use crate::layout::{
+    Align, Constraints, Flow, LayoutStats, MeasureResult, OverlayAlign, SizeClass, TrackList,
+};
+use crate::text::{InlineLayout, TextBlock};
+
+mod store;
+use store::LayoutInput;
+pub use store::LayoutStore;
 
 /// The offset a box of `slack` spare space takes for one axis's alignment.
 fn align_offset(align: OverlayAlign, slack: f32) -> f32 {
@@ -315,25 +324,6 @@ fn max_len(len: crate::layout::Len, avail: f32) -> f32 {
     }
 }
 
-/// The size class layout works with: a text leaf's height hint is its line box, so it is a
-/// floor for one line and never a ceiling on the block.
-fn layout_size_class(kind: NodeKind, sc: SizeClass) -> SizeClass {
-    let h = sc.height;
-    if kind != NodeKind::Text
-        || h.sizing != crate::layout::Sizing::Fit
-        || !h.hint.is_finite()
-        || h.hint <= h.min
-    {
-        return sc;
-    }
-    // Making the hint the minimum leaves the derived maximum open (`sizes()` only caps a
-    // hint it can shrink to).
-    SizeClass {
-        height: crate::layout::AxisSize { min: h.hint, ..h },
-        ..sc
-    }
-}
-
 /// Resolve a `Len` lower bound; `Auto` means zero.
 fn min_len(len: crate::layout::Len, avail: f32) -> f32 {
     match len {
@@ -383,7 +373,7 @@ fn content_bounds(min_content: f32, decl_min: f32, decl_max: f32) -> (f32, f32) 
 /// measure, or when the axis is not a hug.
 pub fn hug_extent(node: &crate::tree::Node, vertical: bool) -> Option<f32> {
     let last = node.last_measure?;
-    let declared = layout_size_class(node.kind, node.declared_size);
+    let declared = Content::size_class(&node.data, node.declared_size);
     let axis = if vertical {
         declared.height
     } else {
@@ -413,13 +403,13 @@ pub fn hug_extent(node: &crate::tree::Node, vertical: bool) -> Option<f32> {
 
 /// In-flow margins: finite edges only. `auto` has no free-space meaning inside the flow yet.
 /// A stacked parent reads the child's alternate margin, which is how one child lines up two ways.
-fn flow_margin(tree: &Tree, kid: NodeId, stacked: bool) -> crate::geom::Insets {
+fn flow_margin(tree: &impl LayoutStore, kid: NodeId, stacked: bool) -> crate::geom::Insets {
     use crate::geom::Insets;
     let m = tree
-        .get(kid)
-        .map(|n| match (stacked, n.box_model.margin_alt) {
+        .view(kid)
+        .map(|n| match (stacked, n.layout.box_model.margin_alt) {
             (true, Some(alt)) => alt,
-            _ => n.box_model.margin,
+            _ => n.layout.box_model.margin,
         })
         .unwrap_or(Insets::ZERO);
     let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
@@ -487,16 +477,16 @@ fn placed_along(
 /// A zero-basis grower contributes none of its content to `basis`, so a scrolling line —
 /// which is exactly the sum of what its items want — has to read the contents separately.
 fn line_items(
-    tree: &Tree,
+    tree: &impl LayoutStore,
     line: &[NodeId],
     horizontal: bool,
     box_main: f32,
 ) -> (Vec<crate::flex::Item>, Vec<f32>) {
     line.iter()
         .map(|kid| {
-            let n = tree.get(*kid);
+            let n = tree.view(*kid);
             let sc = n
-                .map(|n| layout_size_class(n.kind, n.size_class))
+                .map(|n| n.size_class())
                 .unwrap_or(SizeClass::fixed(0.0, 0.0));
             let axes = sc.axes();
             let axis_sizes = if horizontal { axes.0 } else { axes.1 };
@@ -563,7 +553,12 @@ fn line_items(
 }
 
 /// Total in-flow margin the line has to subtract before it can solve.
-fn flow_margins_total(tree: &Tree, line: &[NodeId], horizontal: bool, stacked: bool) -> f32 {
+fn flow_margins_total(
+    tree: &impl LayoutStore,
+    line: &[NodeId],
+    horizontal: bool,
+    stacked: bool,
+) -> f32 {
     line.iter()
         .map(|k| {
             let m = flow_margin(tree, *k, stacked);
@@ -578,7 +573,7 @@ fn flow_margins_total(tree: &Tree, line: &[NodeId], horizontal: bool, stacked: b
 
 /// Per-child main-axis caps for the children a line squeezes below their measured size.
 fn squeezed_limits(
-    tree: &Tree,
+    tree: &impl LayoutStore,
     parent: NodeId,
     child_count: usize,
     horizontal: bool,
@@ -587,7 +582,7 @@ fn squeezed_limits(
     stacked: bool,
 ) -> Option<Vec<f32>> {
     let line: Vec<NodeId> = (0..child_count)
-        .filter_map(|index| tree.child_at(Some(parent), index))
+        .filter_map(|index| tree.child_at(parent, index))
         .filter(|kid| !tree.floats(*kid) && !tree.out_of_flow(*kid))
         .collect();
     if line.is_empty() {
@@ -601,7 +596,7 @@ fn squeezed_limits(
     let mut squeezed = false;
     for (i, kid) in line.iter().enumerate() {
         let measured = tree
-            .get(*kid)
+            .view(*kid)
             .map(|n| {
                 if horizontal {
                     n.rect.size.w
@@ -622,8 +617,8 @@ fn squeezed_limits(
 }
 
 /// Whether the last measure stacked this flow container along its cross axis.
-fn stacked_axis(tree: &Tree, nid: NodeId) -> bool {
-    tree.get(nid).map(|n| n.flow_vertical).unwrap_or(false)
+fn stacked_axis(tree: &impl LayoutStore, nid: NodeId) -> bool {
+    tree.view(nid).map(|n| n.flow_vertical).unwrap_or(false)
 }
 
 /// Whether the wheel may move this container along its own main axis.
@@ -680,16 +675,12 @@ fn focus_clip(clip: crate::layout::Clip) -> crate::layout::Clip {
 }
 
 /// The template, or a single auto column when the author declared none.
-fn grid_tracks_of(params: &crate::tree::ContainerParams) -> crate::layout::TrackList {
-    params
-        .tracks
-        .as_deref()
-        .cloned()
-        .unwrap_or(crate::layout::TrackList {
-            cols: vec![crate::layout::Track::Auto],
-            rows: Vec::new(),
-            auto_flow: crate::layout::AutoFlow::Row,
-        })
+fn grid_tracks_of(tracks: Option<&TrackList>) -> TrackList {
+    tracks.cloned().unwrap_or(crate::layout::TrackList {
+        cols: vec![crate::layout::Track::Auto],
+        rows: Vec::new(),
+        auto_flow: crate::layout::AutoFlow::Row,
+    })
 }
 
 /// Place the items and size both axes; `use_min` takes min-content for the floor pass.
@@ -705,23 +696,24 @@ struct GridCells {
 
 /// Expand the template and place every item; no track size depends on the content yet.
 fn grid_cells(
-    tree: &Tree,
+    tree: &impl LayoutStore,
     kids: &[NodeId],
-    params: &crate::tree::ContainerParams,
+    gap: f32,
+    tracks: Option<&TrackList>,
     available: Size,
 ) -> GridCells {
-    let tracks = grid_tracks_of(params);
+    let tracks = grid_tracks_of(tracks);
     let areas: Vec<Option<crate::layout::GridArea>> = kids
         .iter()
-        .map(|k| tree.get(*k).and_then(|n| n.grid.area))
+        .map(|k| tree.view(*k).and_then(|n| n.layout.grid.area))
         .collect();
     // An auto repeat counts the tracks that fit, so the template is spelled out before
     // anything is placed; `auto-fit` collapses its empty tracks only afterwards.
-    let mut cols_t = crate::grid::expand_repeat(&tracks.cols, available.w, params.gap);
-    let mut rows_t = crate::grid::expand_repeat(&tracks.rows, available.h, params.gap);
+    let mut cols_t = crate::grid::expand_repeat(&tracks.cols, available.w, gap);
+    let mut rows_t = crate::grid::expand_repeat(&tracks.rows, available.h, gap);
     let spans_of = |kid: &NodeId| -> (usize, usize) {
-        tree.get(*kid)
-            .map(|n| (n.grid.span.0 as usize, n.grid.span.1 as usize))
+        tree.view(*kid)
+            .map(|n| (n.layout.grid.span.0 as usize, n.layout.grid.span.1 as usize))
             .unwrap_or((1, 1))
     };
     let auto_spans: Vec<(usize, usize)> = kids.iter().map(spans_of).collect();
@@ -748,9 +740,9 @@ fn grid_cells(
 
 /// Size the tracks of a placed grid; the cells decide where every item goes.
 fn grid_layout(
-    tree: &Tree,
+    tree: &impl LayoutStore,
     kids: &[NodeId],
-    params: &crate::tree::ContainerParams,
+    gap: f32,
     available: Size,
     placed: &GridCells,
     definite: (bool, bool),
@@ -767,8 +759,8 @@ fn grid_layout(
             .map(|(cell, kid)| {
                 // A definite preferred size *is* the item's contribution, as in CSS: the
                 // content is not consulted, so a `fixed(20)` item cannot widen its track.
-                let declared = tree.get(*kid).and_then(|n| {
-                    let axes = n.size_class.axes();
+                let declared = tree.view(*kid).and_then(|n| {
+                    let axes = n.layout.size_class.axes();
                     let axis_sizes = if axis == 0 { axes.0 } else { axes.1 };
                     match axis_sizes.size {
                         crate::layout::Sizing::Definite(crate::layout::Len::Px(v)) => {
@@ -782,7 +774,7 @@ fn grid_layout(
                         _ => None,
                     }
                 });
-                let (min, max) = match (tree.get(*kid), declared) {
+                let (min, max) = match (tree.view(*kid), declared) {
                     (_, Some(d)) => (d, d),
                     (Some(n), None) if axis == 0 => (n.min_content.w, n.max_content.w),
                     (Some(n), None) => (n.min_content.h, n.max_content.h),
@@ -808,22 +800,8 @@ fn grid_layout(
             })
             .collect()
     };
-    let widths = crate::grid::track_sizes(
-        cols,
-        &spans(0),
-        available.w,
-        params.gap,
-        definite.0,
-        use_min,
-    );
-    let heights = crate::grid::track_sizes(
-        rows,
-        &spans(1),
-        available.h,
-        params.gap,
-        definite.1,
-        use_min,
-    );
+    let widths = crate::grid::track_sizes(cols, &spans(0), available.w, gap, definite.0, use_min);
+    let heights = crate::grid::track_sizes(rows, &spans(1), available.h, gap, definite.1, use_min);
     (widths, heights)
 }
 
@@ -888,15 +866,15 @@ fn contribution(sizes: crate::layout::AxisSizes, min_c: f32, max_c: f32, avail: 
 }
 
 /// The content box of a node's parent: what a relative node's percentages resolve against.
-fn parent_content_box(tree: &Tree, nid: NodeId) -> crate::geom::Size {
+fn parent_content_box(tree: &impl LayoutStore, nid: NodeId) -> crate::geom::Size {
     let Some(parent) = tree
-        .get(nid)
+        .view(nid)
         .and_then(|n| n.parent)
-        .and_then(|parent| tree.get(parent))
+        .and_then(|parent| tree.view(parent))
     else {
         return crate::geom::Size::ZERO;
     };
-    let pad = parent.box_model.padding;
+    let pad = parent.layout.box_model.padding;
     crate::geom::Size::new(
         (parent.rect.size.w - pad.left - pad.right).max(0.0),
         (parent.rect.size.h - pad.top - pad.bottom).max(0.0),
@@ -904,15 +882,15 @@ fn parent_content_box(tree: &Tree, nid: NodeId) -> crate::geom::Size {
 }
 
 /// Move every descendant of `nid` by `delta`, leaving the node's own box where it is.
-fn shift_subtree(tree: &mut Tree, nid: NodeId, delta: crate::geom::Point) {
+fn shift_subtree(tree: &mut impl LayoutStore, nid: NodeId, delta: crate::geom::Point) {
     // The walk mutates the tree it reads, so a borrowed child slice cannot outlive the
     // first move; positions are all it changes, so an index walk sees the same children.
-    let child_count = tree.children_of(Some(nid)).len();
+    let child_count = tree.child_count(nid);
     for index in 0..child_count {
-        let Some(kid) = tree.child_at(Some(nid), index) else {
+        let Some(kid) = tree.child_at(nid, index) else {
             continue;
         };
-        if let Some(n) = tree.get_mut(kid) {
+        if let Some(n) = tree.view_mut(kid) {
             n.rect.origin.x += delta.x;
             n.rect.origin.y += delta.y;
         }
@@ -921,20 +899,24 @@ fn shift_subtree(tree: &mut Tree, nid: NodeId, delta: crate::geom::Point) {
 }
 
 /// The rect a modal node covers: its nearest `modal_host` ancestor, else the window.
-fn modal_target_rect(tree: &Tree, nid: NodeId, target: crate::tree::ModalTarget) -> Option<Rect> {
+fn modal_target_rect(
+    tree: &impl LayoutStore,
+    nid: NodeId,
+    target: crate::tree::ModalTarget,
+) -> Option<Rect> {
     let root = tree.root()?;
     // The root is being placed right now, so its stored rect is last frame's or nothing.
     if nid == root {
         return None;
     }
-    let window = tree.get(root)?.rect;
+    let window = tree.view(root)?.rect;
     if target == crate::tree::ModalTarget::Global {
         return Some(window);
     }
-    let mut cur = tree.get(nid)?.parent;
+    let mut cur = tree.view(nid)?.parent;
     while let Some(host) = cur {
-        let node = tree.get(host)?;
-        if node.data.params().is_some_and(|p| p.modal_host) {
+        let node = tree.view(host)?;
+        if node.layout.modal_host {
             return Some(node.rect);
         }
         cur = node.parent;
@@ -966,15 +948,18 @@ fn relative_shift(inset: crate::layout::LenInsets, cb: crate::geom::Size) -> cra
 
 /// The paint offset a node will carry once [`accumulate_offsets`] runs: its own declared
 /// offset and every ancestor's, summed without touching the tree.
-fn pending_offset(tree: &Tree, nid: NodeId) -> crate::geom::Point {
+fn pending_offset(tree: &impl LayoutStore, nid: NodeId) -> crate::geom::Point {
     let mut sum = crate::geom::Point::ZERO;
     let mut next = Some(nid);
     while let Some(current) = next {
-        let Some(node) = tree.get(current) else {
+        let Some(node) = tree.view(current) else {
             break;
         };
-        let shift = if node.placement.position == crate::layout::Position::Relative {
-            relative_shift(node.placement.inset, parent_content_box(tree, current))
+        let shift = if node.layout.placement.position == crate::layout::Position::Relative {
+            relative_shift(
+                node.layout.placement.inset,
+                parent_content_box(tree, current),
+            )
         } else {
             crate::geom::Point::ZERO
         };
@@ -989,20 +974,20 @@ fn pending_offset(tree: &Tree, nid: NodeId) -> crate::geom::Point {
 
 /// Fold each node's absolute offset and the nearest declared environment down the tree.
 fn accumulate_offsets(
-    tree: &mut Tree,
+    tree: &mut impl LayoutStore,
     nid: NodeId,
     inherited: crate::geom::Point,
     inherited_env: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 ) {
     let own = {
-        let Some(node) = tree.get(nid) else {
+        let Some(node) = tree.view(nid) else {
             return;
         };
         // `offset` and a relative inset meet here, in the one place that adds them. A
         // relative node keeps its flow slot, so its percentages are of its parent's content
         // box; only a relative node pays for finding that box.
-        let shift = if node.placement.position == crate::layout::Position::Relative {
-            relative_shift(node.placement.inset, parent_content_box(tree, nid))
+        let shift = if node.layout.placement.position == crate::layout::Position::Relative {
+            relative_shift(node.layout.placement.inset, parent_content_box(tree, nid))
         } else {
             crate::geom::Point::ZERO
         };
@@ -1012,13 +997,13 @@ fn accumulate_offsets(
         )
     };
     let env = inherited_env;
-    if let Some(node) = tree.get_mut(nid) {
-        node.offset = own;
+    if let Some(node) = tree.view_mut(nid) {
+        *node.offset = own;
     }
     // Indexed rather than iterated: the child walk mutates the tree it is reading.
-    let count = tree.children_of(Some(nid)).len();
+    let count = tree.child_count(nid);
     for i in 0..count {
-        let Some(child) = tree.child_at(Some(nid), i) else {
+        let Some(child) = tree.child_at(nid, i) else {
             continue;
         };
         accumulate_offsets(tree, child, own, env.clone());
@@ -1027,20 +1012,20 @@ fn accumulate_offsets(
 
 /// The containing block of an out-of-flow node: the padding box of its nearest positioned
 /// ancestor, else the root box.
-fn containing_block(tree: &Tree, nid: NodeId) -> Rect {
-    let mut cur = tree.get(nid).and_then(|n| n.parent);
+fn containing_block(tree: &impl LayoutStore, nid: NodeId) -> Rect {
+    let mut cur = tree.view(nid).and_then(|n| n.parent);
     while let Some(a) = cur {
-        let Some(node) = tree.get(a) else {
+        let Some(node) = tree.view(a) else {
             break;
         };
-        if node.placement.position != crate::layout::Position::Static {
+        if node.layout.placement.position != crate::layout::Position::Static {
             // A border is ink inside the box, so the padding box is the whole rect.
             return node.rect;
         }
         cur = node.parent;
     }
     tree.root()
-        .and_then(|r| tree.get(r))
+        .and_then(|r| tree.view(r))
         .map(|n| n.rect)
         .unwrap_or(Rect::ZERO)
 }
@@ -1109,26 +1094,21 @@ fn solve_oof_axis(
 /// Hit and paint both test against the mask, so it has to live in the same space the
 /// pixels do; computing it during placement would leave a displaced clip behind.
 fn compute_masks(
-    tree: &mut Tree,
+    tree: &mut impl LayoutStore,
     nid: NodeId,
     parent_mask: Rect,
     parent_focus: Rect,
     viewport: Rect,
 ) {
-    let Some(node) = tree.get(nid) else {
+    let Some(node) = tree.view(nid) else {
         return;
     };
     let visual = node.visual_rect();
-    let clip = node
-        .data
-        .params()
-        .map(|p| p.clip)
-        .unwrap_or(crate::layout::Clip::VISIBLE);
+    let clip = node.layout.clip;
     // A modal covers its target, an overlay hangs off its anchor and a lifted node floats
     // above its layout: none of them sits inside the clip of wherever it is declared.
-    let detached =
-        node.data.params().and_then(|p| p.modal).is_some() || node.placement.overlay.is_some();
-    let lifted = node.placement.lift;
+    let detached = node.layout.modal.is_some() || node.layout.placement.overlay.is_some();
+    let lifted = node.layout.placement.lift;
     let base = if detached {
         visual
     } else if lifted {
@@ -1136,7 +1116,7 @@ fn compute_masks(
     } else {
         parent_mask
     };
-    let child_count = tree.children_of(Some(nid)).len();
+    let child_count = tree.child_count(nid);
     let mask = apply_clip(base, visual, clip);
     let focus_base = if detached {
         visual
@@ -1146,12 +1126,12 @@ fn compute_masks(
         parent_focus
     };
     let focus_mask = apply_clip(focus_base, visual, focus_clip(clip));
-    if let Some(n) = tree.get_mut(nid) {
-        n.mask = mask;
-        n.focus_mask = focus_mask;
+    if let Some(n) = tree.view_mut(nid) {
+        *n.mask = mask;
+        *n.focus_mask = focus_mask;
     }
     for i in 0..child_count {
-        let Some(child) = tree.child_at(Some(nid), i) else {
+        let Some(child) = tree.child_at(nid, i) else {
             continue;
         };
         compute_masks(tree, child, mask, focus_mask, viewport);
@@ -1159,7 +1139,12 @@ fn compute_masks(
 }
 
 impl<M: TextMeasure> crate::layout::LayoutEngine for BuiltinLayout<M> {
-    fn solve(&mut self, tree: &mut Tree, root: NodeId, constraints: Constraints) -> LayoutStats {
+    fn solve<S: LayoutStore>(
+        &mut self,
+        tree: &mut S,
+        root: NodeId,
+        constraints: Constraints,
+    ) -> LayoutStats {
         let max = constraints.max;
         self.remeasured = 0;
         tree.clear_platform_panels();
@@ -1169,11 +1154,11 @@ impl<M: TextMeasure> crate::layout::LayoutEngine for BuiltinLayout<M> {
         // explicit grow policy; otherwise nothing inside it could ever grow.
         let (root_res, _) = self.measure_node(tree, root, constraints);
         let root_grows = tree
-            .get(root)
+            .view(root)
             .map(|n| {
-                let axes = n.size_class.axes();
-                n.size_class.grow_x != crate::layout::Grow::No
-                    || n.size_class.grow_y != crate::layout::Grow::No
+                let axes = n.layout.size_class.axes();
+                n.layout.size_class.grow_x != crate::layout::Grow::No
+                    || n.layout.size_class.grow_y != crate::layout::Grow::No
                     || max_len(axes.0.max, max.w).is_infinite()
                     || max_len(axes.1.max, max.h).is_infinite()
             })
@@ -1201,13 +1186,44 @@ impl<M: TextMeasure> crate::layout::LayoutEngine for BuiltinLayout<M> {
         accumulate_offsets(tree, root, crate::geom::Point::ZERO, None);
         // Masks follow the pixels, so they are derived after the offsets are folded in.
         let root_visual = tree
-            .get(root)
+            .view(root)
             .map(|n| n.visual_rect())
             .unwrap_or(Rect::ZERO);
         compute_masks(tree, root, root_visual, root_visual, root_visual);
         stats.remeasured = self.remeasured;
         tree.set_layout_clean();
         stats
+    }
+}
+
+/// The engine as one element's content measurement sees it.
+struct LayoutRun<'a, M: TextMeasure, S: LayoutStore> {
+    engine: &'a mut BuiltinLayout<M>,
+    store: &'a mut S,
+    node: NodeId,
+    count: &'a mut usize,
+}
+
+impl<M: TextMeasure, S: LayoutStore> MeasureHost for LayoutRun<'_, M, S> {
+    fn shape(&mut self, block: &TextBlock, wrap: f32) -> Arc<InlineLayout> {
+        self.engine.measure.layout(block, wrap)
+    }
+
+    fn intrinsic(&mut self, block: &TextBlock) -> (Size, Size) {
+        self.engine.measure.intrinsic(block)
+    }
+
+    fn find_child(&self, id: crate::id::Id) -> Option<NodeId> {
+        let child = self.store.find_by_id(id)?;
+        // A holder only counts when it really is this element's child; an id used
+        // elsewhere in the tree must not steal another leaf's widget.
+        (self.store.view(child)?.parent == Some(self.node)).then_some(child)
+    }
+
+    fn measure_child(&mut self, child: NodeId, constraints: Constraints) -> MeasureResult {
+        let (result, count) = self.engine.measure_node(self.store, child, constraints);
+        *self.count += count;
+        result
     }
 }
 
@@ -1225,11 +1241,11 @@ impl<M: TextMeasure> BuiltinLayout<M> {
     /// it, so a hit here means nothing below changed either.
     fn measure_node(
         &mut self,
-        tree: &mut Tree,
+        tree: &mut impl LayoutStore,
         nid: NodeId,
         constraints: Constraints,
     ) -> (crate::layout::MeasureResult, usize) {
-        let cached = tree.get(nid).and_then(|n| {
+        let cached = tree.view(nid).and_then(|n| {
             if n.dirty {
                 return None;
             }
@@ -1242,8 +1258,8 @@ impl<M: TextMeasure> BuiltinLayout<M> {
         }
         self.remeasured += 1;
         let (result, count) = self.measure_node_uncached(tree, nid, constraints);
-        if let Some(n) = tree.get_mut(nid) {
-            n.last_measure = Some(crate::layout::LastMeasure {
+        if let Some(n) = tree.view_mut(nid) {
+            *n.last_measure = Some(crate::layout::LastMeasure {
                 constraints,
                 result,
             });
@@ -1255,7 +1271,7 @@ impl<M: TextMeasure> BuiltinLayout<M> {
     /// axis at the size the line will actually give it, so its content reflows there.
     fn measure_flow_children(
         &mut self,
-        tree: &mut Tree,
+        tree: &mut impl LayoutStore,
         parent: NodeId,
         child_count: usize,
         switchable: bool,
@@ -1267,7 +1283,7 @@ impl<M: TextMeasure> BuiltinLayout<M> {
         let mut agg = FlowAgg::default();
         let mut flow = 0usize;
         for index in 0..child_count {
-            let Some(kid) = tree.child_at(Some(parent), index) else {
+            let Some(kid) = tree.child_at(parent, index) else {
                 continue;
             };
             let floating = tree.floats(kid) || tree.out_of_flow(kid);
@@ -1285,10 +1301,10 @@ impl<M: TextMeasure> BuiltinLayout<M> {
             let (res, c) = self.measure_node(tree, kid, Constraints::loose(avail));
             *count += c;
             // Remember the measured size; placement only assigns origins.
-            if let Some(n) = tree.get_mut(kid) {
+            if let Some(n) = tree.view_mut(kid) {
                 n.rect.size = res.size;
-                n.min_content = res.min_content;
-                n.max_content = res.max_content;
+                *n.min_content = res.min_content;
+                *n.max_content = res.max_content;
             }
             // A floating child contributes nothing to its parent's content size: it floats
             // above the flow instead of taking a slot; out-of-flow is sized by its containing
@@ -1314,8 +1330,8 @@ impl<M: TextMeasure> BuiltinLayout<M> {
             // The main axis counts the size placement will give the child, not only the
             // measured one, or a declared comfortable size overflows its parent.
             let kid_sc = tree
-                .get(kid)
-                .map(|n| layout_size_class(n.kind, n.size_class))
+                .view(kid)
+                .map(|n| n.size_class())
                 .unwrap_or(SizeClass::fixed(0.0, 0.0));
             let axes = kid_sc.axes();
             let placed = placed_along(
@@ -1340,7 +1356,7 @@ impl<M: TextMeasure> BuiltinLayout<M> {
             agg.col.cross = agg.col.cross.max(res.size.w + m_alt.left + m_alt.right);
             // A baseline a child does not report is synthesised from its bottom margin
             // edge, so a box beside text still has a place on the line.
-            let own = tree.get(kid).map(|n| n.baseline).unwrap_or(0.0);
+            let own = tree.view(kid).map(|n| n.baseline).unwrap_or(0.0);
             let own = if own > 0.0 {
                 own
             } else {
@@ -1392,11 +1408,11 @@ impl<M: TextMeasure> BuiltinLayout<M> {
     /// child's own size in `child.rect.size` so the top-down pass only has to place.
     fn measure_node_uncached(
         &mut self,
-        tree: &mut Tree,
+        tree: &mut impl LayoutStore,
         nid: NodeId,
         constraints: Constraints,
     ) -> (crate::layout::MeasureResult, usize) {
-        let Some(node) = tree.get(nid) else {
+        let Some(node) = tree.view(nid) else {
             return (crate::layout::MeasureResult::default(), 0);
         };
         let available = constraints.max;
@@ -1406,11 +1422,9 @@ impl<M: TextMeasure> BuiltinLayout<M> {
                 && constraints.min.h <= constraints.max.h + I1_EPS,
             "I2 violated at {nid:?}: {constraints:?}"
         );
-        let node_id = node.id;
-        let kind = node.kind;
-        let data = node.data.clone();
-        let sc = layout_size_class(kind, node.size_class);
-        let box_model = node.box_model;
+        let layout = node.layout;
+        let sc = node.size_class();
+        let box_model = layout.box_model;
         let sizes = sc.axes();
         // Declared bounds resolved against the offered space, read once and used everywhere.
         let decl_max = Size::new(
@@ -1423,346 +1437,244 @@ impl<M: TextMeasure> BuiltinLayout<M> {
         );
         let mut count = 1usize;
 
-        // A grid has to measure its children before it can size a track, so it takes its
-        // own pass; every other kind answers inside the match below.
-        let grid_out = (kind == NodeKind::Grid && data.params().is_some())
-            .then(|| self.measure_grid(tree, nid, &data, available, &mut count));
-        // First baseline: only a text or math leaf has one until the inline pass places runs.
+        // A grid sizes its tracks before anything is placed, so it takes its own pass;
+        // every other node answers here: a leaf through its content, a container through
+        // its children.
+        let leaf = tree.take_content(nid);
         let mut baseline = 0.0f32;
         // Which axis a flow container settled on; placement must not re-decide it.
         let mut flow_axis_vertical = false;
-        let (used, min_content, max_content, content) = match grid_out {
-            Some(out) => out,
-            None => match &data {
-                NodeData::Text { block, nowrap, .. } => {
-                    // The box's padding belongs to the box, not to the text: a line only gets the
-                    // room left inside it, and the painter starts at the content origin.
-                    let pad = box_model.padding;
-                    let pad_w = pad.left + pad.right;
-                    let pad_h = pad.top + pad.bottom;
-                    // Wrap at the width this node can actually occupy; the painter reuses it.
-                    // A `nowrap` node ignores the room it was given: a single-line editor scrolls.
-                    let inner = (available.w.min(decl_max.w) - pad_w).max(0.0);
-                    let wrap = if *nowrap { f32::INFINITY } else { inner };
-                    // A holder's measured size is the box its atom reserves, so it is measured
-                    // before the line breaks. The atom keeps the answer in the node the painter
-                    // reads, which also makes the size part of the measurer's cache key.
-                    let mut held = false;
-                    for (index, atom) in block.atoms.iter().enumerate() {
-                        let Some(id) = atom.holder else { continue };
-                        let Some(child) = tree.find_by_id(id) else {
-                            continue;
-                        };
-                        if tree.get(child).map(|n| n.parent) != Some(Some(nid)) {
-                            continue;
-                        }
-                        let (res, c) = self.measure_node(
-                            tree,
-                            child,
-                            Constraints::loose(Size::new(wrap, f32::INFINITY)),
-                        );
-                        count += c;
-                        held = true;
-                        if let Some(n) = tree.get_mut(nid)
-                            && let NodeData::Text { block, .. } = &mut n.data
-                            && let Some(atom) = std::sync::Arc::make_mut(block).atoms.get_mut(index)
-                        {
-                            atom.size = res.size;
-                            // A container reports no baseline; CSS gives it its bottom edge.
-                            atom.baseline = if res.baseline > 0.0 {
-                                res.baseline
-                            } else {
-                                res.size.h
-                            };
-                        }
-                    }
-                    // Read the stamped block back, so the wrap sees what the painter will.
-                    let block = match tree.get(nid).map(|n| &n.data) {
-                        Some(NodeData::Text { block, .. }) if held => block,
-                        _ => block,
-                    };
-                    let layout = self.measure.layout(block, wrap);
-                    let m = layout.size();
-                    // A one-line node still reports the box it declared, or a wide line would be
-                    // centred on its narrow parent and start off-screen.
-                    let m = if *nowrap {
-                        Size::new(m.w.min((sc.width.hint - pad_w).max(0.0)).min(inner), m.h)
-                    } else {
-                        m
-                    };
-                    let (min_c, max_c) = self.measure.intrinsic(block);
-                    // A nowrap line cannot be broken: its floor is the capped line itself.
-                    let (mut min_c, mut max_c) = if *nowrap {
-                        (Size::new(m.w, min_c.h), Size::new(m.w, max_c.h))
-                    } else {
-                        (min_c, max_c)
-                    };
-                    // The declared height hint is the author's line box; glyphs sit inside it.
-                    let line_hint = preferred(sc.height.hint);
-                    // The block is as tall as the lines it wrapped into: min/max-content heights
-                    // belong to the axis that picks the breaks, not to the height axis.
-                    let height = m.h.max(line_hint);
-                    let content = Size::new(m.w + pad_w, height + pad_h);
-                    min_c.w += pad_w;
-                    max_c.w += pad_w;
-                    min_c.h = content.h;
-                    max_c.h = content.h;
-                    // Hand the painter the very lines layout sized, instead of a second wrap.
-                    baseline = pad.top + layout.baseline;
-                    let used = Size::new(
-                        used_axis(
-                            sizes.0.size,
-                            available.w,
-                            min_c.w,
-                            max_c.w,
-                            content.w,
-                            decl_min.w,
-                            decl_max.w,
-                        ),
-                        used_axis(
-                            sizes.1.size,
-                            available.h,
-                            min_c.h,
-                            max_c.h,
-                            content.h,
-                            decl_min.h,
-                            decl_max.h,
-                        ),
-                    );
-                    if let Some(node) = tree.get_mut(nid) {
-                        // A nowrap line never breaks, but it still has a box to sit in: `wrap`
-                        // is infinite because the line is unbreakable, not because the box is.
-                        // Alignment reads the content width, so an end-aligned marker ends at
-                        // the cell's far edge instead of starting at its near one.
-                        node.wrap_width = if *nowrap {
-                            (used.w - pad_w).max(0.0)
-                        } else {
-                            wrap
-                        };
-                        node.inline = Some(layout);
-                    }
-                    (used, min_c, max_c, content)
+        let (used, min_content, max_content, content) = if layout.flow == Flow::Grid {
+            let tracks = tree.view(nid).and_then(|n| n.tracks).cloned();
+            self.measure_grid(tree, nid, layout, tracks.as_ref(), available, &mut count)
+        } else if let Some(mut leaf) = leaf {
+            let measured = {
+                let mut run = LayoutRun {
+                    engine: &mut *self,
+                    store: &mut *tree,
+                    node: nid,
+                    count: &mut count,
+                };
+                let mut ctx = MeasureCtx {
+                    available,
+                    box_model,
+                    size_class: sc,
+                    decl_min,
+                    decl_max,
+                    host: &mut run,
+                };
+                leaf.measure(&mut ctx)
+            };
+            tree.put_content(nid, leaf);
+            baseline = measured.baseline;
+            // Padding, declared bounds and the size class apply uniformly; the content
+            // answers only what it measured.
+            let used = Size::new(
+                used_axis(
+                    sizes.0.size,
+                    available.w,
+                    measured.min.w,
+                    measured.max.w,
+                    measured.content.w,
+                    decl_min.w,
+                    decl_max.w,
+                ),
+                used_axis(
+                    sizes.1.size,
+                    available.h,
+                    measured.min.h,
+                    measured.max.h,
+                    measured.content.h,
+                    decl_min.h,
+                    decl_max.h,
+                ),
+            );
+            (used, measured.min, measured.max, measured.content)
+        } else {
+            let kind = layout.flow;
+            let params = layout;
+            let pad = box_model.padding;
+            // A capped box cannot hand its children more room than it will itself take;
+            // otherwise a `fixed(380)` column measures its text against the whole window.
+            let own_avail = Size::new(available.w.min(decl_max.w), available.h.min(decl_max.h));
+            let inner_avail = Size::new(
+                (own_avail.w - pad.left - pad.right).max(0.0),
+                (own_avail.h - pad.top - pad.bottom).max(0.0),
+            );
+            // A scrolling axis hands children no bound at all: the content is measured
+            // at its own size and the viewport scrolls over it.
+            let flows = matches!(kind, Flow::Row | Flow::Column);
+            let kid_avail = if flows && main_scrolls(kind == Flow::Row, params.clip) {
+                if kind == Flow::Row {
+                    Size::new(f32::INFINITY, inner_avail.h)
+                } else {
+                    Size::new(inner_avail.w, f32::INFINITY)
                 }
-                NodeData::Math { formula, .. } => {
-                    // A formula cannot reflow: its width is what it is, so min and max coincide
-                    // and a narrow parent does not ask it to wrap.
-                    let pad = box_model.padding;
-                    let content = Size::new(
-                        formula.width + pad.left + pad.right,
-                        formula.height() + pad.top + pad.bottom,
-                    );
-                    let (min_c, max_c) = (content, content);
-                    baseline = pad.top + formula.ascent;
-                    let used = Size::new(
-                        used_axis(
-                            sizes.0.size,
-                            available.w,
-                            min_c.w,
-                            max_c.w,
-                            content.w,
-                            decl_min.w,
-                            decl_max.w,
-                        ),
-                        used_axis(
-                            sizes.1.size,
-                            available.h,
-                            min_c.h,
-                            max_c.h,
-                            content.h,
-                            decl_min.h,
-                            decl_max.h,
-                        ),
-                    );
-                    (used, min_c, max_c, content)
-                }
-                NodeData::Container(_) => {
-                    let params = data.params().cloned().unwrap_or_default();
-                    let pad = box_model.padding;
-                    // A capped box cannot hand its children more room than it will itself take;
-                    // otherwise a `fixed(380)` column measures its text against the whole window.
-                    let own_avail =
-                        Size::new(available.w.min(decl_max.w), available.h.min(decl_max.h));
-                    let inner_avail = Size::new(
-                        (own_avail.w - pad.left - pad.right).max(0.0),
-                        (own_avail.h - pad.top - pad.bottom).max(0.0),
-                    );
-                    // A scrolling axis hands children no bound at all: the content is measured
-                    // at its own size and the viewport scrolls over it.
-                    let flows = matches!(kind, NodeKind::Row | NodeKind::Column);
-                    let kid_avail = if flows && main_scrolls(kind == NodeKind::Row, params.clip) {
-                        if kind == NodeKind::Row {
-                            Size::new(f32::INFINITY, inner_avail.h)
-                        } else {
-                            Size::new(inner_avail.w, f32::INFINITY)
-                        }
+            } else {
+                inner_avail
+            };
+            // Ask children first. The pass mutates the tree it walks, so it walks by
+            // index rather than over a copied child list.
+            let child_count = tree.child_count(nid);
+            // A row that may stack keeps both readings at once: one measure pass feeds
+            // the row and the column interpretation, so the switch costs no second pass.
+            let switchable = kind == Flow::Row && params.switch_axis.is_some();
+            let mut agg = self.measure_flow_children(
+                tree,
+                nid,
+                child_count,
+                switchable,
+                params.gap,
+                kid_avail,
+                None,
+                &mut count,
+            );
+            let decide = |agg: &FlowAgg| {
+                let stacked = kind == Flow::Row
+                    && params.switch_axis.is_some_and(|sw| {
+                        agg.flow == 1
+                            || agg.row.main > inner_avail.w + 0.01
+                            || sw.max_cross.is_some_and(|h| agg.row.cross > h)
+                    });
+                (stacked, kind == Flow::Row && !stacked)
+            };
+            // A line can hand a child less than it measured at. Its own content then
+            // has to reflow at the size it will actually occupy, or a text keeps the
+            let (stacked, mut horizontal) = decide(&agg);
+            if matches!(kind, Flow::Row | Flow::Column)
+                && !main_scrolls(horizontal, params.clip)
+                && let Some(limits) = squeezed_limits(
+                    tree,
+                    nid,
+                    child_count,
+                    horizontal,
+                    inner_avail,
+                    params.gap,
+                    stacked,
+                )
+            {
+                agg = self.measure_flow_children(
+                    tree,
+                    nid,
+                    child_count,
+                    switchable,
+                    params.gap,
+                    kid_avail,
+                    Some((&limits, horizontal)),
+                    &mut count,
+                );
+                horizontal = decide(&agg).1;
+            }
+            // A baseline-aligned row is as tall as both sides of the shared baseline:
+            // the tallest child's box alone would crop the deepest descender.
+            if params.cross_baseline && horizontal {
+                // The line needs both sides of the baseline, so it is the line's
+                // min-content height too: a parent that squeezes the row must not get
+                // the tallest child's box back and crop the descenders.
+                let extent = (agg.above + agg.below).max(agg.row.cross_min);
+                agg.row.cross = extent;
+                agg.row.cross_min = extent;
+                agg.row.cross_max = agg.row.cross_max.max(extent);
+            }
+            let FlowAgg {
+                mut row,
+                mut col,
+                widest,
+                tallest,
+                axis_min,
+                axis_max,
+                flow,
+                ..
+            } = agg;
+            let gaps = params.gap * (flow.saturating_sub(1)) as f32;
+            // Main-axis intrinsics include the gaps between flow children.
+            row.main_min += gaps;
+            row.main_max += gaps;
+            col.main_min += gaps;
+            col.main_max += gaps;
+            flow_axis_vertical = matches!(kind, Flow::Row | Flow::Column) && !horizontal;
+            let sum = if horizontal { row } else { col };
+            let content = match kind {
+                Flow::Row | Flow::Column => {
+                    if horizontal {
+                        Size::new(sum.main, sum.cross)
                     } else {
-                        inner_avail
-                    };
-                    // Ask children first. The pass mutates the tree it walks, so it walks by
-                    // index rather than over a copied child list.
-                    let child_count = tree.children_of(Some(nid)).len();
-                    // A row that may stack keeps both readings at once: one measure pass feeds
-                    // the row and the column interpretation, so the switch costs no second pass.
-                    let switchable = kind == NodeKind::Row && params.switch_axis.is_some();
-                    let mut agg = self.measure_flow_children(
-                        tree,
-                        nid,
-                        child_count,
-                        switchable,
-                        params.gap,
-                        kid_avail,
-                        None,
-                        &mut count,
-                    );
-                    let decide = |agg: &FlowAgg| {
-                        let stacked = kind == NodeKind::Row
-                            && params.switch_axis.is_some_and(|sw| {
-                                agg.flow == 1
-                                    || agg.row.main > inner_avail.w + 0.01
-                                    || sw.max_cross.is_some_and(|h| agg.row.cross > h)
-                            });
-                        (stacked, kind == NodeKind::Row && !stacked)
-                    };
-                    // A line can hand a child less than it measured at. Its own content then
-                    // has to reflow at the size it will actually occupy, or a text keeps the
-                    let (stacked, mut horizontal) = decide(&agg);
-                    if matches!(kind, NodeKind::Row | NodeKind::Column)
-                        && !main_scrolls(horizontal, params.clip)
-                        && let Some(limits) = squeezed_limits(
-                            tree,
-                            nid,
-                            child_count,
-                            horizontal,
-                            inner_avail,
-                            params.gap,
-                            stacked,
+                        Size::new(sum.cross, sum.main)
+                    }
+                }
+                Flow::Stack => Size::new(widest, tallest),
+                _ => Size::new(sum.cross, sum.main),
+            };
+            let pad_w = pad.left + pad.right;
+            let pad_h = pad.top + pad.bottom;
+            // The content size is the box's own, so the padding around the children is
+            // part of it; leaving it out sizes a hugging box narrower than its content.
+            let content = Size::new(content.w + pad_w, content.h + pad_h);
+            let (min_c, max_c) = match kind {
+                Flow::Row | Flow::Column => {
+                    if horizontal {
+                        (
+                            Size::new(sum.main_min + pad_w, sum.cross_min + pad_h),
+                            Size::new(sum.main_max + pad_w, sum.cross_max + pad_h),
                         )
-                    {
-                        agg = self.measure_flow_children(
-                            tree,
-                            nid,
-                            child_count,
-                            switchable,
-                            params.gap,
-                            kid_avail,
-                            Some((&limits, horizontal)),
-                            &mut count,
-                        );
-                        horizontal = decide(&agg).1;
-                    }
-                    // A baseline-aligned row is as tall as both sides of the shared baseline:
-                    // the tallest child's box alone would crop the deepest descender.
-                    if params.cross_baseline && horizontal {
-                        // The line needs both sides of the baseline, so it is the line's
-                        // min-content height too: a parent that squeezes the row must not get
-                        // the tallest child's box back and crop the descenders.
-                        let extent = (agg.above + agg.below).max(agg.row.cross_min);
-                        agg.row.cross = extent;
-                        agg.row.cross_min = extent;
-                        agg.row.cross_max = agg.row.cross_max.max(extent);
-                    }
-                    let FlowAgg {
-                        mut row,
-                        mut col,
-                        widest,
-                        tallest,
-                        axis_min,
-                        axis_max,
-                        flow,
-                        ..
-                    } = agg;
-                    let gaps = params.gap * (flow.saturating_sub(1)) as f32;
-                    // Main-axis intrinsics include the gaps between flow children.
-                    row.main_min += gaps;
-                    row.main_max += gaps;
-                    col.main_min += gaps;
-                    col.main_max += gaps;
-                    flow_axis_vertical =
-                        matches!(kind, NodeKind::Row | NodeKind::Column) && !horizontal;
-                    let sum = if horizontal { row } else { col };
-                    let content = match kind {
-                        NodeKind::Row | NodeKind::Column => {
-                            if horizontal {
-                                Size::new(sum.main, sum.cross)
-                            } else {
-                                Size::new(sum.cross, sum.main)
-                            }
-                        }
-                        NodeKind::Stack => Size::new(widest, tallest),
-                        _ => Size::new(sum.cross, sum.main),
-                    };
-                    let pad_w = pad.left + pad.right;
-                    let pad_h = pad.top + pad.bottom;
-                    // The content size is the box's own, so the padding around the children is
-                    // part of it; leaving it out sizes a hugging box narrower than its content.
-                    let content = Size::new(content.w + pad_w, content.h + pad_h);
-                    let (min_c, max_c) = match kind {
-                        NodeKind::Row | NodeKind::Column => {
-                            if horizontal {
-                                (
-                                    Size::new(sum.main_min + pad_w, sum.cross_min + pad_h),
-                                    Size::new(sum.main_max + pad_w, sum.cross_max + pad_h),
-                                )
-                            } else {
-                                (
-                                    Size::new(sum.cross_min + pad_w, sum.main_min + pad_h),
-                                    Size::new(sum.cross_max + pad_w, sum.main_max + pad_h),
-                                )
-                            }
-                        }
-                        NodeKind::Stack => (
-                            Size::new(axis_min[0] + pad_w, axis_min[1] + pad_h),
-                            Size::new(axis_max[0] + pad_w, axis_max[1] + pad_h),
-                        ),
-                        _ => (
-                            Size::new(axis_min[0] + pad_w, sum.main_min + pad_h),
-                            Size::new(axis_max[0] + pad_w, sum.main_max + pad_h),
-                        ),
-                    };
-                    // A scroll viewport never demands its content on the scrolling axis: the
-                    // content overflows by design and the app scrolls it.
-                    let (min_c, max_c) = if main_clips(horizontal, params.clip) {
-                        if horizontal {
-                            (Size::new(0.0, min_c.h), max_c)
-                        } else {
-                            (Size::new(min_c.w, 0.0), max_c)
-                        }
                     } else {
-                        (min_c, max_c)
-                    };
-                    let used = Size::new(
-                        used_axis(
-                            sizes.0.size,
-                            own_avail.w,
-                            min_c.w,
-                            max_c.w,
-                            content.w,
-                            decl_min.w,
-                            decl_max.w,
-                        ),
-                        used_axis(
-                            sizes.1.size,
-                            own_avail.h,
-                            min_c.h,
-                            max_c.h,
-                            content.h,
-                            decl_min.h,
-                            decl_max.h,
-                        ),
-                    );
-                    (used, min_c, max_c, content)
+                        (
+                            Size::new(sum.cross_min + pad_w, sum.main_min + pad_h),
+                            Size::new(sum.cross_max + pad_w, sum.main_max + pad_h),
+                        )
+                    }
                 }
-            },
+                Flow::Stack => (
+                    Size::new(axis_min[0] + pad_w, axis_min[1] + pad_h),
+                    Size::new(axis_max[0] + pad_w, axis_max[1] + pad_h),
+                ),
+                _ => (
+                    Size::new(axis_min[0] + pad_w, sum.main_min + pad_h),
+                    Size::new(axis_max[0] + pad_w, sum.main_max + pad_h),
+                ),
+            };
+            // A scroll viewport never demands its content on the scrolling axis: the
+            // content overflows by design and the app scrolls it.
+            let (min_c, max_c) = if main_clips(horizontal, params.clip) {
+                if horizontal {
+                    (Size::new(0.0, min_c.h), max_c)
+                } else {
+                    (Size::new(min_c.w, 0.0), max_c)
+                }
+            } else {
+                (min_c, max_c)
+            };
+            let used = Size::new(
+                used_axis(
+                    sizes.0.size,
+                    own_avail.w,
+                    min_c.w,
+                    max_c.w,
+                    content.w,
+                    decl_min.w,
+                    decl_max.w,
+                ),
+                used_axis(
+                    sizes.1.size,
+                    own_avail.h,
+                    min_c.h,
+                    max_c.h,
+                    content.h,
+                    decl_min.h,
+                    decl_max.h,
+                ),
+            );
+            (used, min_c, max_c, content)
         };
 
         // Store this node's answer; the placement pass reads sizes and intrinsics here.
-        if let Some(n) = tree.get_mut(nid) {
+        if let Some(n) = tree.view_mut(nid) {
             n.rect.size = used;
-            n.min_content = min_content;
-            n.max_content = max_content;
-            n.baseline = baseline;
+            *n.min_content = min_content;
+            *n.max_content = max_content;
+            *n.baseline = baseline;
             // Placement reads the axis this measure settled on, not the declared kind.
-            n.flow_vertical = flow_axis_vertical;
+            *n.flow_vertical = flow_axis_vertical;
         }
         // I1: the answer stays between the content floor and the declared ceiling.
         let (floor_w, ceiling_w) = content_bounds(min_content.w, decl_min.w, decl_max.w);
@@ -1774,7 +1686,7 @@ impl<M: TextMeasure> BuiltinLayout<M> {
                 && used.h + I1_EPS >= floor.h
                 && used.w <= ceiling.w + I1_EPS
                 && used.h <= ceiling.h + I1_EPS,
-            "I1 violated at {node_id:?}: used {used:?}, floor {floor:?}, ceiling {ceiling:?}, {constraints:?}"
+            "I1 violated at {nid:?}: used {used:?}, floor {floor:?}, ceiling {ceiling:?}, {constraints:?}"
         );
         (
             crate::layout::MeasureResult {
@@ -1788,367 +1700,347 @@ impl<M: TextMeasure> BuiltinLayout<M> {
         )
     }
 
-    /// Put each held node at the rect its atom reserved inside the placed text block.
-    ///
-    /// The origin comes from `InlineLayout::line_origin`, the same call the painter uses, so
-    /// a widget lands exactly where the glyphs and the caret think its line starts.
-    fn place_inline_holders(
+    /// Put each held node at the rect its content reserved for it.
+    fn place_holders(
         &mut self,
-        tree: &mut Tree,
+        tree: &mut impl LayoutStore,
         nid: NodeId,
         rect: Rect,
-        box_model: crate::layout::BoxModel,
+        layout: LayoutInput,
         stats: &mut LayoutStats,
     ) {
-        let Some(node) = tree.get(nid) else { return };
-        let Some(layout) = node.inline.clone() else {
-            return;
-        };
-        let NodeData::Text { block, .. } = &node.data else {
-            return;
-        };
-        let (wrap_width, edges, align) = (node.wrap_width, block.edges(), block.align);
-        let origin = crate::geom::Point::new(
-            rect.origin.x + box_model.padding.left,
-            rect.origin.y + box_model.padding.top,
-        );
         // Collected first: placing a child borrows the tree mutably.
-        let mut jobs = Vec::new();
-        for (index, line) in layout.lines.iter().enumerate() {
-            if line.atoms.is_empty() {
-                continue;
-            }
-            let line_origin =
-                layout.line_origin(index, origin, rect.size.h, wrap_width, edges, align);
-            for atom in &line.atoms {
-                // Identity stays on the block, not on the layout: the measurer shares one
-                // layout between nodes whose text and geometry match, and those nodes hold
-                // different children.
-                let Some(id) = block.atom_at(atom.at).and_then(|atom| atom.holder) else {
-                    continue;
-                };
-                if let Some(child) = tree.find_by_id(id) {
-                    jobs.push((child, atom.rect(line_origin)));
-                }
-            }
-        }
+        let jobs = match tree.view(nid) {
+            Some(node) => match node.content {
+                Some(content) => content.place_holders(&PlaceCtx {
+                    rect,
+                    box_model: layout.box_model,
+                    wrap_width: node.wrap_width(),
+                    inline: node.inline(),
+                    find_child: &|id| tree.find_by_id(id),
+                }),
+                None => Vec::new(),
+            },
+            None => return,
+        };
         for (child, rect) in jobs {
             self.place_node(tree, child, rect, stats);
         }
     }
 
     /// Top-down: assign origins and recurse. Sizes come from the measure pass.
-    fn place_node(&mut self, tree: &mut Tree, nid: NodeId, rect: Rect, stats: &mut LayoutStats) {
+    fn place_node(
+        &mut self,
+        tree: &mut impl LayoutStore,
+        nid: NodeId,
+        rect: Rect,
+        stats: &mut LayoutStats,
+    ) {
         stats.measured += 1;
-        // Placement runs for every node on every frame; only the container parameters are
-        // read, so a text node's runs are not copied here.
-        let (kind, params, box_model) = match tree.get(nid) {
-            Some(n) => (n.kind, n.data.params().cloned(), n.box_model),
+        let (layout, is_leaf) = match tree.view(nid) {
+            Some(n) => (n.layout, n.content.is_some()),
             None => return,
         };
         // A modal covers its target, not the place the tree happened to put it: the target
         // is an ancestor, already placed, so this needs no rect from outside and follows
         // every resize in the same frame.
-        let rect = match params.as_ref().and_then(|p| p.modal) {
+        let rect = match layout.modal {
             Some(target) => modal_target_rect(tree, nid, target).unwrap_or(rect),
             None => rect,
         };
-        if let Some(n) = tree.get_mut(nid) {
+        if let Some(n) = tree.view_mut(nid) {
             n.rect.origin = rect.origin;
             n.rect.size = rect.size;
         }
 
-        // A text leaf places the nodes its atoms hold. A leaf has no flow items, so nothing
+        // A leaf places the nodes its content holds. A leaf has no flow items, so nothing
         // else in this pass would ever give them a rect.
-        if kind == NodeKind::Text {
-            self.place_inline_holders(tree, nid, rect, box_model, stats);
+        if is_leaf {
+            self.place_holders(tree, nid, rect, layout, stats);
             return;
         }
-
-        if let Some(params) = params {
-            let pad: Insets = box_model.padding;
-            let content_w = (rect.size.w - pad.left - pad.right).max(0.0);
-            let content_h = (rect.size.h - pad.top - pad.bottom).max(0.0);
-            // The wheel may not move content past its own end; the extent is the one the last
-            // placement wrote, so the clamp only bites at the boundary.
-            let extent = tree.get(nid).and_then(|n| n.scroll_extent);
-            // An elastic frame carries the engine's own overscroll and must reach the paint;
-            // clamping it would make the rubber band and the spring return invisibly. A
-            // container that has never been placed has no extent to clamp against yet.
-            let clamp = |offset: f32, extent: Option<f32>, view: f32| match extent {
-                Some(extent) if !params.scroll_elastic => {
-                    offset.clamp(0.0, (extent - view).max(0.0))
-                }
-                _ => offset,
-            };
-            // Scrolling shifts the content box; the container's own box stays put, so
-            // children scrolled outside are clipped by the mask it already has.
-            let content_origin = crate::geom::Point::new(
-                rect.origin.x + pad.left - clamp(params.scroll_x, extent.map(|e| e.w), content_w),
-                rect.origin.y + pad.top - clamp(params.scroll_y, extent.map(|e| e.h), content_h),
+        let kind = layout.flow;
+        let params = layout;
+        let pad: Insets = params.box_model.padding;
+        let content_w = (rect.size.w - pad.left - pad.right).max(0.0);
+        let content_h = (rect.size.h - pad.top - pad.bottom).max(0.0);
+        // The wheel may not move content past its own end; the extent is the one the last
+        // placement wrote, so the clamp only bites at the boundary.
+        let extent = tree.view(nid).and_then(|n| n.scroll_extent);
+        // An elastic frame carries the engine's own overscroll and must reach the paint;
+        // clamping it would make the rubber band and the spring return invisibly. A
+        // container that has never been placed has no extent to clamp against yet.
+        let clamp = |offset: f32, extent: Option<f32>, view: f32| match extent {
+            Some(extent) if !params.scroll_elastic => offset.clamp(0.0, (extent - view).max(0.0)),
+            _ => offset,
+        };
+        // Scrolling shifts the content box; the container's own box stays put, so
+        // children scrolled outside are clipped by the mask it already has.
+        let content_origin = crate::geom::Point::new(
+            rect.origin.x + pad.left - clamp(params.scroll.x, extent.map(|e| e.w), content_w),
+            rect.origin.y + pad.top - clamp(params.scroll.y, extent.map(|e| e.h), content_h),
+        );
+        // Placement mutates the tree it walks, so it walks by index.
+        let child_count = tree.child_count(nid);
+        // The measure pass settled the axis; a switchable row may have stacked.
+        // Read once: placement asks per child, and a row that stacked must answer the
+        // same way for the line and for every margin under it.
+        let stacked = stacked_axis(tree, nid);
+        let horizontal = kind == Flow::Row && !stacked;
+        if kind == Flow::Grid {
+            self.place_grid(
+                tree,
+                nid,
+                params.gap,
+                content_origin,
+                Size::new(content_w, content_h),
+                stats,
             );
-            // Placement mutates the tree it walks, so it walks by index.
-            let child_count = tree.children_of(Some(nid)).len();
-            // The measure pass settled the axis; a switchable row may have stacked.
-            // Read once: placement asks per child, and a row that stacked must answer the
-            // same way for the line and for every margin under it.
-            let stacked = stacked_axis(tree, nid);
-            let horizontal = kind == NodeKind::Row && !stacked;
-            if kind == NodeKind::Grid {
-                self.place_grid(
-                    tree,
-                    nid,
-                    &params,
-                    content_origin,
-                    Size::new(content_w, content_h),
-                    stats,
-                );
-                return;
-            }
-            // A stack gives every child the content origin and its own measured size, so
-            // layers overlap instead of taking turns down the box.
-            if kind == NodeKind::Stack {
-                let (align_x, align_y) = params.stack_align;
-                // A stack has no line to measure, so its content extent is the union of the
-                // boxes it lays down. Skipping it left a scrolling stack with no extent at
-                // all: no wheel travel, no bar, and `bring_into_view` could never move it.
-                let mut bounds = Size::ZERO;
-                for index in 0..child_count {
-                    let Some(kid) = tree.child_at(Some(nid), index) else {
-                        continue;
-                    };
-                    // An out-of-flow layer is placed by the OOF pass, not stacked here.
-                    if tree.out_of_flow(kid) {
-                        continue;
-                    }
-                    // A stack has no line to grow in, so `fill` here takes the content box
-                    // itself, the way an absolutely positioned box fills its container.
-                    let size = match tree.get(kid) {
-                        Some(node) => {
-                            let declared = node.declared_size;
-                            let mut size = node.rect.size;
-                            if declared.width.sizing == crate::layout::Sizing::Stretch {
-                                let bounds = declared.width.sizes();
-                                size.w = content_w
-                                    .max(min_len(bounds.min, content_w))
-                                    .min(max_len(bounds.max, content_w));
-                            }
-                            if declared.height.sizing == crate::layout::Sizing::Stretch {
-                                let bounds = declared.height.sizes();
-                                size.h = content_h
-                                    .max(min_len(bounds.min, content_h))
-                                    .min(max_len(bounds.max, content_h));
-                            }
-                            size
-                        }
-                        None => Size::ZERO,
-                    };
-                    // A stack has no main axis, so both axes take the same rule.
-                    let origin = crate::geom::Point::new(
-                        content_origin.x + align_offset(align_x, content_w - size.w),
-                        content_origin.y + align_offset(align_y, content_h - size.h),
-                    );
-                    let rect = Rect::from_origin_size(origin, size);
-                    bounds.w = bounds.w.max(rect.max_x() - content_origin.x);
-                    bounds.h = bounds.h.max(rect.max_y() - content_origin.y);
-                    self.place_node(tree, kid, rect, stats);
-                }
-                Self::settle_scroll_extent(tree, nid, bounds);
-                return;
-            }
-
-            // Resolve the line with the flex algorithm: basis, grow and scaled shrink,
-            // freezing an item once it reaches its own bound.
-            // Floating children take no slot, so they take no gap either.
-            let flow: Vec<NodeId> = (0..child_count)
-                .filter_map(|index| tree.child_at(Some(nid), index))
-                .filter(|kid| !tree.floats(*kid) && !tree.out_of_flow(*kid))
-                .collect();
-            let gap_total = params.gap * (flow.len().saturating_sub(1)) as f32;
-            let box_main = if horizontal {
-                content_w
-            } else {
-                (rect.size.h - pad.top - pad.bottom).max(0.0)
-            };
-            let (items, contents) = line_items(tree, &flow, horizontal, box_main);
-            // A scrolling container is sized by its content: hand the line the sum of what
-            // its items want, so nothing is squeezed and nothing has spare space to grow
-            // into. A zero-basis grower wants its content, not its basis.
-            let margins_total = flow_margins_total(tree, &flow, horizontal, stacked);
-            let main_avail = if main_scrolls(horizontal, params.clip) {
-                contents.iter().sum::<f32>() + gap_total + margins_total
-            } else {
-                (box_main - margins_total).max(0.0)
-            };
-            let mains = crate::flex::solve_line(&items, main_avail, params.gap);
-            let mut next_main = 0usize;
-            // The line's baseline is the highest point any child's own sits at; every child
-            // below it moves up to meet it. Measured before placement so the first child
-            // already knows where the line ends up.
-            let baseline_line = if params.cross_baseline && horizontal {
-                flow.iter()
-                    .map(|kid| {
-                        let m = flow_margin(tree, *kid, stacked);
-                        let size = tree.get(*kid).map(|n| n.rect.size).unwrap_or(Size::ZERO);
-                        let own = tree.get(*kid).map(|n| n.baseline).unwrap_or(0.0);
-                        let own = if own > 0.0 { own } else { size.h + m.bottom };
-                        m.top + own
-                    })
-                    .fold(0.0, f32::max)
-            } else {
-                0.0
-            };
-
-            // The content extent is what a scrollbar needs; it is not the viewport.
-            let mut main_end = 0.0_f32;
-            let mut cross_max = 0.0_f32;
-            let mut cursor = 0.0_f32;
-            for i in 0..child_count {
-                let Some(kid) = tree.child_at(Some(nid), i) else {
+            return;
+        }
+        // A stack gives every child the content origin and its own measured size, so
+        // layers overlap instead of taking turns down the box.
+        if kind == Flow::Stack {
+            let (align_x, align_y) = params.stack_align;
+            // A stack has no line to measure, so its content extent is the union of the
+            // boxes it lays down. Skipping it left a scrolling stack with no extent at
+            // all: no wheel travel, no bar, and `bring_into_view` could never move it.
+            let mut bounds = Size::ZERO;
+            for index in 0..child_count {
+                let Some(kid) = tree.child_at(nid, index) else {
                     continue;
                 };
-                // An out-of-flow child is placed against its containing block afterwards.
+                // An out-of-flow layer is placed by the OOF pass, not stacked here.
                 if tree.out_of_flow(kid) {
                     continue;
                 }
-                // A floating child keeps its own measured size and sits at the content
-                // origin; it neither consumes a slot nor receives spare space.
-                if tree.floats(kid) {
-                    let size = tree.get(kid).map(|n| n.rect.size).unwrap_or(Size::ZERO);
-                    let rect = Rect::from_origin_size(content_origin, size);
-                    self.place_node(tree, kid, rect, stats);
-                    continue;
-                }
-                let kid_size = tree.get(kid).map(|n| n.rect.size).unwrap_or(Size::ZERO);
-                // In-flow margins offset the child and consume the line's space.
-                let m = flow_margin(tree, kid, stacked);
-                let (m_main_start, m_main_end) = if horizontal {
-                    (m.left, m.right)
-                } else {
-                    (m.top, m.bottom)
+                // A stack has no line to grow in, so `fill` here takes the content box
+                // itself, the way an absolutely positioned box fills its container.
+                let size = match tree.view(kid) {
+                    Some(node) => {
+                        let declared = node.layout.declared_size;
+                        let mut size = node.rect.size;
+                        if declared.width.sizing == crate::layout::Sizing::Stretch {
+                            let bounds = declared.width.sizes();
+                            size.w = content_w
+                                .max(min_len(bounds.min, content_w))
+                                .min(max_len(bounds.max, content_w));
+                        }
+                        if declared.height.sizing == crate::layout::Sizing::Stretch {
+                            let bounds = declared.height.sizes();
+                            size.h = content_h
+                                .max(min_len(bounds.min, content_h))
+                                .min(max_len(bounds.max, content_h));
+                        }
+                        size
+                    }
+                    None => Size::ZERO,
                 };
-                let (m_cross_start, m_cross_end) = if horizontal {
-                    (m.top, m.bottom)
-                } else {
-                    (m.left, m.right)
-                };
-                cursor += m_main_start;
-                // `mains` no longer has one entry per kid: overlays were filtered out.
-                let slot = next_main;
-                next_main += 1;
-                let main = mains.get(slot).copied().unwrap_or(if horizontal {
-                    kid_size.w
-                } else {
-                    kid_size.h
-                });
-                // Cross axis: `cross_align` is the fraction of the spare cross space the
-                // child takes (0 = hug, 1 = stretch to fill); a deficit shrinks it too.
-                let cross_avail = (if horizontal {
-                    (rect.size.h - pad.top - pad.bottom).max(0.0)
-                } else {
-                    content_w
-                } - m_cross_start
-                    - m_cross_end)
-                    .max(0.0);
-                let cross_measured = if horizontal { kid_size.h } else { kid_size.w };
-                // Stretching is bounded by the child's own cross-axis bounds: `fixed` and a
-                // declared max are hard caps, an unbounded `hug`/`fill` may stretch.
-                // The same resolution measure used: a text's height hint is a line-box floor,
-                // and reading the raw class here would cap it at one line.
-                let (cross_sizes, cross_min_c) = tree
-                    .get(kid)
-                    .map(|n| {
-                        let axes = layout_size_class(n.kind, n.size_class).axes();
-                        (
-                            if horizontal { axes.1 } else { axes.0 },
-                            if horizontal {
-                                n.min_content.h
-                            } else {
-                                n.min_content.w
-                            },
-                        )
-                    })
-                    .unwrap_or((
-                        crate::layout::AxisSizes {
-                            size: crate::layout::Sizing::Fit,
-                            min: crate::layout::Len::Px(0.0),
-                            max: crate::layout::Len::Auto,
-                        },
-                        0.0,
-                    ));
-                let (floor, ceiling) = content_bounds(
-                    cross_min_c,
-                    min_len(cross_sizes.min, cross_avail),
-                    max_len(cross_sizes.max, cross_avail),
+                // A stack has no main axis, so both axes take the same rule.
+                let origin = crate::geom::Point::new(
+                    content_origin.x + align_offset(align_x, content_w - size.w),
+                    content_origin.y + align_offset(align_y, content_h - size.h),
                 );
-                // An item's own alignment wins over the line's: CSS `align-self` is the
-                // cross axis, whichever way the container runs.
-                let self_align = tree.get(kid).and_then(|n| n.grid.align);
-                // A baseline-aligned child keeps its own cross size and moves so that its
-                // baseline meets the line's, so there is no slack left for `cross_pos`.
-                let (cross, slack) = if let Some(align) = self_align {
-                    let own = cross_measured.max(floor).min(ceiling);
-                    let spare = (cross_avail - own - m_cross_start - m_cross_end).max(0.0);
-                    let cross = match align {
-                        Align::Stretch => cross_avail.max(floor).min(ceiling),
-                        _ => own,
-                    };
-                    let slack = match align {
-                        Align::Stretch | Align::Start => m_cross_start,
-                        Align::Center => m_cross_start + spare * 0.5,
-                        Align::End => m_cross_start + spare,
-                    };
-                    (cross, slack)
-                } else if params.cross_baseline && horizontal {
-                    let own = tree.get(kid).map(|n| n.baseline).unwrap_or(0.0);
-                    let own = if own > 0.0 {
-                        own
-                    } else {
-                        cross_measured + m_cross_end
-                    };
-                    (
-                        cross_measured.max(floor).min(ceiling),
-                        baseline_line - m_cross_start - own,
-                    )
-                } else {
-                    let stretched =
-                        cross_measured + (cross_avail - cross_measured) * params.cross_align;
-                    let cross = stretched.max(floor).min(ceiling);
-                    // `cross_pos` places what the child did not take: 0 hugs, 0.5 centres.
-                    let slack = (cross_avail - cross).max(0.0) * params.cross_pos + m_cross_start;
-                    (cross, slack)
-                };
-                let (w, h) = if horizontal {
-                    (main, cross)
-                } else {
-                    (cross, main)
-                };
-                let _ = content_w;
-                let origin = if horizontal {
-                    crate::geom::Point::new(content_origin.x + cursor, content_origin.y + slack)
-                } else {
-                    crate::geom::Point::new(content_origin.x + slack, content_origin.y + cursor)
-                };
-                let child_rect = Rect::from_origin_size(origin, Size::new(w, h));
-                self.place_node(tree, kid, child_rect, stats);
-                cursor += (if horizontal { w } else { h }) + m_main_end;
-                main_end = cursor;
-                cross_max =
-                    cross_max.max((if horizontal { h } else { w }) + m_cross_start + m_cross_end);
-                if i + 1 < child_count {
-                    cursor += params.gap;
-                }
+                let rect = Rect::from_origin_size(origin, size);
+                bounds.w = bounds.w.max(rect.max_x() - content_origin.x);
+                bounds.h = bounds.h.max(rect.max_y() - content_origin.y);
+                self.place_node(tree, kid, rect, stats);
             }
-            Self::settle_scroll_extent(
-                tree,
-                nid,
-                if horizontal {
-                    Size::new(main_end, cross_max)
-                } else {
-                    Size::new(cross_max, main_end)
-                },
-            );
+            Self::settle_scroll_extent(tree, nid, bounds);
+            return;
         }
+
+        // Resolve the line with the flex algorithm: basis, grow and scaled shrink,
+        // freezing an item once it reaches its own bound.
+        // Floating children take no slot, so they take no gap either.
+        let flow: Vec<NodeId> = (0..child_count)
+            .filter_map(|index| tree.child_at(nid, index))
+            .filter(|kid| !tree.floats(*kid) && !tree.out_of_flow(*kid))
+            .collect();
+        let gap_total = params.gap * (flow.len().saturating_sub(1)) as f32;
+        let box_main = if horizontal {
+            content_w
+        } else {
+            (rect.size.h - pad.top - pad.bottom).max(0.0)
+        };
+        let (items, contents) = line_items(tree, &flow, horizontal, box_main);
+        // A scrolling container is sized by its content: hand the line the sum of what
+        // its items want, so nothing is squeezed and nothing has spare space to grow
+        // into. A zero-basis grower wants its content, not its basis.
+        let margins_total = flow_margins_total(tree, &flow, horizontal, stacked);
+        let main_avail = if main_scrolls(horizontal, params.clip) {
+            contents.iter().sum::<f32>() + gap_total + margins_total
+        } else {
+            (box_main - margins_total).max(0.0)
+        };
+        let mains = crate::flex::solve_line(&items, main_avail, params.gap);
+        let mut next_main = 0usize;
+        // The line's baseline is the highest point any child's own sits at; every child
+        // below it moves up to meet it. Measured before placement so the first child
+        // already knows where the line ends up.
+        let baseline_line = if params.cross_baseline && horizontal {
+            flow.iter()
+                .map(|kid| {
+                    let m = flow_margin(tree, *kid, stacked);
+                    let size = tree.view(*kid).map(|n| n.rect.size).unwrap_or(Size::ZERO);
+                    let own = tree.view(*kid).map(|n| n.baseline).unwrap_or(0.0);
+                    let own = if own > 0.0 { own } else { size.h + m.bottom };
+                    m.top + own
+                })
+                .fold(0.0, f32::max)
+        } else {
+            0.0
+        };
+
+        // The content extent is what a scrollbar needs; it is not the viewport.
+        let mut main_end = 0.0_f32;
+        let mut cross_max = 0.0_f32;
+        let mut cursor = 0.0_f32;
+        for i in 0..child_count {
+            let Some(kid) = tree.child_at(nid, i) else {
+                continue;
+            };
+            // An out-of-flow child is placed against its containing block afterwards.
+            if tree.out_of_flow(kid) {
+                continue;
+            }
+            // A floating child keeps its own measured size and sits at the content
+            // origin; it neither consumes a slot nor receives spare space.
+            if tree.floats(kid) {
+                let size = tree.view(kid).map(|n| n.rect.size).unwrap_or(Size::ZERO);
+                let rect = Rect::from_origin_size(content_origin, size);
+                self.place_node(tree, kid, rect, stats);
+                continue;
+            }
+            let kid_size = tree.view(kid).map(|n| n.rect.size).unwrap_or(Size::ZERO);
+            // In-flow margins offset the child and consume the line's space.
+            let m = flow_margin(tree, kid, stacked);
+            let (m_main_start, m_main_end) = if horizontal {
+                (m.left, m.right)
+            } else {
+                (m.top, m.bottom)
+            };
+            let (m_cross_start, m_cross_end) = if horizontal {
+                (m.top, m.bottom)
+            } else {
+                (m.left, m.right)
+            };
+            cursor += m_main_start;
+            // `mains` no longer has one entry per kid: overlays were filtered out.
+            let slot = next_main;
+            next_main += 1;
+            let main = mains.get(slot).copied().unwrap_or(if horizontal {
+                kid_size.w
+            } else {
+                kid_size.h
+            });
+            // Cross axis: `cross_align` is the fraction of the spare cross space the
+            // child takes (0 = hug, 1 = stretch to fill); a deficit shrinks it too.
+            let cross_avail = (if horizontal {
+                (rect.size.h - pad.top - pad.bottom).max(0.0)
+            } else {
+                content_w
+            } - m_cross_start
+                - m_cross_end)
+                .max(0.0);
+            let cross_measured = if horizontal { kid_size.h } else { kid_size.w };
+            // Stretching is bounded by the child's own cross-axis bounds: `fixed` and a
+            // declared max are hard caps, an unbounded `hug`/`fill` may stretch.
+            // The same resolution measure used: a text's height hint is a line-box floor,
+            // and reading the raw class here would cap it at one line.
+            let (cross_sizes, cross_min_c) = tree
+                .view(kid)
+                .map(|n| {
+                    let axes = n.size_class().axes();
+                    (
+                        if horizontal { axes.1 } else { axes.0 },
+                        if horizontal {
+                            n.min_content.h
+                        } else {
+                            n.min_content.w
+                        },
+                    )
+                })
+                .unwrap_or((
+                    crate::layout::AxisSizes {
+                        size: crate::layout::Sizing::Fit,
+                        min: crate::layout::Len::Px(0.0),
+                        max: crate::layout::Len::Auto,
+                    },
+                    0.0,
+                ));
+            let (floor, ceiling) = content_bounds(
+                cross_min_c,
+                min_len(cross_sizes.min, cross_avail),
+                max_len(cross_sizes.max, cross_avail),
+            );
+            // An item's own alignment wins over the line's: CSS `align-self` is the
+            // cross axis, whichever way the container runs.
+            let self_align = tree.view(kid).and_then(|n| n.layout.grid.align);
+            // A baseline-aligned child keeps its own cross size and moves so that its
+            // baseline meets the line's, so there is no slack left for `cross_pos`.
+            let (cross, slack) = if let Some(align) = self_align {
+                let own = cross_measured.max(floor).min(ceiling);
+                let spare = (cross_avail - own - m_cross_start - m_cross_end).max(0.0);
+                let cross = match align {
+                    Align::Stretch => cross_avail.max(floor).min(ceiling),
+                    _ => own,
+                };
+                let slack = match align {
+                    Align::Stretch | Align::Start => m_cross_start,
+                    Align::Center => m_cross_start + spare * 0.5,
+                    Align::End => m_cross_start + spare,
+                };
+                (cross, slack)
+            } else if params.cross_baseline && horizontal {
+                let own = tree.view(kid).map(|n| n.baseline).unwrap_or(0.0);
+                let own = if own > 0.0 {
+                    own
+                } else {
+                    cross_measured + m_cross_end
+                };
+                (
+                    cross_measured.max(floor).min(ceiling),
+                    baseline_line - m_cross_start - own,
+                )
+            } else {
+                let stretched =
+                    cross_measured + (cross_avail - cross_measured) * params.cross_align;
+                let cross = stretched.max(floor).min(ceiling);
+                // `cross_pos` places what the child did not take: 0 hugs, 0.5 centres.
+                let slack = (cross_avail - cross).max(0.0) * params.cross_pos + m_cross_start;
+                (cross, slack)
+            };
+            let (w, h) = if horizontal {
+                (main, cross)
+            } else {
+                (cross, main)
+            };
+            let _ = content_w;
+            let origin = if horizontal {
+                crate::geom::Point::new(content_origin.x + cursor, content_origin.y + slack)
+            } else {
+                crate::geom::Point::new(content_origin.x + slack, content_origin.y + cursor)
+            };
+            let child_rect = Rect::from_origin_size(origin, Size::new(w, h));
+            self.place_node(tree, kid, child_rect, stats);
+            cursor += (if horizontal { w } else { h }) + m_main_end;
+            main_end = cursor;
+            cross_max =
+                cross_max.max((if horizontal { h } else { w }) + m_cross_start + m_cross_end);
+            if i + 1 < child_count {
+                cursor += params.gap;
+            }
+        }
+        Self::settle_scroll_extent(
+            tree,
+            nid,
+            if horizontal {
+                Size::new(main_end, cross_max)
+            } else {
+                Size::new(cross_max, main_end)
+            },
+        );
     }
 
     /// Write the content extent this placement produced, and pull a shrunken content back
@@ -2159,26 +2051,21 @@ impl<M: TextMeasure> BuiltinLayout<M> {
     /// laid out shifted too far by an offset that no longer exists: one frame showed empty
     /// space, then the next clamp put it right. Flutter closes the same window with
     /// `applyContentDimensions` and a pixel correction; this is that correction.
-    fn settle_scroll_extent(tree: &mut Tree, nid: NodeId, extent: Size) {
+    fn settle_scroll_extent(tree: &mut impl LayoutStore, nid: NodeId, extent: Size) {
         // Copied out of the node: the writes below mutate the tree this reads.
-        let state = tree.get(nid).and_then(|node| {
-            let params = node.data.params()?;
-            let pad = node.box_model.padding;
-            Some((
+        let state = tree.view(nid).map(|node| {
+            let pad = node.layout.box_model.padding;
+            (
                 node.scroll_extent,
                 Size::new(
                     (node.rect.size.w - pad.left - pad.right).max(0.0),
                     (node.rect.size.h - pad.top - pad.bottom).max(0.0),
                 ),
-                params.scroll_x,
-                params.scroll_y,
-                params.scroll_elastic,
-            ))
+                node.layout.scroll,
+                node.layout.scroll_elastic,
+            )
         });
-        let Some((previous, content, scroll_x, scroll_y, elastic)) = state else {
-            if let Some(n) = tree.get_mut(nid) {
-                n.scroll_extent = Some(extent);
-            }
+        let Some((previous, content, scroll, elastic)) = state else {
             return;
         };
         let length = |offset: f32, extent: Option<f32>, view: f32| match extent {
@@ -2186,22 +2073,21 @@ impl<M: TextMeasure> BuiltinLayout<M> {
             None => offset,
         };
         let used = crate::geom::Point::new(
-            length(scroll_x, previous.map(|e| e.w), content.w),
-            length(scroll_y, previous.map(|e| e.h), content.h),
+            length(scroll.x, previous.map(|e| e.w), content.w),
+            length(scroll.y, previous.map(|e| e.h), content.h),
         );
         let want = crate::geom::Point::new(
-            length(scroll_x, Some(extent.w), content.w),
-            length(scroll_y, Some(extent.h), content.h),
+            length(scroll.x, Some(extent.w), content.w),
+            length(scroll.y, Some(extent.h), content.h),
         );
-        if let Some(n) = tree.get_mut(nid) {
-            n.scroll_extent = Some(extent);
-            if !elastic && let Some(params) = n.data.params_mut() {
-                params.scroll_x = want.x;
-                params.scroll_y = want.y;
-            }
+        if let Some(n) = tree.view_mut(nid) {
+            *n.scroll_extent = Some(extent);
         }
         // An elastic frame is the engine stretching the container itself: it must reach the
         // paint unclamped, or the rubber band and the spring return are invisible.
+        if !elastic {
+            tree.set_scroll(nid, want);
+        }
         let shift = crate::geom::Point::new(used.x - want.x, used.y - want.y);
         if !elastic && (shift.x.abs() > 0.01 || shift.y.abs() > 0.01) {
             shift_subtree(tree, nid, shift);
@@ -2209,10 +2095,15 @@ impl<M: TextMeasure> BuiltinLayout<M> {
     }
 
     /// Place every out-of-flow node, parents before children, after the flow is down.
-    fn place_out_of_flow(&mut self, tree: &mut Tree, nid: NodeId, stats: &mut LayoutStats) {
-        let count = tree.children_of(Some(nid)).len();
+    fn place_out_of_flow(
+        &mut self,
+        tree: &mut impl LayoutStore,
+        nid: NodeId,
+        stats: &mut LayoutStats,
+    ) {
+        let count = tree.child_count(nid);
         for i in 0..count {
-            let Some(kid) = tree.child_at(Some(nid), i) else {
+            let Some(kid) = tree.child_at(nid, i) else {
                 continue;
             };
             if tree.out_of_flow(kid) {
@@ -2224,15 +2115,20 @@ impl<M: TextMeasure> BuiltinLayout<M> {
     }
 
     /// Resolve one out-of-flow node against its containing block, then place its subtree.
-    fn place_out_of_flow_node(&mut self, tree: &mut Tree, nid: NodeId, stats: &mut LayoutStats) {
+    fn place_out_of_flow_node(
+        &mut self,
+        tree: &mut impl LayoutStore,
+        nid: NodeId,
+        stats: &mut LayoutStats,
+    ) {
         use crate::layout::Position;
-        let Some(node) = tree.get(nid) else {
+        let Some(node) = tree.view(nid) else {
             return;
         };
-        let placement = node.placement;
-        let box_model = node.box_model;
-        let size_class = node.size_class;
-        let grid = node.grid;
+        let placement = node.layout.placement;
+        let box_model = node.layout.box_model;
+        let size_class = node.layout.size_class;
+        let grid = node.layout.grid;
         let parent = node.parent;
         // An overlay answers to its anchor, not to a containing block or to insets.
         if let Some(overlay) = placement.overlay {
@@ -2243,24 +2139,20 @@ impl<M: TextMeasure> BuiltinLayout<M> {
         let cb = match placement.position {
             Position::Fixed => tree
                 .root()
-                .and_then(|r| tree.get(r))
+                .and_then(|r| tree.view(r))
                 .map(|n| n.rect)
                 .unwrap_or(Rect::ZERO),
             _ => containing_block(tree, nid),
         };
         // The static position is the parent's content origin, where the node would have sat.
         let static_origin = parent
-            .and_then(|p| tree.get(p))
+            .and_then(|p| tree.view(p))
             .map(|p| {
-                let pad = p.box_model.padding;
-                let (sx, sy) = p
-                    .data
-                    .params()
-                    .map(|q| (q.scroll_x, q.scroll_y))
-                    .unwrap_or((0.0, 0.0));
+                let pad = p.layout.box_model.padding;
+                let scroll = p.layout.scroll;
                 crate::geom::Point::new(
-                    p.rect.origin.x + pad.left - sx,
-                    p.rect.origin.y + pad.top - sy,
+                    p.rect.origin.x + pad.left - scroll.x,
+                    p.rect.origin.y + pad.top - scroll.y,
                 )
             })
             .unwrap_or(cb.origin);
@@ -2294,9 +2186,9 @@ impl<M: TextMeasure> BuiltinLayout<M> {
         let (res, c) =
             self.measure_node(tree, nid, Constraints::loose(Size::new(avail_w, avail_h)));
         stats.measured += c;
-        if let Some(n) = tree.get_mut(nid) {
-            n.min_content = res.min_content;
-            n.max_content = res.max_content;
+        if let Some(n) = tree.view_mut(nid) {
+            *n.min_content = res.min_content;
+            *n.max_content = res.max_content;
         }
         let width_auto = matches!(size_class.width.sizing, crate::layout::Sizing::Fit);
         let height_auto = matches!(size_class.height.sizing, crate::layout::Sizing::Fit);
@@ -2319,9 +2211,9 @@ impl<M: TextMeasure> BuiltinLayout<M> {
                 self.measure_node(tree, nid, Constraints::loose(Size::new(w, avail_h)));
             stats.measured += c;
             measured = again.size;
-            if let Some(n) = tree.get_mut(nid) {
-                n.min_content = again.min_content;
-                n.max_content = again.max_content;
+            if let Some(n) = tree.view_mut(nid) {
+                *n.min_content = again.min_content;
+                *n.max_content = again.max_content;
             }
         }
         let (h, y_off) = solve_oof_axis(
@@ -2353,7 +2245,7 @@ impl<M: TextMeasure> BuiltinLayout<M> {
     /// flip at an edge, then clamp inside the viewport.
     fn place_overlay(
         &mut self,
-        tree: &mut Tree,
+        tree: &mut impl LayoutStore,
         nid: NodeId,
         overlay: crate::layout::OverlayPlacement,
         stats: &mut LayoutStats,
@@ -2376,13 +2268,13 @@ impl<M: TextMeasure> BuiltinLayout<M> {
         let viewport = tree
             .root()
             .and_then(|root| {
-                tree.get(root)
+                tree.view(root)
                     .map(|n| n.rect.translate(pending_offset(tree, root)))
             })
             .unwrap_or(Rect::ZERO);
         let anchor = match overlay.anchor {
             Anchor::Node(id) => tree.find_by_id(id).map(|a| {
-                tree.get(a)
+                tree.view(a)
                     .map(|n| n.rect.translate(pending_offset(tree, a)))
                     .unwrap_or(Rect::ZERO)
             }),
@@ -2398,15 +2290,11 @@ impl<M: TextMeasure> BuiltinLayout<M> {
                 Size::new(f32::INFINITY, f32::INFINITY)
             }
         };
-        let (res, c) = self.measure_node(
-            tree,
-            nid,
-            Constraints::loose(Size::new(room.w, room.h)),
-        );
+        let (res, c) = self.measure_node(tree, nid, Constraints::loose(Size::new(room.w, room.h)));
         stats.measured += c;
-        if let Some(n) = tree.get_mut(nid) {
-            n.min_content = res.min_content;
-            n.max_content = res.max_content;
+        if let Some(n) = tree.view_mut(nid) {
+            *n.min_content = res.min_content;
+            *n.max_content = res.max_content;
         }
         let mut size = res.size;
         // A panel told to span its anchor is re-measured inside the anchor's box, so its
@@ -2503,14 +2391,17 @@ impl<M: TextMeasure> BuiltinLayout<M> {
         self.place_node(
             tree,
             nid,
-            Rect::from_origin_size(Point::new(rect.origin.x - own.x, rect.origin.y - own.y), size),
+            Rect::from_origin_size(
+                Point::new(rect.origin.x - own.x, rect.origin.y - own.y),
+                size,
+            ),
             stats,
         );
         if presentation != Presentation::Parent {
             let title = tree
-                .get(nid)
-                .and_then(|n| n.data.params())
-                .and_then(|p| p.window_title.clone());
+                .view(nid)
+                .and_then(|n| n.window_title)
+                .map(str::to_owned);
             tree.record_platform_panel(PlatformPanel {
                 node: nid,
                 anchor,
@@ -2527,19 +2418,20 @@ impl<M: TextMeasure> BuiltinLayout<M> {
     /// Bottom-up grid answer: measure the items, size the tracks, return the box demand.
     fn measure_grid(
         &mut self,
-        tree: &mut Tree,
+        tree: &mut impl LayoutStore,
         nid: NodeId,
-        data: &NodeData,
+        layout: LayoutInput,
+        tracks: Option<&TrackList>,
         available: Size,
         count: &mut usize,
     ) -> (Size, Size, Size, Size) {
-        let Some(node) = tree.get(nid) else {
+        let Some(node) = tree.view(nid) else {
             return (Size::ZERO, Size::ZERO, Size::ZERO, Size::ZERO);
         };
-        let sc = node.size_class;
-        let pad = node.box_model.padding;
+        let sc = node.layout.size_class;
+        let pad = node.layout.box_model.padding;
         let sizes = sc.axes();
-        let params = data.params().cloned().unwrap_or_default();
+        let gap = layout.gap;
         // A capped box cannot offer its items more room than it will take itself.
         let own_avail = Size::new(
             available.w.min(max_len(sizes.0.max, available.w)),
@@ -2557,7 +2449,7 @@ impl<M: TextMeasure> BuiltinLayout<M> {
             max_len(sizes.0.max, available.w),
             max_len(sizes.1.max, available.h),
         );
-        let layout = self.measure_grid_items(tree, nid, &params, inner, count);
+        let kids = self.measure_grid_items(tree, nid, inner, count);
         // A flexible track only divides space the grid can occupy: an unbounded offer (a
         // scrolling parent) leaves the extent indefinite, so the track sizes to content.
         let definite = (
@@ -2565,25 +2457,15 @@ impl<M: TextMeasure> BuiltinLayout<M> {
             !matches!(sizes.1.size, crate::layout::Sizing::Fit) && own_avail.h.is_finite(),
         );
         // Placement is the same for both passes: only the track sizing differs.
-        let placed = grid_cells(tree, &layout, &params, inner);
+        let placed = grid_cells(tree, &kids, gap, tracks, inner);
         // A track's width comes from intrinsic sizes, but an item's height does not: text
         // measured against the whole grid keeps the lines it wrapped at that width. Size the
         // columns first, let each item reflow into the cell it will occupy, then size the rows.
-        let (column_widths, _) =
-            grid_layout(tree, &layout, &params, inner, &placed, definite, false);
-        self.reflow_grid_items(
-            tree,
-            &layout,
-            &placed,
-            &column_widths,
-            params.gap,
-            inner,
-            count,
-        );
+        let (column_widths, _) = grid_layout(tree, &kids, gap, inner, &placed, definite, false);
+        self.reflow_grid_items(tree, &kids, &placed, &column_widths, gap, inner, count);
         let (floor_w, floor_h) =
-            grid_layout(tree, &layout, &params, inner, &placed, (false, false), true);
-        let (max_w, max_h) = grid_layout(tree, &layout, &params, inner, &placed, definite, false);
-        let gap = params.gap;
+            grid_layout(tree, &kids, gap, inner, &placed, (false, false), true);
+        let (max_w, max_h) = grid_layout(tree, &kids, gap, inner, &placed, definite, false);
         let extent = |v: &[f32]| v.iter().sum::<f32>() + gap * v.len().saturating_sub(1) as f32;
         let content = Size::new(extent(&max_w), extent(&max_h));
         let min_c = Size::new(
@@ -2620,24 +2502,23 @@ impl<M: TextMeasure> BuiltinLayout<M> {
     /// Measure every in-flow item of a grid with the viewport as its space.
     fn measure_grid_items(
         &mut self,
-        tree: &mut Tree,
+        tree: &mut impl LayoutStore,
         nid: NodeId,
-        _params: &crate::tree::ContainerParams,
         inner: Size,
         count: &mut usize,
     ) -> Vec<NodeId> {
         let mut kids = Vec::new();
-        let child_count = tree.children_of(Some(nid)).len();
+        let child_count = tree.child_count(nid);
         for i in 0..child_count {
-            let Some(kid) = tree.child_at(Some(nid), i) else {
+            let Some(kid) = tree.child_at(nid, i) else {
                 continue;
             };
             let (res, c) = self.measure_node(tree, kid, Constraints::loose(inner));
             *count += c;
-            if let Some(n) = tree.get_mut(kid) {
+            if let Some(n) = tree.view_mut(kid) {
                 n.rect.size = res.size;
-                n.min_content = res.min_content;
-                n.max_content = res.max_content;
+                *n.min_content = res.min_content;
+                *n.max_content = res.max_content;
             }
             // Measured, but they own no cell: floating and out-of-flow items alike.
             if tree.floats(kid) || tree.out_of_flow(kid) {
@@ -2656,7 +2537,7 @@ impl<M: TextMeasure> BuiltinLayout<M> {
     /// column it was told to fit into.
     fn reflow_grid_items(
         &mut self,
-        tree: &mut Tree,
+        tree: &mut impl LayoutStore,
         kids: &[NodeId],
         placed: &GridCells,
         widths: &[f32],
@@ -2674,12 +2555,12 @@ impl<M: TextMeasure> BuiltinLayout<M> {
                 + gap * cell.col_span.saturating_sub(1) as f32;
             let margin = flow_margin(tree, *kid, false);
             let room = (cell_w - margin.left - margin.right).max(0.0);
-            let Some(node) = tree.get(*kid) else {
+            let Some(node) = tree.view(*kid) else {
                 continue;
             };
             // A declared pixel width already answered this for the author.
             if matches!(
-                node.size_class.width.sizing,
+                node.layout.size_class.width.sizing,
                 crate::layout::Sizing::Definite(crate::layout::Len::Px(_))
             ) {
                 continue;
@@ -2691,10 +2572,10 @@ impl<M: TextMeasure> BuiltinLayout<M> {
             let (res, c) =
                 self.measure_node(tree, *kid, Constraints::loose(Size::new(room, inner.h)));
             *count += c;
-            if let Some(n) = tree.get_mut(*kid) {
+            if let Some(n) = tree.view_mut(*kid) {
                 n.rect.size = res.size;
-                n.min_content = res.min_content;
-                n.max_content = res.max_content;
+                *n.min_content = res.min_content;
+                *n.max_content = res.max_content;
                 n.min_content.w = intrinsic.0;
                 n.max_content.w = intrinsic.1;
             }
@@ -2704,17 +2585,20 @@ impl<M: TextMeasure> BuiltinLayout<M> {
     /// Top-down grid placement: assign every item its cell, then align it inside.
     fn place_grid(
         &mut self,
-        tree: &mut Tree,
+        tree: &mut impl LayoutStore,
         nid: NodeId,
-        params: &crate::tree::ContainerParams,
+        gap: f32,
         origin: crate::geom::Point,
         content: Size,
         stats: &mut LayoutStats,
     ) {
+        // One copy of the template per placed grid; the store's own payload stays borrowed.
+        let tracks = tree.view(nid).and_then(|n| n.tracks).cloned();
+        let tracks = tracks.as_ref();
         let mut kids = Vec::new();
-        let count = tree.children_of(Some(nid)).len();
+        let count = tree.child_count(nid);
         for i in 0..count {
-            let Some(kid) = tree.child_at(Some(nid), i) else {
+            let Some(kid) = tree.child_at(nid, i) else {
                 continue;
             };
             if tree.out_of_flow(kid) {
@@ -2722,23 +2606,22 @@ impl<M: TextMeasure> BuiltinLayout<M> {
                 continue;
             }
             if tree.floats(kid) {
-                let size = tree.get(kid).map(|n| n.rect.size).unwrap_or(Size::ZERO);
+                let size = tree.view(kid).map(|n| n.rect.size).unwrap_or(Size::ZERO);
                 self.place_node(tree, kid, Rect::from_origin_size(origin, size), stats);
             } else {
                 kids.push(kid);
             }
         }
         let sizes = tree
-            .get(nid)
-            .map(|n| n.size_class.axes())
+            .view(nid)
+            .map(|n| n.layout.size_class.axes())
             .unwrap_or_else(|| SizeClass::fixed(0.0, 0.0).axes());
         let definite = (
             !matches!(sizes.0.size, crate::layout::Sizing::Fit),
             !matches!(sizes.1.size, crate::layout::Sizing::Fit),
         );
-        let placed = grid_cells(tree, &kids, params, content);
-        let (widths, heights) = grid_layout(tree, &kids, params, content, &placed, definite, false);
-        let gap = params.gap;
+        let placed = grid_cells(tree, &kids, gap, tracks, content);
+        let (widths, heights) = grid_layout(tree, &kids, gap, content, &placed, definite, false);
         let starts = |v: &[f32]| {
             let mut out = Vec::with_capacity(v.len());
             let mut acc = 0.0;
@@ -2760,11 +2643,11 @@ impl<M: TextMeasure> BuiltinLayout<M> {
             };
             let cell_w = span(&widths, cell.col, cell.col_span);
             let cell_h = span(&heights, cell.row, cell.row_span);
-            let Some(n) = tree.get(*kid) else { continue };
+            let Some(n) = tree.view(*kid) else { continue };
             // The same resolution measure used: reading the raw class here would put a text's
             // line-box hint back as a one-line ceiling on the cell it is stretched into.
-            let sc = layout_size_class(n.kind, n.size_class);
-            let (grid, measured) = (n.grid, n.rect.size);
+            let sc = n.size_class();
+            let (grid, measured) = (n.layout.grid, n.rect.size);
             // The margin sits outside the item: it offsets it and shrinks the cell it aligns in.
             let m = flow_margin(tree, *kid, false);
             let (w, dx) = place_in_cell(

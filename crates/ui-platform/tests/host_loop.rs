@@ -16,14 +16,15 @@ use ui_platform::host::{
 };
 use ui_platform::hotkeys::{GlobalHotkeyError, GlobalHotkeys};
 use ui_platform::ipc::{Channel, Reply};
+use ui_platform::theme::{ThemeHandle, ThemePreference, ThemeWatcher};
 use ui_platform::thumbnails::{
     ThumbnailPicture, ThumbnailRequest, ThumbnailState, Thumbnailer, Thumbnails,
 };
+use ui_platform::window::SurfaceSpec;
+use ui_platform::{App, Element};
 use ui_platform::{
     FileIcon, FileIconProvider, FileIconRequest, FileIconState, FileIcons, FileKind,
 };
-use ui_platform::window::SurfaceSpec;
-use ui_platform::{App, Element};
 
 struct Blank;
 
@@ -144,6 +145,8 @@ struct FakeBackend {
     thumbnailer: Option<Box<dyn Thumbnailer>>,
     /// The platform's file-icon source, when the test gives it one.
     file_icon_provider: Option<Box<dyn FileIconProvider>>,
+    /// The platform's colour-scheme source, when the test gives it one.
+    theme: Option<Box<dyn ThemeWatcher>>,
 }
 
 impl Backend for FakeBackend {
@@ -202,6 +205,10 @@ impl Backend for FakeBackend {
         self.hotkeys
             .as_mut()
             .map(|hotkeys| hotkeys as &mut (dyn GlobalHotkeys + 'static))
+    }
+
+    fn theme_watcher(&mut self) -> Option<Box<dyn ThemeWatcher>> {
+        self.theme.take()
     }
 }
 
@@ -299,6 +306,7 @@ fn fake_backend(
         hotkeys,
         thumbnailer,
         file_icon_provider: None,
+        theme: None,
     }
 }
 
@@ -996,10 +1004,7 @@ fn run_panels(popups: bool) -> (Rc<PanelLog>, Vec<ui_core::NodeId>) {
 }
 
 /// The same page, with panels that close themselves after one frame when `close_panels`.
-fn run_panels_with(
-    popups: bool,
-    close_panels: bool,
-) -> (Rc<PanelLog>, Vec<ui_core::NodeId>, Seen) {
+fn run_panels_with(popups: bool, close_panels: bool) -> (Rc<PanelLog>, Vec<ui_core::NodeId>, Seen) {
     let log = Rc::new(PanelLog::default());
     let seen = Rc::new(RefCell::new(Vec::new()));
     let root = PanelRoot {
@@ -1015,6 +1020,7 @@ fn run_panels_with(
         hotkeys: None,
         thumbnailer: None,
         file_icon_provider: None,
+        theme: None,
     };
     let mut host = Host::new(Box::new(backend));
     host.open(
@@ -1238,6 +1244,7 @@ fn a_pointer_crossing_between_surfaces_reaches_the_frame_it_builds() {
         hotkeys: None,
         thumbnailer: None,
         file_icon_provider: None,
+        theme: None,
     };
     let mut host = Host::new(Box::new(backend));
     host.open(
@@ -1269,11 +1276,13 @@ struct PlainPage {
 impl App for PlainPage {
     fn view(&mut self, cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn Element> {
         self.seen.borrow_mut().push(cx.pointer());
-        ui_platform::from_decl(Decl::container(Id::str("page"), NodeKind::Box).child(
-            Decl::container(Id::str("pin"), NodeKind::Box)
-                .size(ui_core::layout::SizeClass::fixed(80.0, 80.0))
-                .sense(ui_core::Sense::HOVER),
-        ))
+        ui_platform::from_decl(
+            Decl::container(Id::str("page"), NodeKind::Box).child(
+                Decl::container(Id::str("pin"), NodeKind::Box)
+                    .size(ui_core::layout::SizeClass::fixed(80.0, 80.0))
+                    .sense(ui_core::Sense::HOVER),
+            ),
+        )
     }
 }
 
@@ -1343,6 +1352,7 @@ fn a_leave_ends_the_hover_in_the_frame_it_builds() {
         hotkeys: None,
         thumbnailer: None,
         file_icon_provider: None,
+        theme: None,
     };
     let mut host = Host::new(Box::new(backend));
     host.open(
@@ -1408,6 +1418,7 @@ fn a_panel_inside_a_panel_is_placed_against_the_outer_surface() {
         hotkeys: None,
         thumbnailer: None,
         file_icon_provider: None,
+        theme: None,
     };
     let mut host = Host::new(Box::new(backend));
     host.open(spec("page"), NestedPage, OpenOptions::default())
@@ -1563,6 +1574,7 @@ fn the_deeper_panel_owns_the_shared_pointer() {
         hotkeys: None,
         thumbnailer: None,
         file_icon_provider: None,
+        theme: None,
     };
     let mut host = Host::new(Box::new(backend));
     host.open(
@@ -1715,6 +1727,7 @@ fn dialog_host(
         hotkeys: None,
         thumbnailer: None,
         file_icon_provider: None,
+        theme: None,
     };
     Host::new(Box::new(backend))
 }
@@ -1803,4 +1816,154 @@ fn a_presentation_without_dialog_surfaces_refuses() {
         )
         .expect_err("a scripted surface has no dialogs");
     assert!(error.contains("no dialog surfaces"), "{error}");
+}
+
+/// The platform's scheme, with a handle the test flips as if the desktop had switched.
+struct ScriptedTheme {
+    handle: ThemeHandle,
+    seen: ThemePreference,
+}
+
+impl ThemeWatcher for ScriptedTheme {
+    fn preference(&self) -> ThemePreference {
+        self.seen
+    }
+
+    fn poll(&mut self) -> Option<ThemePreference> {
+        let now = self.handle.get();
+        (now != self.seen).then(|| {
+            self.seen = now;
+            now
+        })
+    }
+
+    fn handle(&self) -> ThemeHandle {
+        self.handle.clone()
+    }
+}
+
+/// A host whose platform reports a colour-scheme source.
+fn host_with_theme(surfaces: Vec<Scripted>, watcher: ScriptedTheme) -> (Host, Rc<RefCell<Log>>) {
+    let log = Rc::new(RefCell::new(Log::default()));
+    let mut backend = fake_backend(surfaces, Rc::clone(&log), usize::MAX, None, None);
+    backend.theme = Some(Box::new(watcher));
+    (Host::new(Box::new(backend)), log)
+}
+
+/// A desktop turning light or dark sends no event. Without the host polling the watcher and
+/// asking for a frame, an idle window keeps the scheme it was last built in until something
+/// unrelated wakes it.
+#[test]
+fn a_scheme_change_forces_a_frame_and_the_loop_keeps_polling() {
+    let (surface, _steps) = scripted(&[Act::Idle, Act::Idle, Act::Close]);
+    let requested = Rc::clone(&surface.requested);
+    let handle = ThemeHandle::new(ThemePreference::PreferDark);
+    let watcher = ScriptedTheme {
+        handle: handle.clone(),
+        seen: ThemePreference::PreferDark,
+    };
+    let (mut host, log) = host_with_theme(vec![surface], watcher);
+    assert_eq!(
+        host.theme().get(),
+        ThemePreference::PreferDark,
+        "the window reads the scheme the platform states"
+    );
+    handle.set(ThemePreference::PreferLight);
+    host.open(spec("window"), Blank, OpenOptions::default())
+        .expect("the window opens");
+
+    host.run_until(None)
+        .expect("the loop ends when the surface closes");
+
+    assert_eq!(
+        requested.get(),
+        1,
+        "the change reached the surface as one frame request"
+    );
+    drop(log);
+
+    // A scheme that is not moving still has to be polled, or the next change is missed: the
+    // loop must keep waking with nothing else due.
+    let (idle, _steps) = scripted(&[Act::Idle, Act::Idle, Act::Close]);
+    let quiet = ThemeHandle::new(ThemePreference::PreferDark);
+    let watcher = ScriptedTheme {
+        handle: quiet,
+        seen: ThemePreference::PreferDark,
+    };
+    let (mut host, log) = host_with_theme(vec![idle], watcher);
+    host.open(spec("window"), Blank, OpenOptions::default())
+        .expect("the window opens");
+    host.run_until(None)
+        .expect("the loop ends when the surface closes");
+    let waits = &log.borrow().waits;
+    assert!(
+        waits
+            .iter()
+            .all(|wait| matches!(wait, Some(timeout) if *timeout <= Duration::from_secs(1))),
+        "the loop must wake to poll a watcher with no event of its own: {waits:?}"
+    );
+}
+
+#[test]
+fn a_window_handle_names_the_surface_the_host_opened() {
+    use ui_platform::WindowId;
+    use ui_platform::app::{App as ProcessApp, AppCtx, AppOptions, Root, WindowCtx, WindowOptions};
+
+    struct Two {
+        turns: u32,
+        first: WindowId,
+        seen: Rc<RefCell<(Vec<WindowId>, bool)>>,
+    }
+
+    impl ProcessApp for Two {
+        fn view(&mut self, _window: &mut WindowCtx, _cx: &mut ui_core::cx::Cx<'_>) -> Root {
+            Root::Element(ui_platform::from_decl(Decl::container(
+                Id::str("root"),
+                NodeKind::Box,
+            )))
+        }
+
+        fn on_turn(&mut self, ctx: &mut AppCtx) {
+            self.turns += 1;
+            // The first turn opens both windows; the second is the one that can see whether
+            // the runner still believes they are open.
+            if self.turns == 2 {
+                let open = ctx.windows();
+                let handle_open = ctx
+                    .window(self.first)
+                    .is_some_and(|handle| handle.is_open());
+                *self.seen.borrow_mut() = (open, handle_open);
+                ctx.quit();
+            }
+        }
+    }
+
+    let (first, _) = scripted(&[]);
+    let (second, _) = scripted(&[]);
+    let log = Rc::new(RefCell::new(Log::default()));
+    let backend = fake_backend(vec![first, second], Rc::clone(&log), usize::MAX, None, None);
+    let seen = Rc::new(RefCell::new((Vec::new(), false)));
+    let options = AppOptions::new(WindowOptions::window("test", "first", (100, 100)));
+    let seen_in_app = Rc::clone(&seen);
+    ui_platform::runner::run(Box::new(backend), options, move |ctx| {
+        let first = ctx.windows().first().copied().ok_or("no first window")?;
+        ctx.open_window(WindowOptions::window("test", "second", (100, 100)));
+        Ok(Two {
+            turns: 0,
+            first,
+            seen: Rc::clone(&seen_in_app),
+        })
+    })
+    .expect("the run ends when the app quits");
+
+    let (open, handle_open) = seen.borrow().clone();
+    assert_eq!(
+        open.len(),
+        2,
+        "a window opened last turn must not be reported closed: {open:?}"
+    );
+    assert!(
+        handle_open,
+        "the handle's id must name the surface the host opened"
+    );
 }

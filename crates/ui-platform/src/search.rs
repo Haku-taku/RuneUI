@@ -246,7 +246,11 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     }
 }
 
-fn run(shared: Arc<Shared>, searcher: Box<dyn DirectorySearcher>, receiver: Receiver<SearchRequest>) {
+fn run(
+    shared: Arc<Shared>,
+    searcher: Box<dyn DirectorySearcher>,
+    receiver: Receiver<SearchRequest>,
+) {
     while let Ok(first) = receiver.recv() {
         // Only the newest query matters: a request typed while the last one was queued has
         // already replaced it in the picker.

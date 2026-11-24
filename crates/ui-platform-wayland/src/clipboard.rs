@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use ui_core::clipboard::ClipboardContent;
 use ui_core::dnd::DropEffect;
 use wayland_client::protocol::{
-    wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source,
+    wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, QueueHandle};
 
@@ -329,6 +329,15 @@ pub(crate) struct Clipboard {
     pending_paths: Option<Vec<PathBuf>>,
     /// The effect a marker already read states, waiting for the paths or a second marker.
     pending_effect: Option<DropEffect>,
+    /// The surface that asked for a paste; the answer belongs to its window, which may not
+    /// be the one that dispatched the read.
+    paste_for: Option<wl_surface::WlSurface>,
+}
+
+impl Default for Clipboard {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Clipboard {
@@ -344,6 +353,7 @@ impl Clipboard {
             read: None,
             pending_paths: None,
             pending_effect: None,
+            paste_for: None,
         }
     }
 
@@ -406,9 +416,17 @@ impl Clipboard {
     ///
     /// Files win over pictures, pictures over text: the same order a Windows paste takes,
     /// and a picture tool's offer usually carries all three readings.
-    pub(crate) fn request_paste(&mut self, conn: &Connection) -> bool {
+    pub(crate) fn request_paste(
+        &mut self,
+        conn: &Connection,
+        surface: &wl_surface::WlSurface,
+    ) -> bool {
+        // Latest request wins: a read still in flight belongs to the paste it was asked
+        // for, and its answer must not be handed to this newer target.
+        self.read = None;
         self.pending_paths = None;
         self.pending_effect = None;
+        self.paste_for = Some(surface.clone());
         let Some(mime) = paste_mime(&self.mimes) else {
             return false;
         };
@@ -441,8 +459,8 @@ impl Clipboard {
         true
     }
 
-    /// Move bytes on every pipe we hold. Returns the payload of a paste that finished.
-    pub(crate) fn service(&mut self) -> Option<ClipboardContent> {
+    /// Move bytes on every pipe we hold. Returns the surface that asked, and the payload.
+    pub(crate) fn service(&mut self) -> Option<(wl_surface::WlSurface, ClipboardContent)> {
         let mut done = None;
         if let Some(read) = &mut self.read {
             let mut buf = [0u8; 8192];
@@ -473,6 +491,10 @@ impl Clipboard {
                 self.read = None;
                 self.finish_read(&mime, bytes)
             }
+            None => None,
+        };
+        let content = match content {
+            Some(content) => self.paste_for.take().map(|surface| (surface, content)),
             None => None,
         };
         // Peers waiting on our own payload, in the same pass as the paste read.

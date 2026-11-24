@@ -1,16 +1,17 @@
-//! The bootstrap every showcase app shares: a window from `ui-host`, the fonts the app
-//! names, and a frame loop the host paces.
+//! The bootstrap every showcase app shares: the window it opens, the faces it draws with,
+//! and the knobs a scripted run reads.
 //!
 //! Knobs: `DEMO_CPU=1`, `DEMO_SECONDS=n`, `DEMO_CLOSE_AFTER=n`, `DEMO_WALLPAPER=path`,
 //! `DEMO_CLICK=x,y;x,y`, `DEMO_DRAG=x1,y1,x2,y2`, `DEMO_TYPE=text`, `DEMO_DUMP=1`,
 //! `DEMO_HEARTBEAT=1`, `EXITDBG=1`.
 
-use std::time::Instant;
+use std::path::PathBuf;
+use std::time::Duration;
 
 use ui_core::draw::ImageEntry;
-use ui_host::{HostSession, Session, SessionOptions};
-use ui_platform::view::{App, AppLoop};
-use ui_platform::window::SurfaceSpec;
+use ui_host::{
+    App, AppOptions, FontFace, LanguagePolicy, RendererOptions, Script, WindowOptions,
+};
 
 /// The texture id a root refers to for the wallpaper, so the renderer caches one upload.
 pub const WALLPAPER: u64 = 0x7761_6c6c_7061_7065;
@@ -63,47 +64,52 @@ impl Demo {
         self
     }
 
-    /// Open the window and run until it closes. Never returns: the process ends here.
-    pub fn run<A: App + 'static>(self, app: A) -> ! {
+    /// Open the window and run `app` until it closes or the script ends.
+    pub fn run<A: App + 'static>(self, app: A) {
         if std::env::var_os("EXITDBG").is_some() {
             ui_host::allow_debugger();
         }
-        let mut lp = AppLoop::with_stack(app, self.stack);
-        for (family, bytes) in &self.fonts {
-            lp.register_font(family, (*bytes).into());
-        }
-        register_wallpaper(&mut lp, self.wallpaper.as_deref());
-        let opts = SessionOptions {
-            surface: SurfaceSpec::window(self.app_id, self.title, (self.width, self.height)),
+        let mut options = AppOptions::new(WindowOptions::window(
+            self.app_id,
+            self.title,
+            (self.width, self.height),
+        ))
+        .with_stack(self.stack.iter().copied())
+        .with_languages(LanguagePolicy::System)
+        .with_renderer(RendererOptions {
             uncapped: false,
             cpu_presenter: std::env::var_os("DEMO_CPU").is_some(),
-        };
-        let session = match Session::open(lp, opts) {
-            Ok(session) => session,
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
-            }
-        };
-        if let Some(name) = session.presenter_name() {
-            println!("gpu presenter: {name}");
+            supersample: 1,
+        })
+        .with_script(script());
+        for (family, bytes) in &self.fonts {
+            options.fonts.push(FontFace {
+                name: family.to_string(),
+                data: (*bytes).into(),
+            });
         }
-        loop_forever(session);
+        if let Some(photo) = wallpaper(self.wallpaper.as_deref()) {
+            options.images.push(photo);
+        }
+        if let Err(error) = ui_host::run(options, |_ctx| Ok(app)) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
     }
 }
 
-/// Register the photo, if one is named and readable. A missing file leaves the flat surface,
-/// so an app still runs on a machine that does not have this image.
-pub fn register_wallpaper<A: App>(lp: &mut AppLoop<A>, configured: Option<&str>) {
-    let Some(path) = std::env::var("DEMO_WALLPAPER")
+/// The photo, if one is named and readable. A missing file leaves the flat surface, so an
+/// app still runs on a machine that does not have this image.
+pub fn wallpaper(configured: Option<&str>) -> Option<ImageEntry> {
+    let path = std::env::var("DEMO_WALLPAPER")
         .ok()
-        .or_else(|| configured.map(str::to_string))
-    else {
-        return;
-    };
+        .or_else(|| configured.map(str::to_string))?;
     match decode(&path) {
-        Some(entry) => lp.register_image(entry),
-        None => eprintln!("wallpaper: {path} could not be read; the window keeps its flat surface"),
+        Some(entry) => Some(entry),
+        None => {
+            eprintln!("wallpaper: {path} could not be read; the window keeps its flat surface");
+            None
+        }
     }
 }
 
@@ -151,7 +157,7 @@ fn clicks() -> Vec<ui_core::geom::Point> {
 }
 
 /// `DEMO_DRAG=x1,y1,x2,y2` presses at the first point, travels to the second and releases —
-/// the gesture a click cannot express. The release point still needs the real pointer over it.
+/// the gesture a click cannot express.
 fn drag() -> Option<(ui_core::geom::Point, ui_core::geom::Point)> {
     let raw = std::env::var("DEMO_DRAG").ok()?;
     let v: Vec<f32> = raw
@@ -171,124 +177,46 @@ fn typed() -> Option<String> {
     std::env::var("DEMO_TYPE").ok().filter(|s| !s.is_empty())
 }
 
-fn loop_forever<A: App, H: HostSession<A>>(mut session: H) -> ! {
-    let heartbeat = std::env::var_os("DEMO_HEARTBEAT").is_some();
-    let mut dumped = std::env::var_os("DEMO_DUMP").is_none();
-    let started = Instant::now();
-    // One event per frame, so every press lands on a laid-out tree.
-    let mut scripted: std::collections::VecDeque<ui_core::Event> = clicks()
-        .into_iter()
-        .flat_map(|at| {
-            let button = ui_core::PointerButton::Primary;
-            [
-                ui_core::Event::PointerMoved { pos: at },
-                ui_core::Event::PointerPressed { pos: at, button },
-                ui_core::Event::PointerReleased { pos: at, button },
-            ]
-        })
-        .collect();
+/// `DEMO_DUMP=1` writes the first drawn frame into the temp directory.
+fn dump_path() -> Option<PathBuf> {
+    std::env::var_os("DEMO_DUMP").map(|_| std::env::temp_dir().join("demo_frame.ppm"))
+}
+
+/// The scripted run: one event per frame, so every press lands on a laid-out tree.
+fn script() -> Script {
+    let button = ui_core::PointerButton::Primary;
+    let mut events = Vec::new();
+    for at in clicks() {
+        events.push(ui_core::Event::PointerMoved { pos: at });
+        events.push(ui_core::Event::PointerPressed { pos: at, button });
+        events.push(ui_core::Event::PointerReleased { pos: at, button });
+    }
     if let Some((from, to)) = drag() {
-        let button = ui_core::PointerButton::Primary;
-        scripted.push_back(ui_core::Event::PointerMoved { pos: from });
-        scripted.push_back(ui_core::Event::PointerPressed { pos: from, button });
+        events.push(ui_core::Event::PointerMoved { pos: from });
+        events.push(ui_core::Event::PointerPressed { pos: from, button });
         // Several steps rather than one jump: the header only lifts after the threshold,
         // and the strip reflows from the moves it is given.
         const STEPS: usize = 8;
         for k in 1..=STEPS {
             let t = k as f32 / STEPS as f32;
-            let pos = ui_core::geom::Point::new(
-                from.x + (to.x - from.x) * t,
-                from.y + (to.y - from.y) * t,
-            );
-            scripted.push_back(ui_core::Event::PointerMoved { pos });
+            events.push(ui_core::Event::PointerMoved {
+                pos: ui_core::geom::Point::new(
+                    from.x + (to.x - from.x) * t,
+                    from.y + (to.y - from.y) * t,
+                ),
+            });
         }
-        scripted.push_back(ui_core::Event::PointerReleased { pos: to, button });
+        events.push(ui_core::Event::PointerReleased { pos: to, button });
     }
     if let Some(text) = typed() {
-        scripted.push_back(ui_core::Event::Text(text));
+        events.push(ui_core::Event::Text(text));
     }
-    let mut frames = 0u32;
-    let mut beat_at = Instant::now();
-    // While a script runs, the scripted pointer *is* the pointer the frame sees: injected
-    // events and `WidgetState::local` must agree, or a control reading both sees two.
-    let mut scripted_pointer: Option<ui_core::geom::Point> = None;
-    while !session.finished() && started.elapsed().as_secs_f32() < lifetime() {
-        if frames >= 1 {
-            match scripted.pop_front() {
-                Some(ev) => {
-                    if let Some(pos) = ev.pos() {
-                        scripted_pointer = Some(pos);
-                    }
-                    session.lp_mut().dispatch(ev);
-                }
-                // The script is over; the real pointer takes over again.
-                None => scripted_pointer = None,
-            }
-        }
-        if close_after().is_some_and(|s| started.elapsed().as_secs_f32() >= s) {
-            break;
-        }
-        session.set_pointer(scripted_pointer);
-        // A turn that does not draw ended in the host's own wait; nothing to count.
-        let tick = match session.tick() {
-            Ok(tick) => tick,
-            Err(error) => {
-                eprintln!("{error}");
-                std::process::exit(1);
-            }
-        };
-        if !tick.drew {
-            continue;
-        }
-        if !dumped {
-            dumped = true;
-            dump(session.lp());
-        }
-        frames += 1;
-        if heartbeat && beat_at.elapsed().as_millis() >= 1000 {
-            beat_at = Instant::now();
-            eprintln!("[hb] frames={frames}");
-        }
-    }
-    let secs = started.elapsed().as_secs_f32();
-    let (waited, waited_n) = session.wait_stats();
-    println!(
-        "frames {frames} in {secs:.1}s ({:.0} fps), frame wait avg {:.2}ms over {waited_n}",
-        frames as f32 / secs.max(1e-3),
-        waited.as_secs_f64() * 1000.0 / waited_n.max(1) as f64
-    );
-    // The session drops its own parts in teardown order; the process ends past them.
-    drop(session);
-    std::process::exit(0);
-}
-
-/// Print the first frame's primitives: what was drawn, where, and in what ink.
-fn dump(lp: &AppLoop<impl App>) {
-    let list = lp.draw_list();
-    eprintln!(
-        "[dump] canvas {:.0}x{:.0} rects {} texts {} glyphs {} images {} clips {}",
-        list.canvas.size.w,
-        list.canvas.size.h,
-        list.prims.rects.len(),
-        list.prims.texts.len(),
-        list.prims.glyphs.len(),
-        list.prims.images.len(),
-        list.clips.len()
-    );
-    for t in list.prims.texts.iter().take(60) {
-        let body: String = t
-            .block
-            .runs
-            .first()
-            .map(|r| r.text.chars().take(28).collect())
-            .unwrap_or_default();
-        eprintln!(
-            "[dump] text {body:?} at ({:.0},{:.0}) w {:.0} ink {:?} lines {}",
-            t.origin.x,
-            t.origin.y,
-            t.max_width,
-            t.ink,
-            t.layout.as_ref().map_or(0, |l| l.lines.len())
-        );
+    Script {
+        events,
+        duration: Some(Duration::from_secs_f32(lifetime())),
+        close_after: close_after().map(Duration::from_secs_f32),
+        dump: dump_path(),
+        heartbeat: std::env::var_os("DEMO_HEARTBEAT").is_some(),
+        ..Script::default()
     }
 }

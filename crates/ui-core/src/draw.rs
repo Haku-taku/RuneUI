@@ -3,6 +3,7 @@
 //! Order and data are stored separately, so a backend can upload a whole typed
 //! slice at once. A single `enum Cmd` would force a match per command.
 
+use crate::content::Content;
 use crate::geom::{Color, Corners, Insets, Rect};
 use crate::id::{Id, NodeId};
 
@@ -308,52 +309,231 @@ pub fn list_from_tree(tree: &crate::tree::Tree, viewport: Rect) -> DrawList {
         let Some(node) = tree.get(nid) else { continue };
         let visual = node.visual_rect();
         push_shapes(&mut list, nid, node, visual, |_, _| None);
-        if let crate::tree::NodeData::Text {
-            block,
-            ink,
-            caret,
-            selection,
-            composing,
-            ..
-        } = &node.data
-        {
-            list.push_text(
-                nid,
-                TextPrim {
-                    block: block.clone(),
-                    origin: visual.origin,
-                    max_width: visual.size.w,
-                    layout: node.inline.clone(),
-                    height: visual.size.h,
-                    ink: *ink,
-                    caret: *caret,
-                    selection: selection.clone(),
-                    composing: composing.clone(),
-                    zoom: None,
-                    shape_scale: 1.0,
-                },
-            );
-        }
-        if let crate::tree::NodeData::Math {
-            formula,
-            family,
-            ink,
-        } = &node.data
-        {
-            list.push_math(
-                nid,
-                MathPrim {
-                    formula: formula.clone(),
-                    family: family.clone(),
-                    origin: visual.origin,
-                    ink: *ink,
-                    zoom: None,
-                    shape_scale: 1.0,
-                },
-            );
-        }
+        node.data.paint(&mut crate::content::PaintCtx {
+            list: &mut list,
+            owner: nid,
+            rect: visual,
+            padding: node.box_model.padding,
+            blink: None,
+        });
     }
     list
+}
+
+/// Clear `list` and paint the retained template tree into it, in paint order.
+///
+/// The list belongs to the frame, not to the tree: the paint pass holds the tree
+/// immutably and the list mutably, and keeps no borrow of the declaration's data.
+pub fn paint_reconciler_into(
+    list: &mut DrawList,
+    reconciler: &crate::reconcile::Reconciler,
+    viewport: Rect,
+) {
+    paint_reconciler_with_images(
+        list,
+        reconciler,
+        viewport,
+        &mut crate::images::ImageTable::default(),
+    );
+}
+
+/// Paint the retained tree, resolving its declared pictures through `images`.
+pub fn paint_reconciler_with_images(
+    list: &mut DrawList,
+    reconciler: &crate::reconcile::Reconciler,
+    viewport: Rect,
+    images: &mut crate::images::ImageTable,
+) {
+    // The slots index into the list being repainted, so they are cleared with it.
+    images.begin_frame();
+    list.clear();
+    list.canvas = viewport;
+    if let Some(root) = reconciler.root() {
+        push_template_node(list, reconciler, root, true, images);
+    }
+}
+
+fn push_template_node(
+    list: &mut DrawList,
+    reconciler: &crate::reconcile::Reconciler,
+    id: NodeId,
+    is_root: bool,
+    images: &mut crate::images::ImageTable,
+) {
+    let Some(node) = reconciler.node(id) else {
+        return;
+    };
+    // Layout intersected every declared clip; a subtree no clip can show contributes
+    // nothing, and skipping it here keeps its text out of the list as well.
+    if node.element.state.clip.mask.is_empty() && !is_root {
+        return;
+    }
+    let visual = node.element.state.visual_rect();
+    let outer_transform = list.transform;
+    let outer_shape = list.shape_scale;
+    // A presence scale wraps the whole subtree about its centre; a declared scale sits
+    // inside it and turns about the node's top-left, so the box grows down and right
+    // from where layout put it. Glyphs rasterize at the declared scale, not the tween.
+    if (node.element.state.presence.scale - 1.0).abs() > 1e-6 {
+        let own = Transform::about(visual.center(), node.element.state.presence.scale);
+        list.transform = Some(match outer_transform {
+            Some(outer) => outer.then(own),
+            None => own,
+        });
+    }
+    let declared_scale = node.element.state.paint.current.scale;
+    if (declared_scale - 1.0).abs() > 1e-6 {
+        let own = Transform::about(visual.origin, declared_scale);
+        list.transform = Some(match list.transform {
+            Some(outer) => outer.then(own),
+            None => own,
+        });
+        list.shape_scale *= declared_scale;
+    }
+    // Group opacity is not per-primitive alpha: two overlapping opaque children inside a
+    // 50% layer must stay uniformly 50%, not darken twice where they overlap. Presence
+    // folds into the same layer so an entering subtree fades as one unit.
+    let paint = &node.element.paint;
+    let (opacity, effects, offscreen) = match node.element.content {
+        None => (
+            node.element.state.paint.current.opacity * node.element.state.presence.alpha,
+            paint.effects.clone(),
+            paint.offscreen,
+        ),
+        // A leaf composites its own values; its presence fade rides its paint values.
+        Some(_) => (node.element.state.paint.current.opacity, Vec::new(), false),
+    };
+    let mut layered = false;
+    if opacity < 1.0 || !effects.is_empty() || offscreen {
+        let mut chain = effects;
+        if opacity < 1.0 {
+            chain.push(crate::Effect::opacity(opacity));
+        }
+        // The layer bounds must cover everything the subtree paints, not just this node's
+        // rect: a shadow or a blur reaches past the box it belongs to.
+        let reach = crate::EffectReach::of(&chain).actual as f32;
+        let bounds = template_subtree_ink(reconciler, id).inflate(reach);
+        // A kernel re-reads its neighbours, which is the work worth keeping; an opacity
+        // chain is one in-place blend, and a small kernel costs less than the copy.
+        let kernel = chain.iter().any(|effect| !effect.kernel.is_identity());
+        if offscreen || (kernel && worth_caching(list.canvas, bounds)) {
+            list.push_cached_layer(node_cache_key(id), bounds, chain, Corners::ZERO);
+        } else {
+            list.push_layer(bounds, chain, Corners::ZERO);
+        }
+        layered = true;
+    }
+    // Emitted before the shapes: the blur must read the backdrop, not this node's own box.
+    if let Some(blur) = node.element.paint.backdrop_blur {
+        list.push_backdrop(BackdropEntry {
+            owner: id,
+            rect: visual,
+            // The frost is cut by the same clip as the box it shades.
+            clip: node.element.state.clip.mask,
+            corners: node.element.state.paint.current.radius,
+            radius: blur.radius,
+            sigma: blur.sigma,
+            material: blur.material,
+        });
+    }
+    // Register the textures first: the shape pass may only read the slot table.
+    for spec in node
+        .element
+        .paint
+        .shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            Shape::Box {
+                image: Some(spec), ..
+            } => Some(spec),
+            _ => None,
+        })
+    {
+        images.prepare(list, spec);
+    }
+    let corners = node.element.state.paint.current.radius;
+    let table = &*images;
+    push_shapes_of(
+        list,
+        id,
+        &node.element.paint.shapes,
+        &node.element.state.paint,
+        visual,
+        |spec, dest| table.prim(spec, dest, corners),
+    );
+    // The element's own shapes are above; its content draws what it owns on top.
+    if let Some(content) = &node.element.content {
+        content.paint(&mut crate::content::PaintCtx {
+            list,
+            owner: id,
+            rect: visual,
+            padding: node.element.layout.box_model.padding,
+            blink: None,
+        });
+    }
+    // A container's clip cuts its subtree and nothing else: CSS's overflow clips
+    // content, never the element's own background or shadow.
+    let declares = node.element.layout.clip.clips() && !node.children.is_empty();
+    if declares {
+        list.push_clip_shaped(
+            node.element.state.clip.mask,
+            node.element.state.paint.current.radius,
+            visual,
+        );
+    }
+    for child in &node.children {
+        push_template_node(list, reconciler, *child, false, images);
+    }
+    if declares {
+        list.pop_clip();
+    }
+    if layered {
+        list.pop_layer();
+    }
+    list.transform = outer_transform;
+    list.shape_scale = outer_shape;
+}
+
+/// The share of the frame a kernel layer must cover before its output is kept across
+/// frames; below it the copy costs more than the kernel it saves.
+const EFFECT_CACHE_MIN_SHARE: f32 = 0.25;
+
+/// Whether a kernel layer is large enough that reusing its output beats recomputing it.
+fn worth_caching(canvas: Rect, bounds: Rect) -> bool {
+    let frame = canvas.size.w * canvas.size.h;
+    frame > 0.0 && bounds.size.w * bounds.size.h >= frame * EFFECT_CACHE_MIN_SHARE
+}
+
+/// A layer key stable while the node lives and different after a remount.
+fn node_cache_key(id: NodeId) -> u64 {
+    ((id.generation() as u64) << 32) | id.index() as u64
+}
+
+/// Union of the rects this subtree paints, with each node's own effect reach added.
+///
+/// A layer covers its subtree's pixels rather than the owner's box: a shadowed child or a
+/// blurred descendant reaches past the node that hosts the layer.
+fn template_subtree_ink(
+    reconciler: &crate::reconcile::Reconciler,
+    id: NodeId,
+) -> Rect {
+    let mut acc: Option<Rect> = None;
+    let mut stack = vec![id];
+    while let Some(current) = stack.pop() {
+        let Some(node) = reconciler.node(current) else {
+            continue;
+        };
+        let mut ink = node.element.state.visual_rect();
+        if !node.element.paint.effects.is_empty() {
+            ink = ink.inflate(crate::EffectReach::of(&node.element.paint.effects).actual as f32);
+        }
+        acc = Some(match acc {
+            Some(acc) => acc.union(ink),
+            None => ink,
+        });
+        stack.extend(node.children.iter().copied());
+    }
+    acc.unwrap_or(Rect::ZERO)
 }
 
 /// Emit one node's shapes in paint order; `image` resolves a texture slot for box images.
@@ -362,11 +542,26 @@ pub fn push_shapes(
     owner: NodeId,
     node: &crate::tree::Node,
     visual: Rect,
+    image: impl FnMut(&crate::tree::ImageSpec, Rect) -> Option<ImagePrim>,
+) {
+    push_shapes_of(list, owner, &node.shapes, &node.paint, visual, image);
+}
+
+/// Emit `shapes` for a node at `visual`, its own box taking `paint`'s live fill and curve.
+pub fn push_shapes_of(
+    list: &mut DrawList,
+    owner: NodeId,
+    shapes: &[Shape],
+    paint: &crate::paint::PaintState,
+    visual: Rect,
     mut image: impl FnMut(&crate::tree::ImageSpec, Rect) -> Option<ImagePrim>,
 ) {
     let clip = list.clip_now();
     let transform = list.tf();
-    for shape in &node.shapes {
+    // Only the node's own box takes the visual-channel override; decorative shapes keep
+    // whatever the declaration gave them.
+    let mut box_painted = false;
+    for shape in shapes {
         // A shape no clip can show would only be scissored away, and a long document pays
         // that decision on every frame it spends outside the viewport.
         if let Some(clip) = clip {
@@ -388,6 +583,17 @@ pub fn push_shapes(
                 shadow,
                 image: spec,
             } => {
+                let corners = if box_painted {
+                    *corners
+                } else {
+                    paint.current.radius
+                };
+                let fill = if box_painted {
+                    *fill
+                } else {
+                    paint.current.fill
+                };
+                box_painted = true;
                 if let Some(sh) = shadow
                     && !sh.inset
                 {
@@ -395,7 +601,7 @@ pub fn push_shapes(
                         owner,
                         ShadowPrim {
                             rect: visual.inflate(sh.spread),
-                            corners: *corners,
+                            corners,
                             colour: sh.colour,
                             blur: sh.blur,
                             dy: sh.dy,
@@ -411,8 +617,8 @@ pub fn push_shapes(
                     owner,
                     RectPrim {
                         rect: visual,
-                        radius: *corners,
-                        fill: *fill,
+                        radius: corners,
+                        fill,
                         gradient: *gradient,
                         border: *border,
                         border_gradient: None,
@@ -429,7 +635,7 @@ pub fn push_shapes(
                             owner,
                             ShadowPrim {
                                 rect: inner,
-                                corners: *corners,
+                                corners,
                                 colour: sh.colour,
                                 blur: sh.blur,
                                 dy: sh.dy,
@@ -1221,6 +1427,8 @@ impl BackdropMaterial {
 /// A backdrop blur recorded by `Op::Backdrop`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BackdropEntry {
+    /// The node that declared the frost; damage is diffed by it, as primitives are.
+    pub owner: NodeId,
     /// The shape whose backdrop is read; its corners belong to this box.
     pub rect: Rect,
     /// The clip the box is cut by, in visual space: the frost is cut the same way.
@@ -2171,6 +2379,7 @@ mod tests {
         let mut list = DrawList::new(Rect::new(0.0, 0.0, 100.0, 100.0));
         list.push_rect(nid(0), rect_prim(10.0));
         list.push_backdrop(BackdropEntry {
+            owner: nid(2),
             rect: Rect::new(0.0, 0.0, 50.0, 50.0),
             clip: Rect::new(0.0, 0.0, 50.0, 50.0),
             corners: Corners::ZERO,
@@ -2183,5 +2392,42 @@ mod tests {
         let batches = list.plan_batches();
         assert_eq!(batches.len(), 2, "the two rects must not share a batch");
         assert!(batches[0].epoch < batches[1].epoch);
+    }
+
+    #[test]
+    fn a_fill_channel_overrides_only_the_nodes_own_box() {
+        // A control's hover layer is a second Box; a background transition must not
+        // repaint it, and the overdrawn radii must follow the node's own curve.
+        let red = Color::from_rgba8(255, 0, 0, 255);
+        let blue = Color::from_rgba8(0, 0, 255, 255);
+        let green = Color::from_rgba8(0, 255, 0, 255);
+        let decl = crate::tree::Decl::container(crate::Id::str("card"), crate::tree::NodeKind::Box)
+            .background(red, Corners::ZERO)
+            .shapes(vec![Shape::Box {
+                corners: Corners::ZERO,
+                fill: green,
+                gradient: None,
+                border: None,
+                shadow: None,
+                image: None,
+            }]);
+
+        let mut tree = crate::tree::Tree::new();
+        tree.apply(&decl);
+        // Paint reads the resolved value, which a running leg has moved away from the
+        // declaration; writing it here stands in for the resolve step.
+        let nid = tree.find_by_id(crate::Id::str("card")).expect("the card");
+        let node = tree.get_mut(nid).expect("the card");
+        node.paint.current.fill = blue;
+        node.paint.current.radius = Corners::all(6.0);
+        let list = list_from_tree(&tree, Rect::new(0.0, 0.0, 20.0, 20.0));
+
+        let own = &list.prims.rects[0];
+        assert_eq!(own.fill, blue);
+        assert_eq!(own.radius.tl, 6.0);
+        assert_eq!(
+            list.prims.rects[1].fill, green,
+            "a decorative box keeps its own fill"
+        );
     }
 }

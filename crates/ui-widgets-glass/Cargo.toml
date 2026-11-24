@@ -13,4 +13,5 @@ ui-widgets = { path = "../ui-widgets" }
 [dev-dependencies]
 # The Liquid Glass showcase: the shared window bootstrap and the face bytes it draws with.
 ui-demo = { path = "../ui-demo" }
+ui-host = { path = "../ui-host" }
 ui-platform = { path = "../ui-platform" }

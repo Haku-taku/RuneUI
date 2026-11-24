@@ -178,10 +178,9 @@ pub(crate) struct WindowState {
     scale_quarters: u32,
     /// Keyboard and pointer state.
     input: InputState,
-    /// The seat's clipboard: the data device, the offer, and the pipes in flight.
-    pub(crate) clipboard: crate::clipboard::Clipboard,
-    /// The seat's drag and drop: an incoming drag, and one this window started.
-    pub(crate) dnd: crate::dnd::Drag,
+    /// The connection's seat, clipboard and drag state, shared with every other surface;
+    /// the compositor serves one data device per client.
+    pub(crate) seat: crate::seat::SharedSeat,
     /// Format/modifier pairs the compositor advertised for dma-buf import.
     dmabuf_formats: DmaBufFormats,
     /// dma-buf buffers the compositor still holds; each is released on `wl_buffer.release`.
@@ -293,11 +292,11 @@ struct ImePending {
 
 impl WindowState {
     /// Whether a seat event addressed `surface` is this window's to act on.
-    fn owns(&self, surface: &wl_surface::WlSurface) -> bool {
+    pub(crate) fn owns(&self, surface: &wl_surface::WlSurface) -> bool {
         self.surface.as_ref() == Some(surface)
     }
 
-    fn new(width: u32, height: u32) -> Self {
+    fn new(width: u32, height: u32, seat: crate::seat::SharedSeat) -> Self {
         Self {
             shm: None,
             base: None,
@@ -322,8 +321,7 @@ impl WindowState {
             height,
             scale_quarters: 100,
             input: InputState::new(),
-            clipboard: crate::clipboard::Clipboard::new(),
-            dnd: crate::dnd::Drag::default(),
+            seat,
             colour_failed: None,
             entered_output: None,
             colour_dirty: true,
@@ -347,9 +345,19 @@ impl WindowState {
         }
     }
 
+    /// The seat's clipboard; every surface of the connection reads the same one.
+    pub(crate) fn clipboard(&self) -> std::cell::RefMut<'_, crate::clipboard::Clipboard> {
+        self.seat.clipboard()
+    }
+
+    /// The seat's drag state; the events it finishes name the surface they belong to.
+    pub(crate) fn drag(&self) -> std::cell::RefMut<'_, crate::dnd::Drag> {
+        self.seat.drag()
+    }
+
     /// A serial from this client's input, kept for the requests that need one.
     fn note_serial(&mut self, serial: u32) {
-        self.clipboard.note_serial(serial);
+        self.clipboard().note_serial(serial);
         self.warp_serial.set(serial);
     }
 
@@ -1093,6 +1101,8 @@ pub struct WaylandWindow {
     _conn: Connection,
     /// The registry this window bound from; shared with the application's [`WaylandLink`].
     globals: Arc<GlobalList>,
+    /// The connection's seat; every surface of the connection borrows the same object.
+    shared_seat: crate::seat::SharedSeat,
     queue: EventQueue<WindowState>,
     state: WindowState,
     qh: QueueHandle<WindowState>,
@@ -1268,11 +1278,13 @@ fn popup_positioner(
         size.h.round().max(1.0) as i32,
     );
     let anchor = spec.anchor;
+    // A point anchor is a zero-size rect in the tree. xdg_positioner rejects a zero-size
+    // anchor with invalid_input, which kills the whole connection, so give it one pixel.
     positioner.set_anchor_rect(
         anchor.min_x().round() as i32,
         anchor.min_y().round() as i32,
-        anchor.size.w.round().max(0.0) as i32,
-        anchor.size.h.round().max(0.0) as i32,
+        anchor.size.w.round().max(1.0) as i32,
+        anchor.size.h.round().max(1.0) as i32,
     );
     // The popup extends away from the anchor on the unfolding axis, and lies along the
     // anchor's own row or column on the other.
@@ -1406,7 +1418,11 @@ impl WaylandWindow {
     /// on a queue of its own ([`WaylandLink::new_queue`]) instead of opening a second
     /// connection, whose events this window's wait would never wake for.
     pub fn link(&self) -> WaylandLink {
-        WaylandLink::new(self._conn.clone(), Arc::clone(&self.globals))
+        WaylandLink::new(
+            self._conn.clone(),
+            Arc::clone(&self.globals),
+            self.shared_seat.clone(),
+        )
     }
 
     pub(crate) fn create(
@@ -1426,18 +1442,19 @@ impl WaylandWindow {
         let keyboard_follow = layer
             .as_ref()
             .is_some_and(|layer| layer.keyboard == KeyboardMode::FollowPointer);
-        let (conn, mut queue, caps, globals) = match link {
+        let (conn, mut queue, caps, globals, shared_seat) = match link {
             None => {
-                let (conn, queue, caps, globals) = crate::conn::connect()?;
-                (conn, queue, caps, Arc::new(globals))
+                let (conn, queue, caps, globals, seat) = crate::conn::connect()?;
+                (conn, queue, caps, Arc::new(globals), seat)
             }
-            // A second surface binds its own proxies on a queue of its own; only the
-            // connection and the registry are shared.
+            // A second surface binds its own proxies on a queue of its own; the connection,
+            // the registry and the one seat are shared.
             Some(link) => {
                 let conn = link.connection().clone();
                 let queue = conn.new_event_queue::<WindowState>();
-                let caps = crate::conn::bind(link.globals(), &queue.handle())?;
-                (conn, queue, caps, link.globals_shared())
+                let seat = link.shared_seat();
+                let caps = crate::conn::bind(link.globals(), &queue.handle(), &seat)?;
+                (conn, queue, caps, link.globals_shared(), seat)
             }
         };
         let qh: QueueHandle<WindowState> = queue.handle();
@@ -1465,7 +1482,7 @@ impl WaylandWindow {
             SurfaceRole::Window { size } | SurfaceRole::Dialog { size, .. } => *size,
             SurfaceRole::Layer(layer) => layer.size.unwrap_or((0, 0)),
         };
-        let mut state = WindowState::new(opening.0, opening.1);
+        let mut state = WindowState::new(opening.0, opening.1, shared_seat.clone());
         state.base = wm_base.clone();
 
         let surface = compositor.create_surface(&qh, ());
@@ -1630,8 +1647,8 @@ impl WaylandWindow {
             text_input = text_input_manager.map(|m| m.get_text_input(&seat, &qh, ()));
             // The clipboard is per seat too: one data device carries its selection.
             if let Some(manager) = data_device_manager {
-                let device = manager.get_data_device(&seat, &qh, ());
-                state.clipboard.attach(manager, device);
+                let device = shared_seat.device(&manager, &seat, &qh);
+                state.clipboard().attach(manager, device);
             }
         }
         // The shape device is bound to a specific pointer, so it follows that pointer.
@@ -1677,6 +1694,7 @@ impl WaylandWindow {
             feedback,
             _conn: conn,
             globals,
+            shared_seat,
             queue,
             state,
             qh,
@@ -1784,6 +1802,23 @@ impl WaylandWindow {
     pub fn request_close(&mut self) {
         ui_platform::exit_probe::stage("requested-close");
         self.state.closed = true;
+    }
+
+    /// Change the smallest size the compositor may offer this window.
+    pub fn set_min_size(&self, size: Option<(u32, u32)>) -> Result<(), String> {
+        let toplevel = self
+            ._toplevel
+            .as_ref()
+            .ok_or("this surface is not a toplevel")?;
+        let (width, height) = size.unwrap_or((0, 0));
+        toplevel.set_min_size(width as i32, height as i32);
+        Ok(())
+    }
+
+    pub fn set_title(&self, title: &str) {
+        if let Some(toplevel) = &self._toplevel {
+            toplevel.set_title(title.to_string());
+        }
     }
 
     /// Typed characters since the last call.
@@ -2327,7 +2362,7 @@ impl WaylandWindow {
                 cut: effect == ui_core::DropEffect::Move,
             },
         };
-        self.state.clipboard.copy(contents, &self._conn, &self.qh)
+        self.state.clipboard().copy(contents, &self._conn, &self.qh)
     }
 
     /// Publish the effect the engine negotiated for the drag over this surface.
@@ -2336,24 +2371,28 @@ impl WaylandWindow {
     /// own negotiation is the only answer; sending it keeps the source's `dnd_action` and
     /// the drop in agreement.
     pub fn set_drop_effect(&mut self, effect: Option<ui_core::DropEffect>) {
-        self.state.dnd.set_effect(effect);
+        self.state.drag().set_effect(effect);
     }
 
     /// Start an operating-system drag carrying `data`; false when the seat cannot.
     ///
     /// The engine has already told the source its drag began. How it ended arrives as
     /// `Event::Dnd(DndEvent::Finished)` once the compositor reports it.
-    pub fn begin_drag(&mut self, data: ui_core::DragData) -> bool {
-        let Some((manager, device)) = self.state.clipboard.device() else {
+    pub fn begin_drag(&mut self, drag: ui_platform::view::NativeDrag) -> bool {
+        let Some((manager, device)) = self.state.clipboard().device() else {
             return false;
         };
-        let serial = self.state.clipboard.serial();
+        let serial = self.state.clipboard().serial();
         let qh = self.qh.clone();
-        self.state.dnd.begin(
-            &data,
+        let shm = self.state.shm.clone();
+        self.state.drag().begin(
+            &drag.data,
             &manager,
             &device,
             &self.surface,
+            &self.compositor,
+            shm.as_ref(),
+            drag.image.as_ref(),
             serial,
             &qh,
             &self._conn,
@@ -2362,12 +2401,14 @@ impl WaylandWindow {
 
     /// The serial a `set_selection` needs: the latest input event this window saw.
     pub fn input_serial(&self) -> u32 {
-        self.state.clipboard.serial()
+        self.state.clipboard().serial()
     }
 
     /// Ask the seat's selection for its text; it arrives as `Event::Paste`.
     pub fn request_paste(&mut self) -> bool {
-        self.state.clipboard.request_paste(&self._conn)
+        self.state
+            .clipboard()
+            .request_paste(&self._conn, &self.surface)
     }
 
     /// Move a paste transfer forward without waiting.
@@ -2377,8 +2418,8 @@ impl WaylandWindow {
 
     /// When a clipboard or drag transfer in flight must be serviced again.
     pub fn paste_deadline(&self) -> Option<std::time::Instant> {
-        let clipboard = self.state.clipboard.timeout();
-        let dnd = self.state.dnd.timeout();
+        let clipboard = self.state.clipboard().timeout();
+        let dnd = self.state.drag().timeout();
         clipboard
             .into_iter()
             .chain(dnd)
@@ -2386,16 +2427,26 @@ impl WaylandWindow {
             .map(|delay| std::time::Instant::now() + delay)
     }
 
-    /// Move clipboard and drag pipes forward, queueing whatever finished as events.
+    /// Move clipboard and drag pipes forward, handing each finished event to the window
+    /// whose surface it names; this one is not necessarily that window.
     fn service_clipboard(&mut self) {
-        if let Some(content) = self.state.clipboard.service() {
-            self.state.push_event(ui_core::Event::Paste(content));
+        // Bound first: a `RefMut` living through the `if let` body would deadlock the
+        // seat's own borrow when the finished event is posted.
+        let paste = self.state.clipboard().service();
+        if let Some((surface, content)) = paste {
+            self.state
+                .seat
+                .post(&surface, ui_core::Event::Paste(content));
         }
-        let events = self.state.dnd.service();
+        let events = self.state.drag().service();
+        for (surface, event) in events {
+            self.state.seat.post(&surface, event);
+        }
+        self.state.drag().retire();
+        let events = self.state.seat.take(&self.surface);
         for event in events {
             self.state.push_event(event);
         }
-        self.state.dnd.retire();
     }
 
     /// Block until at least one event arrives.
@@ -2415,10 +2466,10 @@ impl WaylandWindow {
         let mut timeout = timeout
             .unwrap_or(cap)
             .min(std::time::Duration::from_secs(1));
-        if let Some(t) = self.state.clipboard.timeout() {
+        if let Some(t) = self.state.clipboard().timeout() {
             timeout = timeout.min(t);
         }
-        if let Some(t) = self.state.dnd.timeout() {
+        if let Some(t) = self.state.drag().timeout() {
             timeout = timeout.min(t);
         }
         self.poll_once(timeout);
@@ -2433,28 +2484,27 @@ impl WaylandWindow {
             return;
         };
         let conn_fd = guard.connection_fd();
-        let mut pipes = self.state.clipboard.fds();
-        pipes.extend(self.state.dnd.fds());
-        let mut fds: Vec<rustix::event::PollFd<'_>> = Vec::with_capacity(1 + pipes.len());
-        fds.push(rustix::event::PollFd::from_borrowed_fd(
-            conn_fd,
-            rustix::event::PollFlags::IN,
-        ));
-        for (fd, write) in &pipes {
-            let want = if *write {
-                rustix::event::PollFlags::OUT
-            } else {
-                rustix::event::PollFlags::IN
-            };
-            fds.push(rustix::event::PollFd::from_borrowed_fd(*fd, want));
-        }
         let deadline = rustix::event::Timespec {
             tv_sec: timeout.as_secs() as i64,
             tv_nsec: timeout.subsec_nanos() as i64,
         };
-        let ready = rustix::event::poll(&mut fds, Some(&deadline)).unwrap_or(0);
-        let conn_ready = ready > 0 && fds[0].revents() != rustix::event::PollFlags::empty();
-        drop(fds);
+        let conn_ready = self.state.seat.with_pipe_fds(|pipes| {
+            let mut fds: Vec<rustix::event::PollFd<'_>> = Vec::with_capacity(1 + pipes.len());
+            fds.push(rustix::event::PollFd::from_borrowed_fd(
+                conn_fd,
+                rustix::event::PollFlags::IN,
+            ));
+            for (fd, write) in pipes {
+                let want = if *write {
+                    rustix::event::PollFlags::OUT
+                } else {
+                    rustix::event::PollFlags::IN
+                };
+                fds.push(rustix::event::PollFd::from_borrowed_fd(*fd, want));
+            }
+            let ready = rustix::event::poll(&mut fds, Some(&deadline)).unwrap_or(0);
+            ready > 0 && fds[0].revents() != rustix::event::PollFlags::empty()
+        });
         // Dropping the guard cancels the read; the socket keeps its bytes for `drain_events`.
         drop(guard);
         if conn_ready {
@@ -2828,6 +2878,10 @@ fn content_type(
         ui_core::ime::ContentPurpose::Normal => (
             zwp_text_input_v3::ContentHint::None,
             zwp_text_input_v3::ContentPurpose::Normal,
+        ),
+        ui_core::ime::ContentPurpose::Number => (
+            zwp_text_input_v3::ContentHint::None,
+            zwp_text_input_v3::ContentPurpose::Number,
         ),
         ui_core::ime::ContentPurpose::Time => (
             zwp_text_input_v3::ContentHint::None,

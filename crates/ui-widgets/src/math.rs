@@ -421,7 +421,7 @@ mod tests {
         if let Some(host) = host {
             core.attach_math(std::rc::Rc::new(std::cell::RefCell::new(host)));
         }
-        let cx = crate::cx::Cx::new(&mut core, ui_style::Env::root());
+        let cx = crate::cx::Cx::new(&mut core, ui_core::Env::root());
         f(&cx)
     }
 

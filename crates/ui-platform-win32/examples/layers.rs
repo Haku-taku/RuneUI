@@ -58,10 +58,10 @@ fn windows_main() -> Result<(), String> {
         GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromPoint,
     };
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-    use windows::Win32::UI::Shell::{ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, mouse_event,
     };
+    use windows::Win32::UI::Shell::{ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP};
     use windows::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, MA_ACTIVATE,
         MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursorPos, SetWindowPos,
@@ -167,11 +167,16 @@ fn windows_main() -> Result<(), String> {
     let mut described = MONITORINFOEXW::default();
     described.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
     if !unsafe {
-        GetMonitorInfoW(monitor, std::ptr::from_mut(&mut described).cast::<MONITORINFO>())
+        GetMonitorInfoW(
+            monitor,
+            std::ptr::from_mut(&mut described).cast::<MONITORINFO>(),
+        )
     }
     .as_bool()
     {
-        return Err(String::from("GetMonitorInfoW: no name for the primary monitor"));
+        return Err(String::from(
+            "GetMonitorInfoW: no name for the primary monitor",
+        ));
     }
     let end = described
         .szDevice
@@ -269,8 +274,7 @@ fn windows_main() -> Result<(), String> {
     // window cannot report has to come from the backend's own watch.
     let cursor = |x: f32, y: f32| {
         let point = screen(x, y);
-        unsafe { SetCursorPos(point.x, point.y) }
-            .map_err(|error| format!("SetCursorPos: {error}"))
+        unsafe { SetCursorPos(point.x, point.y) }.map_err(|error| format!("SetCursorPos: {error}"))
     };
     cursor(60.0, 30.0)?;
     let moved = drain(&mut toolbar, 300)
@@ -385,8 +389,7 @@ fn windows_main() -> Result<(), String> {
         .map_err(|error| format!("GetWindowRect: {error}"))?;
     let foreground = || unsafe { GetForegroundWindow() };
     let click = |at: POINT| -> Result<(), String> {
-        unsafe { SetCursorPos(at.x, at.y) }
-            .map_err(|error| format!("SetCursorPos: {error}"))?;
+        unsafe { SetCursorPos(at.x, at.y) }.map_err(|error| format!("SetCursorPos: {error}"))?;
         std::thread::sleep(std::time::Duration::from_millis(150));
         unsafe {
             mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
@@ -418,8 +421,7 @@ fn windows_main() -> Result<(), String> {
         x: managed.left + at(40.0),
         y: managed.top + at(40.0),
     };
-    unsafe { SetCursorPos(away.x, away.y) }
-        .map_err(|error| format!("SetCursorPos: {error}"))?;
+    unsafe { SetCursorPos(away.x, away.y) }.map_err(|error| format!("SetCursorPos: {error}"))?;
     drain(&mut window, 400);
     ok &= expect(
         "leaving it hands the keyboard back",

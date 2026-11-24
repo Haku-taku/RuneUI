@@ -1,6 +1,6 @@
 //! App-level shortcut bindings, plus the engine's built-in table.
 
-use ui_core::shortcut::{best_match, KeyChord, ShortcutId};
+use ui_core::shortcut::{KeyChord, ShortcutId, best_match};
 use ui_core::{Key, Modifiers};
 
 /// Chord → id pairs, split by layer; the first match within a layer wins.

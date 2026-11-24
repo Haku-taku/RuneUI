@@ -1,6 +1,6 @@
 //! The system light/dark preference, which Windows stores per user in the registry.
 
-use ui_platform::theme::{ThemePreference, ThemeWatcher};
+use ui_platform::theme::{ThemeHandle, ThemePreference, ThemeWatcher};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::core::PCWSTR;
 
@@ -12,15 +12,18 @@ const VALUE: &str = "AppsUseLightTheme";
 ///
 /// A registry read is served from the kernel's cached hive and costs microseconds, so the
 /// poll needs no change notification of its own — and none can be missed this way.
-#[derive(Clone, Copy, Debug)]
 pub struct Win32ThemeWatcher {
     preference: ThemePreference,
+    /// The same value for readers that cannot poll; it moves with each `poll`.
+    handle: ThemeHandle,
 }
 
 impl Win32ThemeWatcher {
     pub fn new() -> Self {
+        let preference = read();
         Self {
-            preference: read(),
+            preference,
+            handle: ThemeHandle::new(preference),
         }
     }
 }
@@ -40,8 +43,13 @@ impl ThemeWatcher for Win32ThemeWatcher {
         let now = read();
         (now != self.preference).then(|| {
             self.preference = now;
+            self.handle.set(now);
             now
         })
+    }
+
+    fn handle(&self) -> ThemeHandle {
+        self.handle.clone()
     }
 }
 

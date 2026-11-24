@@ -14,7 +14,7 @@ fn c(v: [u8; 4]) -> Color {
     Color::from_rgba8(v[0], v[1], v[2], v[3])
 }
 
-/// The colours and metrics lifted from `window_gpu`'s inline literals.
+/// The colours and metrics lifted from the archived `window_gpu` example's literals.
 pub fn legacy_pack() -> Style {
     // Values are the example's own literals: the pill's three states, the card's blue
     // with its lighter hover lift, the scroller's fill, the panel's tint and its dark

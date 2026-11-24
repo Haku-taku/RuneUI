@@ -59,7 +59,7 @@ fn build_variant(
 ) -> (Md3NavRail, Decl) {
     let mut core = ui_core::cx::Cx::new(store, 0, 400, 400, now, 0.0, 1.0, None);
     core.route(Routing::default());
-    let mut cx = ui_widgets::Cx::new(&mut core, ui_style::Env::root());
+    let mut cx = ui_widgets::Cx::new(&mut core, ui_core::Env::root());
     let list = items();
     let control = Md3NavRail::new_with(
         Md3Options::default(),

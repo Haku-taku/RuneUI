@@ -30,6 +30,8 @@ profile = ["dep:hotpath", "hotpath/hotpath", "ui-platform/profile"]
 # per format keeps it honest without pulling in the rest of the crate.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 ui-gpu-scene = { workspace = true }
+# The showcase examples share one bootstrap: window, faces, wallpaper, scripted knobs.
+ui-demo = { path = "../ui-demo" }
 # The examples present through a real window; which backend that is depends on the target,
 # and the choice lives in `ui-host` rather than in this manifest.
 ui-host = { path = "../ui-host" }

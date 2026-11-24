@@ -26,6 +26,14 @@ pub enum Dep {
     HoveredPath(Vec<Id>),
     PressedPath(Vec<Id>),
     HoveredWithin(Id, bool),
+    /// The pointer is over a node the component at this declaration path declared.
+    HoveredScope(Id, bool),
+    /// Keyboard focus is on a node the component at this declaration path declared.
+    FocusedScope(Id, bool),
+    /// A drag that started inside the component is live.
+    DraggingScope(Id, bool),
+    /// A live drag is over a node the component at this declaration path declared.
+    DragTargetScope(Id, bool),
     PressedWithin(Id, bool),
     ClickedWithin(Id, bool),
     /// The burst length of this frame's click on `id`, or zero when it got none.
@@ -90,6 +98,8 @@ pub enum Dep {
     },
     /// Bit patterns, so a value that only moves in the low bits still invalidates.
     Now(u64),
+    /// A signal cell read by a template, with the version it saw.
+    Signal(Id, u64),
     Size(u32, u32),
     Scale(u32),
     Dt(u32),
@@ -118,6 +128,9 @@ pub struct Recorder {
     /// Some live element read the held modifiers: a modifier change can change what it
     /// draws, even with no key press.
     modifier_read: bool,
+    /// Open template-component scopes, innermost last. A read belongs to the innermost
+    /// one; closing it merges its readings into the enclosing component.
+    components: Vec<Vec<Dep>>,
 }
 
 impl Recorder {
@@ -168,9 +181,54 @@ impl Recorder {
         if matches!(dep, Dep::Modifiers(_)) {
             self.modifier_read = true;
         }
+        // Inside a template component the read is attributed to that component, so it
+        // must not also land in the frame-wide bag the old cache drains.
+        if let Some(top) = self.components.last_mut() {
+            top.push(dep);
+            return;
+        }
         match self.frames.last_mut() {
             Some(top) => top.push(dep),
             None => self.unattributed.push(dep),
+        }
+    }
+
+    /// Open a template component's dependency scope.
+    pub fn begin_component(&mut self) {
+        self.components.push(Vec::new());
+    }
+
+    /// Close the innermost component scope: everything it and its descendants read.
+    ///
+    /// The readings stay attributable to the enclosing component, because skipping an
+    /// ancestor skips the descendants too, so their changes must invalidate it.
+    pub fn end_component(&mut self) -> Vec<Dep> {
+        let deps = self.components.pop().unwrap_or_default();
+        if let Some(parent) = self.components.last_mut() {
+            parent.extend(deps.iter().cloned());
+        }
+        deps
+    }
+
+    /// Attribute readings to the current component without reading them again.
+    ///
+    /// A reused component did not run, but its subtree still depends on what it read.
+    pub fn absorb(&mut self, deps: &[Dep]) {
+        if self.muted {
+            return;
+        }
+        if let Some(top) = self.components.last_mut() {
+            top.extend(deps.iter().cloned());
+        }
+    }
+
+    /// Record a signal read under the current component, if there is one.
+    pub fn push_signal(&mut self, id: Id, version: u64) {
+        if self.muted {
+            return;
+        }
+        if let Some(top) = self.components.last_mut() {
+            top.push(Dep::Signal(id, version));
         }
     }
 

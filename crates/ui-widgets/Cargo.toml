@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 ui-core = { path = "../ui-core" }
+ui-css = { path = "../ui-css" }
 ui-design = { path = "../ui-design" }
 ui-i18n = { workspace = true }
 ui-platform = { path = "../ui-platform" }

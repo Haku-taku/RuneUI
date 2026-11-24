@@ -14,9 +14,9 @@ use std::time::Duration;
 use ui_core::colour::ContentColour;
 use ui_core::draw::{ImageEntry, ImageSource, Sampling};
 
+use crate::IDLE_WINDOW;
 use crate::jobs::Waker;
 use crate::keep_alive::KeepAlive;
-use crate::IDLE_WINDOW;
 use crate::pictures::{Limits, Pictures, Produced, State};
 
 /// Answers kept in memory: cheap keys naming a picture that may since have been evicted.
@@ -185,9 +185,9 @@ fn picture_entry(request: &ThumbnailRequest, picture: ThumbnailPicture) -> Optio
 mod tests {
     use super::*;
     use crate::pictures::MAX_QUEUED;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{Receiver as Rx, Sender, channel};
-    use std::sync::Mutex;
     use std::thread;
     use std::time::Instant;
 
@@ -357,9 +357,7 @@ mod tests {
             release.send(()).expect("the provider is listening");
         }
         let deadline = Instant::now() + Duration::from_secs(10);
-        while calls.lock().expect("not poisoned").len() <= MAX_QUEUED
-            && Instant::now() < deadline
-        {
+        while calls.lock().expect("not poisoned").len() <= MAX_QUEUED && Instant::now() < deadline {
             thread::yield_now();
         }
         let calls = calls.lock().expect("not poisoned");
@@ -375,7 +373,9 @@ mod tests {
             "the newest request survives"
         );
         assert!(
-            !calls.iter().any(|(path, _)| path == Path::new("/tmp/0.png")),
+            !calls
+                .iter()
+                .any(|(path, _)| path == Path::new("/tmp/0.png")),
             "the oldest queued request was displaced"
         );
     }

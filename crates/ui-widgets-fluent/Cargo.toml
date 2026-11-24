@@ -14,3 +14,4 @@ ui-widgets = { path = "../ui-widgets" }
 [dev-dependencies]
 # The WinUI Gallery example: the shared window bootstrap, the face bytes and the `App` trait.
 ui-demo = { path = "../ui-demo" }
+ui-host = { path = "../ui-host" }

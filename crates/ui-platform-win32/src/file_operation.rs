@@ -12,8 +12,9 @@ use windows::Win32::Security::{
     GetTokenInformation, LookupPrivilegeValueW, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenPrivileges,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateSymbolicLinkW, GetVolumeInformationW, GetVolumePathNameW, SYMBOLIC_LINK_FLAGS,
+    CreateSymbolicLinkW, GetVolumeInformationW, GetVolumePathNameW,
     SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY,
+    SYMBOLIC_LINK_FLAGS,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -22,7 +23,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{
-    FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+    FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE,
     FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName,
 };
 use windows::core::{PCWSTR, w};
@@ -107,8 +108,10 @@ impl FileOperator for WindowsOperator {
             return Err(OpError::Unsupported);
         }
         if name.chars().any(|character| {
-            matches!(character, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-                || (character as u32) < 0x20
+            matches!(
+                character,
+                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
+            ) || (character as u32) < 0x20
         }) {
             return Err(OpError::Unsupported);
         }
@@ -176,7 +179,10 @@ fn volume(path: &Path) -> Option<(String, u32)> {
     if !named {
         return None;
     }
-    let length = root.iter().position(|unit| *unit == 0).unwrap_or(root.len());
+    let length = root
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(root.len());
     if length == 0 {
         return None;
     }

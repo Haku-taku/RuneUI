@@ -17,23 +17,24 @@ use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED,
-    DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2,
-    IDXGIOutput, IDXGISwapChain1, IDXGISwapChain2, IDXGISwapChain3,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGIOutput, IDXGISwapChain1,
+    IDXGISwapChain2, IDXGISwapChain3,
 };
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::core::Interface as _;
 
+use crate::WindowError;
 use crate::outputs::HdrOutput;
 use crate::render::HeldAtlases;
 use crate::window::Win32Window;
-use crate::WindowError;
 
 /// Buffers the flip model needs to overlap the next frame with the one on screen.
 const BUFFERS: u32 = 2;
@@ -248,7 +249,9 @@ impl Win32Presenter {
     /// without asking the next present to capture anything.
     pub fn dump_frame_ppm(&mut self, path: &std::path::Path) -> Result<(), String> {
         self.device.finish();
-        let pixels = self.device.read_pixels(self.frame, self.size.0, self.size.1);
+        let pixels = self
+            .device
+            .read_pixels(self.frame, self.size.0, self.size.1);
         write_ppm(path, self.size, &pixels)
     }
 
@@ -321,9 +324,7 @@ impl Win32Presenter {
                             data: pass.color_atlas().to_vec(),
                         },
                     )
-                    .map_err(|error| {
-                        WindowError::Gpu(format!("colour atlas upload: {error}"))
-                    })?;
+                    .map_err(|error| WindowError::Gpu(format!("colour atlas upload: {error}")))?;
             }
             self.color_atlas_version = Some(pass.color_version());
         }
@@ -420,14 +421,7 @@ impl Win32Presenter {
         };
         let stats = self
             .renderer
-            .render_frame_with_canvases(
-                &mut self.device,
-                &frame,
-                scene,
-                damage,
-                &[],
-                &uploads,
-            )
+            .render_frame_with_canvases(&mut self.device, &frame, scene, damage, &[], &uploads)
             .map_err(|error| format!("render: {error}"))?;
         self.device
             .present_copy(self.frame, self.buffer)
@@ -436,7 +430,10 @@ impl Win32Presenter {
         // frame about to be shown is only readable right here.
         if self.capture {
             self.capture = false;
-            self.captured = Some(self.device.read_pixels(self.buffer, self.size.0, self.size.1));
+            self.captured = Some(
+                self.device
+                    .read_pixels(self.buffer, self.size.0, self.size.1),
+            );
         }
         // The interval is the caller's: a chain waited on its latency event takes the frame
         // with no interval and does not block, which is what lets one thread present several
@@ -546,8 +543,7 @@ fn open_chain(
         drop(chain);
     }
     let format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    let (chain, composition, waitable) =
-        create_chain(&factory, device, hwnd, size, format, alpha)?;
+    let (chain, composition, waitable) = create_chain(&factory, device, hwnd, size, format, alpha)?;
     Ok(Chain {
         chain,
         format,
@@ -571,7 +567,10 @@ fn declare_hdr(chain: &IDXGISwapChain1) -> Option<OutputEncoding> {
             DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
             OutputEncoding::Pq,
         ),
-        (DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, OutputEncoding::ScRgb),
+        (
+            DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+            OutputEncoding::ScRgb,
+        ),
     ] {
         let presentable = unsafe { chain.CheckColorSpaceSupport(space) }
             .is_ok_and(|flags| flags & SUPPORTED_FOR_PRESENT != 0);
@@ -662,10 +661,9 @@ fn create_chain_with(
         },
         Flags: flags,
     };
-    let chain = unsafe {
-        factory.CreateSwapChainForComposition(device, &descriptor, None::<&IDXGIOutput>)
-    }
-    .map_err(|error| WindowError::Gpu(format!("CreateSwapChainForComposition: {error}")))?;
+    let chain =
+        unsafe { factory.CreateSwapChainForComposition(device, &descriptor, None::<&IDXGIOutput>) }
+            .map_err(|error| WindowError::Gpu(format!("CreateSwapChainForComposition: {error}")))?;
     let composition = compose(device, hwnd, &chain)?;
     Ok((chain, composition))
 }
@@ -692,8 +690,7 @@ fn compose(
         .map_err(|error| WindowError::Gpu(format!("SetContent: {error}")))?;
     unsafe { target.SetRoot(&visual) }
         .map_err(|error| WindowError::Gpu(format!("SetRoot: {error}")))?;
-    unsafe { composer.Commit() }
-        .map_err(|error| WindowError::Gpu(format!("Commit: {error}")))?;
+    unsafe { composer.Commit() }.map_err(|error| WindowError::Gpu(format!("Commit: {error}")))?;
     Ok(Composition {
         _device: composer,
         _target: target,

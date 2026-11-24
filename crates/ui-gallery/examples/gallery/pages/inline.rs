@@ -55,6 +55,8 @@ fn text_node(tag: &'static str, block: TextBlock, width: f32) -> Decl {
         selection: None,
         composing: None,
         nowrap: false,
+        inline: None,
+        wrap_width: ui_core::content::WrapWidth::Exact(f32::INFINITY),
     };
     decl.size_class = SizeClass {
         width: AxisSize::fixed(width),
@@ -79,6 +81,8 @@ fn hug_text(tag: &'static str, body: &str, size: f32) -> Decl {
         selection: None,
         composing: None,
         nowrap: false,
+        inline: None,
+        wrap_width: ui_core::content::WrapWidth::Exact(f32::INFINITY),
     };
     decl.size_class = SizeClass {
         width: AxisSize::hug(0.0, 0.0),
@@ -134,6 +138,8 @@ fn deco_sample() -> Decl {
         selection: None,
         composing: None,
         nowrap: false,
+        inline: None,
+        wrap_width: ui_core::content::WrapWidth::Exact(f32::INFINITY),
     };
     decl.size_class = SizeClass {
         width: AxisSize::fixed(COL_W - 24.0),
@@ -180,6 +186,8 @@ fn holder_sample() -> Decl {
         selection: None,
         composing: None,
         nowrap: false,
+        inline: None,
+        wrap_width: ui_core::content::WrapWidth::Exact(f32::INFINITY),
     };
     decl.size_class = SizeClass {
         width: AxisSize::fixed(COL_W - 24.0),
@@ -226,6 +234,8 @@ fn justify_sample() -> Decl {
         selection: None,
         composing: None,
         nowrap: false,
+        inline: None,
+        wrap_width: ui_core::content::WrapWidth::Exact(f32::INFINITY),
     };
     decl.size_class = SizeClass {
         width: AxisSize::fixed(COL_W - 24.0),

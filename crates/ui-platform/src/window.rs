@@ -353,8 +353,7 @@ pub fn snap_surface_origin(origin: Point, grid: f32) -> Point {
 /// pixel the panel painted. Taking the origin to the nearer grid line instead would shave
 /// the sliver it stepped over off one edge — the panel's border lives there.
 pub fn snap_surface_rect(rect: Rect, grid: f32) -> Rect {
-    if !(grid.is_finite() && grid > 0.0) || !(rect.size.w.is_finite() && rect.size.h.is_finite())
-    {
+    if !(grid.is_finite() && grid > 0.0) || !(rect.size.w.is_finite() && rect.size.h.is_finite()) {
         return rect;
     }
     let min_x = (rect.min_x() * grid).floor() / grid;
@@ -415,7 +414,11 @@ mod tests {
     #[test]
     fn a_panel_at_the_bottom_flips_before_it_slides() {
         let bounds = Rect::new(0.0, 0.0, 1000.0, 800.0);
-        let mut request = spec(Rect::new(100.0, 720.0, 200.0, 40.0), (300, 300), Constraint::default());
+        let mut request = spec(
+            Rect::new(100.0, 720.0, 200.0, 40.0),
+            (300, 300),
+            Constraint::default(),
+        );
         assert_eq!(
             place_popup(&request, bounds),
             Rect::new(100.0, 420.0, 300.0, 300.0)
@@ -455,10 +458,18 @@ mod tests {
     #[test]
     fn a_panel_larger_than_the_bounds_pins_its_origin() {
         let bounds = Rect::new(50.0, 60.0, 200.0, 200.0);
-        let request = spec(Rect::new(60.0, 70.0, 10.0, 10.0), (300, 300), Constraint::default());
+        let request = spec(
+            Rect::new(60.0, 70.0, 10.0, 10.0),
+            (300, 300),
+            Constraint::default(),
+        );
         let placed = place_popup(&request, bounds);
         assert_eq!(placed.origin, Point::new(50.0, 60.0));
-        assert_eq!(placed.size, Size::new(300.0, 300.0), "the size never changes");
+        assert_eq!(
+            placed.size,
+            Size::new(300.0, 300.0),
+            "the size never changes"
+        );
     }
 
     /// `NONE` is the platform saying it has no positioner and no space to adjust: the request
@@ -466,7 +477,11 @@ mod tests {
     #[test]
     fn no_constraint_leaves_the_request_where_it_was() {
         let bounds = Rect::new(0.0, 0.0, 1000.0, 800.0);
-        let request = spec(Rect::new(100.0, 720.0, 200.0, 40.0), (300, 300), Constraint::NONE);
+        let request = spec(
+            Rect::new(100.0, 720.0, 200.0, 40.0),
+            (300, 300),
+            Constraint::NONE,
+        );
         assert_eq!(
             place_popup(&request, bounds),
             Rect::new(100.0, 760.0, 300.0, 300.0)
@@ -478,7 +493,11 @@ mod tests {
     #[test]
     fn an_aligned_panel_flips_its_alignment_at_the_right_edge() {
         let bounds = Rect::new(0.0, 0.0, 1000.0, 800.0);
-        let request = spec(Rect::new(800.0, 100.0, 100.0, 40.0), (300, 100), Constraint::default());
+        let request = spec(
+            Rect::new(800.0, 100.0, 100.0, 40.0),
+            (300, 100),
+            Constraint::default(),
+        );
         assert_eq!(
             place_popup(&request, bounds),
             Rect::new(600.0, 140.0, 300.0, 100.0)
@@ -490,7 +509,11 @@ mod tests {
     #[test]
     fn a_centered_panel_slides_because_it_has_no_second_alignment() {
         let bounds = Rect::new(0.0, 0.0, 1000.0, 800.0);
-        let mut request = spec(Rect::new(900.0, 100.0, 100.0, 40.0), (300, 100), Constraint::default());
+        let mut request = spec(
+            Rect::new(900.0, 100.0, 100.0, 40.0),
+            (300, 100),
+            Constraint::default(),
+        );
         request.align = OverlayAlign::Center;
         assert_eq!(
             place_popup(&request, bounds),

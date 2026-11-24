@@ -15,3 +15,4 @@ simd = ["dep:wide"]
 wide = { version = "0.7", optional = true }
 unicode-segmentation = "1"
 rustc-hash.workspace = true
+smallvec.workspace = true

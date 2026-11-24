@@ -75,6 +75,7 @@ fn windows_main() {
         );
         if let Some((opacity, hole)) = scrim {
             list.push_backdrop(BackdropEntry {
+                owner,
                 rect: full,
                 clip: full,
                 corners: Corners::ZERO,

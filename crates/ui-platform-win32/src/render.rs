@@ -112,14 +112,20 @@ impl Shared {
     }
 
     fn store(&self, error: String) {
-        let mut slot = self.error.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut slot = self
+            .error
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         if slot.is_none() {
             *slot = Some(error);
         }
     }
 
     fn set_held(&self, held: HeldAtlases) {
-        *self.atlases.lock().unwrap_or_else(|poison| poison.into_inner()) = held;
+        *self
+            .atlases
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = held;
     }
 }
 
@@ -191,7 +197,10 @@ impl Service {
     }
 
     fn drain(&self) -> Vec<Command> {
-        let mut queue = self.queue.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         queue.drain(..).collect()
     }
 }
@@ -333,7 +342,11 @@ impl RenderThread {
     }
 
     pub(crate) fn stats(&self) -> PresentStats {
-        *self.shared.stats.lock().unwrap_or_else(|poison| poison.into_inner())
+        *self
+            .shared
+            .stats
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     /// Frames presented since the last call.
@@ -364,9 +377,8 @@ impl RenderThread {
     }
 
     fn failure(&self) -> String {
-        self.error().unwrap_or_else(|| {
-            String::from("the GPU thread ended and left no reason")
-        })
+        self.error()
+            .unwrap_or_else(|| String::from("the GPU thread ended and left no reason"))
     }
 }
 
@@ -481,7 +493,11 @@ fn run(service: Arc<Service>) {
                 continue;
             }
             let left = wait_left(entry, now);
-            match entry.presenter.as_ref().and_then(Win32Presenter::latency_event) {
+            match entry
+                .presenter
+                .as_ref()
+                .and_then(Win32Presenter::latency_event)
+            {
                 Some(event) if events.len() < MAX_EVENTS => {
                     if left.is_zero() {
                         events.push(event);
@@ -757,8 +773,14 @@ fn submit(index: usize, entries: &mut [Option<Entry>]) {
 fn rebuild(entry: &mut Entry, reason: &str) -> Result<(), String> {
     // A window holds one flip chain at a time: the old one goes before the new one opens.
     entry.presenter = None;
-    let fresh = reopen(entry.hwnd, entry.size, entry.alpha, entry.colour, entry.supersample)
-        .map_err(|error| format!("the chain could not be rebuilt after {reason}: {error}"))?;
+    let fresh = reopen(
+        entry.hwnd,
+        entry.size,
+        entry.alpha,
+        entry.colour,
+        entry.supersample,
+    )
+    .map_err(|error| format!("the chain could not be rebuilt after {reason}: {error}"))?;
     entry.presenter = Some(fresh);
     // A new renderer holds no page, so the next frame carries both.
     entry.shared.set_held(HeldAtlases::default());
@@ -777,8 +799,8 @@ fn reopen(
     colour: ColourPolicy,
     supersample: u32,
 ) -> Result<Win32Presenter, String> {
-    let mut presenter = Win32Presenter::open_raw(hwnd, size, alpha, colour)
-        .map_err(|error| error.to_string())?;
+    let mut presenter =
+        Win32Presenter::open_raw(hwnd, size, alpha, colour).map_err(|error| error.to_string())?;
     presenter.renderer_mut().set_supersample(supersample);
     Ok(presenter)
 }

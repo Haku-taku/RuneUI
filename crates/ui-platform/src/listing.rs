@@ -13,9 +13,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::IDLE_WINDOW;
-use crate::keep_alive::{self, KeepAlive};
 use crate::files::FileKind;
 use crate::jobs::Waker;
+use crate::keep_alive::{self, KeepAlive};
 use crate::thumbnails::FileVersion;
 
 /// Requests allowed to wait: navigating faster than a directory reads replaces the queue,
@@ -292,9 +292,7 @@ impl Listings {
         if queue.pending.contains(request) {
             return ListingState::Loading;
         }
-        if queue.waiting.len() >= MAX_QUEUED
-            && !queue.waiting.is_empty()
-        {
+        if queue.waiting.len() >= MAX_QUEUED && !queue.waiting.is_empty() {
             // The queue keeps the newest requests, so the oldest one is the one dropped.
             let dropped = queue.waiting.remove(0);
             queue.pending.remove(&dropped);
@@ -352,7 +350,11 @@ impl Drop for Finish<'_> {
     }
 }
 
-fn run(shared: Arc<Shared>, provider: Box<dyn DirectoryLister>, receiver: Receiver<ListingRequest>) {
+fn run(
+    shared: Arc<Shared>,
+    provider: Box<dyn DirectoryLister>,
+    receiver: Receiver<ListingRequest>,
+) {
     loop {
         let wait = {
             let queue = lock(&shared.queue);
@@ -510,7 +512,11 @@ mod tests {
             matches!(listings.get(&request), ListingState::Ready(_)),
             "the claimed cache was dropped"
         );
-        assert_eq!(reads.load(Ordering::Acquire), 1, "the directory was read again");
+        assert_eq!(
+            reads.load(Ordering::Acquire),
+            1,
+            "the directory was read again"
+        );
 
         // The claim is the whole difference: released, the window applies as before.
         drop(claim);

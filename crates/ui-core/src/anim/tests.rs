@@ -7,6 +7,55 @@ mod contracts {
         Id::from_u64(n)
     }
 
+    #[test]
+    fn reduced_motion_lands_every_leg_immediately() {
+        let spec = AnimSpec::new(0.3, Easing::EaseOut)
+            .down(0.2, Easing::Linear)
+            .delayed(0.1);
+        let out = MotionPreference::new(true, 2.0).spec(spec);
+
+        assert_eq!(out.duration, 0.0);
+        assert_eq!(out.delay, 0.0);
+        assert_eq!(out.down.expect("the down leg survives").duration, 0.0);
+        assert_eq!(
+            out.easing, spec.easing,
+            "the curve is kept, only time is removed"
+        );
+    }
+
+    #[test]
+    fn a_duration_scale_multiplies_each_leg() {
+        let spec = AnimSpec::new(0.3, Easing::Linear)
+            .down(0.2, Easing::EaseOut)
+            .delayed(0.1)
+            .span(1.0);
+        let out = MotionPreference::new(false, 0.5).spec(spec);
+
+        assert_eq!(out.duration, 0.15);
+        assert_eq!(out.delay, 0.05);
+        assert_eq!(out.down.expect("the down leg survives").duration, 0.1);
+        assert_eq!(out.span, Some(1.0));
+    }
+
+    #[test]
+    fn the_store_applies_its_motion_preference_to_every_leg() {
+        let mut store = AnimStore::new();
+        store.set_motion(MotionPreference::new(true, 1.0));
+        let spec = AnimSpec::new(0.3, Easing::Linear);
+
+        assert_eq!(
+            store.travel(id(1), 0.0, 1.0, spec, 0.0),
+            1.0,
+            "a reduced leg declared anywhere lands on the frame it starts"
+        );
+        store.animate(id(2), 1.0, spec, 0.0);
+        assert_eq!(
+            store.animate(id(2), 0.0, spec, 0.0),
+            0.0,
+            "a retarget under reduced motion lands at once too"
+        );
+    }
+
     /// A bounce that arrives at a page-scale coordinate must still land: integrated in f32
     /// its last steps are below one ulp, so it parks there with `live` true for ever.
     #[test]
@@ -77,6 +126,32 @@ mod contracts {
             (after - mid).abs() < 1e-6,
             "retarget must continue from {mid}, got {after}"
         );
+    }
+
+    #[test]
+    fn a_colour_channel_starts_where_the_node_was_painting() {
+        let mut clock = Clock::new();
+        let mut store = AnimStore::new();
+        let from = crate::geom::Color::from_rgba8(255, 0, 0, 255);
+        let target = crate::geom::Color::from_rgba8(0, 0, 255, 255);
+        let spec = AnimSpec::new(0.1, Easing::Linear);
+        let first = store.travel_colour(id(1), from, target, spec, clock.now());
+        assert_eq!(
+            first, from,
+            "the first frame paints the old fill, not the target"
+        );
+
+        clock.step(0.05);
+        let mid = store
+            .colour(id(1), clock.now())
+            .expect("tracked as a colour");
+        assert!(
+            mid.r > 0.0 && mid.r < 1.0 && mid.b > 0.0 && mid.b < 1.0,
+            "mid-flight colour is {mid:?}"
+        );
+
+        clock.step(0.05);
+        assert_eq!(store.colour(id(1), clock.now()), Some(target));
     }
 
     #[test]

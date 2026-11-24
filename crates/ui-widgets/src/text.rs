@@ -271,6 +271,8 @@ impl Text {
                 selection: selection.or_else(|| self.painted.clone()),
                 composing: self.composing.clone(),
                 nowrap: self.nowrap,
+                inline: None,
+                wrap_width: ui_core::content::WrapWidth::Exact(f32::INFINITY),
             },
             size_class: SizeClass {
                 width: AxisSize::hug(0.0, self.max_width),
@@ -281,6 +283,8 @@ impl Text {
             ink_margin: Insets::ZERO,
             box_model: Default::default(),
             offset: ui_core::geom::Point::new(0.0, 0.0),
+            paint: ui_core::tree::PaintDecl::NONE,
+            transitions: ui_core::tree::PaintTransitions::NONE,
             cursor: None,
             sense: if self.selectable.is_some() {
                 ui_core::Sense::SELECT

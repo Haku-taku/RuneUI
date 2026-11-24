@@ -9,6 +9,8 @@ pub enum ContentPurpose {
     /// Free text, the default.
     #[default]
     Normal,
+    /// A number: the input method may offer digits and a sign.
+    Number,
     /// A time of day: the input method may offer its own time entry.
     Time,
 }

@@ -138,6 +138,7 @@ fn markdown_card(
             false => Color::from_rgba8(52, 56, 66, 255),
         },
         width: TEXT_W,
+        hug_width: false,
         size: 14.0,
         ink: palette.body,
         marker_ink: palette.code,

@@ -11,7 +11,7 @@ const BAR: Id = Id::str("progress");
 fn build(store: &mut AnimStore, width: f32, value: f32) -> Decl {
     let mut core = ui_core::cx::Cx::new(store, 0, 600, 200, 0.0, 0.0, 1.0, None);
     core.route(ui_core::cx::Routing::default());
-    let mut cx = ui_widgets::Cx::new(&mut core, ui_style::Env::root());
+    let mut cx = ui_widgets::Cx::new(&mut core, ui_core::Env::root());
     let control = Md3ProgressIndicator::new_with(
         Md3Options::default(),
         BAR,
@@ -33,7 +33,7 @@ fn active_of(decl: &Decl) -> Option<Rect> {
 fn build_wavy(store: &mut AnimStore, value: f32) -> Decl {
     let mut core = ui_core::cx::Cx::new(store, 0, 600, 200, 0.0, 0.0, 1.0, None);
     core.route(ui_core::cx::Routing::default());
-    let mut cx = ui_widgets::Cx::new(&mut core, ui_style::Env::root());
+    let mut cx = ui_widgets::Cx::new(&mut core, ui_core::Env::root());
     let control = Md3ProgressIndicator::wavy_with(
         Md3Options::default(),
         BAR,

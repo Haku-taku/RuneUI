@@ -22,7 +22,7 @@ pub(crate) fn inline(lp: &mut AppLoop<Gallery>, size: (u32, u32)) -> bool {
             pass = false;
             continue;
         };
-        let Some(layout) = node.inline.clone() else {
+        let Some(layout) = node.inline().cloned() else {
             println!("selftest: inline {tag} has no layout");
             pass = false;
             continue;
@@ -231,7 +231,7 @@ pub(crate) fn inline(lp: &mut AppLoop<Gallery>, size: (u32, u32)) -> bool {
     let found = lp.tree().find_by_id(id).and_then(|nid| {
         lp.tree()
             .get(nid)
-            .map(|node| (nid, node.visual_rect(), node.inline.clone()))
+            .map(|node| (nid, node.visual_rect(), node.inline().cloned()))
     });
     match found {
         Some((nid, rect, layout)) => {

@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 const PORTABLE: &[&str] = &[
     "ui-core",
     "ui-color-hct",
+    "ui-css",
+    "ui-css-macro",
     "ui-design",
     "ui-gallery",
     "ui-gpu-scene",

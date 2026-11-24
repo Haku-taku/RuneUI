@@ -48,6 +48,8 @@ pub struct WaylandLink {
     connection: Connection,
     globals: Arc<GlobalList>,
     outputs: Rc<RefCell<Outputs>>,
+    /// The connection's seat, shared by every surface opened from it.
+    seat: crate::seat::SharedSeat,
 }
 
 /// The output tracker: its own registry, so additions and removals reach one place.
@@ -219,12 +221,17 @@ impl Dispatch<WlOutput, u32> for OutputState {
 }
 
 impl WaylandLink {
-    pub(crate) fn new(connection: Connection, globals: Arc<GlobalList>) -> Self {
+    pub(crate) fn new(
+        connection: Connection,
+        globals: Arc<GlobalList>,
+        seat: crate::seat::SharedSeat,
+    ) -> Self {
         let outputs = Outputs::open(&connection);
         Self {
             connection,
             globals,
             outputs: Rc::new(RefCell::new(outputs)),
+            seat,
         }
     }
 
@@ -254,6 +261,7 @@ impl WaylandLink {
             connection,
             globals: Arc::new(globals),
             outputs: Rc::new(RefCell::new(outputs)),
+            seat: crate::seat::SharedSeat::default(),
         })
     }
 
@@ -274,6 +282,10 @@ impl WaylandLink {
 
     pub(crate) fn globals_shared(&self) -> Arc<GlobalList> {
         Arc::clone(&self.globals)
+    }
+
+    pub(crate) fn shared_seat(&self) -> crate::seat::SharedSeat {
+        self.seat.clone()
     }
 
     /// Open a surface on this connection; its role decides whether it is a window or a layer.

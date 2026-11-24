@@ -33,7 +33,7 @@ fn build(store: &mut AnimStore, selected: Option<Id>) -> (Md3NavDrawer, Decl) {
 fn build_at(store: &mut AnimStore, selected: Option<Id>, now: f64) -> (Md3NavDrawer, Decl) {
     let mut core = ui_core::cx::Cx::new(store, 0, 500, 500, now, 0.0, 1.0, None);
     core.route(Routing::default());
-    let mut cx = ui_widgets::Cx::new(&mut core, ui_style::Env::root());
+    let mut cx = ui_widgets::Cx::new(&mut core, ui_core::Env::root());
     let entries = vec![
         DrawerEntry::Headline("Mail"),
         DrawerEntry::Item(DrawerItem::new(

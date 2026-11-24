@@ -11,6 +11,8 @@ use std::time::Duration;
 /// listings are the app's memory until they prove useful again; an idle one must not pin them.
 pub(crate) const IDLE_WINDOW: Duration = Duration::from_secs(60);
 
+pub mod app;
+pub mod canvases;
 pub mod chooser;
 pub mod clipboard;
 pub mod cursor;
@@ -33,11 +35,14 @@ pub mod output;
 mod pictures;
 pub mod places;
 pub mod present;
+pub mod runner;
 pub mod search;
 pub mod session;
 pub mod shell_menu;
 pub mod shortcut;
 pub mod state;
+pub mod surface;
+pub mod template_frame;
 pub mod text_pass;
 pub mod theme;
 pub mod thumbnails;
@@ -49,6 +54,14 @@ pub mod volumes;
 pub mod watch;
 pub mod window;
 
+// The process-level app trait is named through `app::App` on purpose: the engine's older
+// per-surface trait keeps the root name until the migration in `docs/src/engine/templates.md`
+// is done. `ui-host` re-exports the app-facing one under the plain name.
+pub use app::{
+    AppCtx, AppOptions, Capabilities, CloseReason, Lane, LanguagePolicy, MotionPolicy, QuitPolicy,
+    RendererOptions, Root, Script, ThemePolicy, TrayHandle, WindowCtx, WindowHandle, WindowId,
+    WindowOptions,
+};
 pub use chooser::{
     ChoiceKind, ChoiceOption, ChooserAnswer, ChooserCapabilities, ChooserChoice, ChooserError,
     ChooserId, ChooserMode, ChooserPlace, ChooserPreference, ChooserRequest, ChooserSelection,
@@ -71,8 +84,8 @@ pub use host::{
     SurfaceHandle, SurfaceId, SurfaceStep,
 };
 pub use keep_alive::KeepAlive;
-pub use locale::posix_system_languages;
 pub use listing::{DirectoryLister, Entry, ListingRequest, ListingState, Listings};
+pub use locale::posix_system_languages;
 pub use output::OutputInfo;
 pub use places::{Place, PlaceKind};
 pub use present::{OffscreenTarget, PresentTarget, SurfaceKind};
@@ -80,7 +93,7 @@ pub use session::{HostSession, SessionOptions, Tick};
 pub use shell_menu::{ShellMenuHost, ShellMenuRead, ShellMenuRow};
 pub use state::WidgetState;
 pub use text_pass::TextPass;
-pub use theme::{FixedTheme, ThemePreference, ThemeWatcher};
+pub use theme::{FixedTheme, ThemeHandle, ThemePreference, ThemeWatcher};
 pub use thumbnails::{
     FileVersion, ThumbnailPicture, ThumbnailRequest, ThumbnailState, Thumbnailer, Thumbnails,
 };

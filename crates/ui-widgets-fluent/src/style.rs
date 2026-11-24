@@ -49,13 +49,13 @@ impl FluentKit {
         }
     }
 
-    fn options_in(&self, env: &ui_style::Env) -> FluentOptions {
+    fn options_in(&self, env: &ui_core::Env) -> FluentOptions {
         env.find::<FluentOptions>().copied().unwrap_or(self.options)
     }
 
     /// The pack for the scope in force, with any running theme transition applied.
     fn pack_in(&self, cx: &ui_widgets::Cx<'_, '_>) -> std::rc::Rc<Style> {
-        let scope = cx.env().scope().unwrap_or(self.home);
+        let scope = ui_style::scope(cx.env()).unwrap_or(self.home);
         self.cache.get(scope, self.resolver)
     }
 

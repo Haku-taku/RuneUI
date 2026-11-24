@@ -352,7 +352,7 @@ impl Presenter {
         // A drag that asked to leave the app becomes the compositor's; the outcome comes
         // back as an event once the target is done with it.
         if let Some(drag) = lp.take_native_drag()
-            && !self.win.begin_drag(drag.data)
+            && !self.win.begin_drag(drag)
         {
             // The host refused, so the gesture ends without a drop.
             lp.dispatch(ui_core::Event::Dnd(ui_core::DndEvent::Finished {
@@ -496,6 +496,32 @@ fn shift(event: ui_core::Event, by: Point) -> ui_core::Event {
         Event::PointerPressed { pos, button } => Event::PointerPressed { pos: pos + by, button },
         Event::PointerReleased { pos, button } => Event::PointerReleased { pos: pos + by, button },
         Event::Scroll { pos, delta } => Event::Scroll { pos: pos + by, delta },
+        // DnD positions are surface-local too. Without the same shift a drop on a panel
+        // resolves against the parent tree's origin and hits no drop target, leaving the
+        // foreign drag session open until Escape closes the surface.
+        Event::Dnd(ui_core::DndEvent::Entered {
+            pos,
+            types,
+            effects,
+        }) => Event::Dnd(ui_core::DndEvent::Entered {
+            pos: pos + by,
+            types,
+            effects,
+        }),
+        Event::Dnd(ui_core::DndEvent::Over { pos }) => {
+            Event::Dnd(ui_core::DndEvent::Over { pos: pos + by })
+        }
+        Event::Dnd(ui_core::DndEvent::Dropped {
+            pos,
+            data,
+            button,
+            performer,
+        }) => Event::Dnd(ui_core::DndEvent::Dropped {
+            pos: pos + by,
+            data,
+            button,
+            performer,
+        }),
         other => other,
     }
 }
@@ -539,10 +565,18 @@ impl SurfaceHandle for PopupPresenter {
         self.win
             .pump_checked()
             .map_err(|error| format!("wayland: {error}"))?;
+        // A drop on this surface sends its offer to this window's data device. Without
+        // servicing those pipes the engine never receives Dropped and the panel keeps
+        // waiting for a drag that the compositor has already ended.
+        self.win.service_paste();
         if self.win.should_close() {
             self.closed = true;
             return Ok(());
         }
+        // A panel's own drag state needs the effect the engine resolved for the pointer;
+        // only the root surface published it before, so a drop on a popup offered the
+        // source the optimistic action chosen at `enter`.
+        self.win.set_drop_effect(engine.drop_effect());
         self.route_input(engine);
         self.follow_cursor(engine);
         Ok(())
@@ -571,7 +605,10 @@ impl SurfaceHandle for PopupPresenter {
     }
 
     fn next_deadline(&self, _engine: &Engine) -> Option<Instant> {
-        self.win.repeat_deadline()
+        [self.win.repeat_deadline(), self.win.paste_deadline()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn is_closed(&self) -> bool {
@@ -789,9 +826,7 @@ impl<A: App> HostSession<A> for Session<A> {
     }
 
     fn begin_drag(&mut self, drag: ui_platform::view::NativeDrag) -> bool {
-        // A compositor drag has no image of its own: the surface behind it keeps painting,
-        // so the element under the pointer is what shows.
-        self.presenter.win.begin_drag(drag.data)
+        self.presenter.win.begin_drag(drag)
     }
 
     fn gpu_present(&self) -> bool {
@@ -887,6 +922,60 @@ impl SurfaceHandle for Presenter {
 
     fn is_closed(&self) -> bool {
         self.closed || self.win.should_close()
+    }
+
+    fn request_close(&mut self) {
+        self.win.request_close();
+    }
+
+    fn set_min_size(&mut self, size: Option<(u32, u32)>) {
+        // A layer surface is placed rather than sized, and says so by refusing here.
+        if let Err(reason) = self.win.set_min_size(size) {
+            log::warn!("ui-platform: the minimum size was not applied: {reason}");
+        }
+    }
+
+    fn set_title(&mut self, title: &str) {
+        self.win.set_title(title);
+    }
+
+    fn set_pointer_override(&mut self, pointer: Option<Point>) {
+        self.set_pointer(pointer);
+    }
+
+    fn set_supersample(&mut self, factor: u32) {
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.renderer_mut().set_supersample(factor);
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = factor;
+        }
+    }
+
+    fn dump_frame(&mut self, path: &std::path::Path) -> Result<(), String> {
+        #[cfg(feature = "gpu")]
+        {
+            fn stem(path: &std::path::Path) -> String {
+                path.file_stem()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("frame")
+                    .to_string()
+            }
+            let layer = path.with_file_name(format!("{}_layer.ppm", stem(path)));
+            let Some(gpu) = self.gpu.as_mut() else {
+                return Err("this presentation uses the CPU rasterizer".into());
+            };
+            gpu.dump_ppm(path, &layer)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = path;
+            Err("this build has no GPU presenter".into())
+        }
     }
 
     /// A panel hung off this surface gets one of its own, with its own renderer.

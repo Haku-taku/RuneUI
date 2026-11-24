@@ -18,7 +18,7 @@ struct Page {
 impl App for Page {
     fn view(&mut self, cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn Element> {
         let document = ui_richtext::parse(&self.source);
-        let widgets = ui_widgets::Cx::new(cx, ui_style::Env::root());
+        let widgets = ui_widgets::Cx::new(cx, ui_core::Env::root());
         let markdown = ui_widgets::Markdown {
             id: DOC,
             document: std::sync::Arc::new(document),
@@ -27,6 +27,7 @@ impl App for Page {
             math_editing: ui_widgets::MathEditing::Structural,
             popover_fill: Color::WHITE,
             width: 560.0,
+            hug_width: false,
             size: 14.0,
             ink: Color::BLACK,
             marker_ink: Color::BLACK,

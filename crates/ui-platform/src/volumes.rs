@@ -97,9 +97,7 @@ impl Volumes {
             .spawn(move || run(worker, provider, receiver))
         {
             log::warn!("ui-platform: no volume worker: {error}");
-            lock(&shared.state).list = Some(VolumesState::Failed(Arc::from(
-                "no volume worker",
-            )));
+            lock(&shared.state).list = Some(VolumesState::Failed(Arc::from("no volume worker")));
         }
         Self { shared }
     }
@@ -237,10 +235,7 @@ mod tests {
         assert!(matches!(&volumes.state(), VolumesState::Ready(list) if list.len() == 1));
         assert!(volumes.mount("disk"));
         wait_until(|| volumes.completed() >= 2);
-        assert_eq!(
-            volumes.take_mounted(),
-            vec![Ok(PathBuf::from("/mnt/disk"))]
-        );
+        assert_eq!(volumes.take_mounted(), vec![Ok(PathBuf::from("/mnt/disk"))]);
         assert_eq!(
             volumes.take_mounted(),
             Vec::new(),

@@ -37,7 +37,7 @@ fn content() -> DialogContent {
 fn build(store: &mut AnimStore, routing: Routing, content: DialogContent) -> (Md3Dialog, Decl) {
     let mut core = ui_core::cx::Cx::new(store, 0, 400, 300, 0.0, 0.0, 1.0, None);
     core.route(routing);
-    let mut cx = ui_widgets::Cx::new(&mut core, ui_style::Env::root());
+    let mut cx = ui_widgets::Cx::new(&mut core, ui_core::Env::root());
     let dialog = Md3Dialog::new_with(
         Md3Options::default(),
         content,

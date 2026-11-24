@@ -74,9 +74,8 @@ pub(crate) fn arm(hwnd: HWND, pump: &mut dyn FnMut()) -> usize {
     }
     // SAFETY: the slot is only read while the modal call is on the stack, on this thread,
     // and the closure outlives it; the lifetime is erased, not the validity.
-    let erased: *mut dyn FnMut() = unsafe {
-        std::mem::transmute::<*mut dyn FnMut(), *mut dyn FnMut()>(pump)
-    };
+    let erased: *mut dyn FnMut() =
+        unsafe { std::mem::transmute::<*mut dyn FnMut(), *mut dyn FnMut()>(pump) };
     PUMP.with(|slot| slot.set(Some(erased)));
     STANDBY.with(|standby| standby.set(false));
     // SAFETY: the window is this thread's and the id is ours.
@@ -100,9 +99,8 @@ pub(crate) fn attach(pump: &mut dyn FnMut()) -> bool {
     }
     // SAFETY: the caller keeps the closure alive for the whole pump-message call, and the
     // shell's loop only calls back on this thread, inside that call.
-    let erased: *mut dyn FnMut() = unsafe {
-        std::mem::transmute::<*mut dyn FnMut(), *mut dyn FnMut()>(pump)
-    };
+    let erased: *mut dyn FnMut() =
+        unsafe { std::mem::transmute::<*mut dyn FnMut(), *mut dyn FnMut()>(pump) };
     PUMP.with(|slot| slot.set(Some(erased)));
     STANDBY.with(|standby| standby.set(true));
     true

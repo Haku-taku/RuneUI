@@ -154,7 +154,7 @@ fn a_glass_formula_takes_the_packs_body_ink_and_size() {
     let pack = pack();
     let mut store = ui_core::AnimStore::new();
     let mut core = ui_core::cx::Cx::new(&mut store, 0, 400, 200, 0.0, 0.0, 1.0, None);
-    let mut cx = ui_widgets::Cx::new(&mut core, ui_style::Env::root());
+    let mut cx = ui_widgets::Cx::new(&mut core, ui_core::Env::root());
     let decl = cx.with_cx(|cx| GlassMath::new(ui_core::Id::str("m"), "x^2", pack).resolve_in(cx));
     let ui_core::NodeData::Text { ink, block, .. } = &decl.data else {
         panic!("a host with no math face draws the source text");

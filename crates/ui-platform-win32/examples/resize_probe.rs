@@ -31,10 +31,7 @@ struct Blank;
 
 #[cfg(windows)]
 impl ui_platform::view::App for Blank {
-    fn view(
-        &mut self,
-        cx: &mut ui_core::cx::Cx<'_>,
-    ) -> Box<dyn ui_platform::Element> {
+    fn view(&mut self, cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn ui_platform::Element> {
         use ui_core::geom::{Color, Corners};
         use ui_core::{Id, NodeKind, SizeClass};
 
@@ -121,7 +118,10 @@ fn windows_main() -> Result<(), String> {
         "the frame after the move is the new size",
         presented == Some(grown),
     );
-    ok &= expect("the move presented a frame", tick.drew && presented.is_some());
+    ok &= expect(
+        "the move presented a frame",
+        tick.drew && presented.is_some(),
+    );
     println!("presented {presented:?} for client {grown:?} from ({width}, {height})");
 
     // The release ends the drag: a later move is the app's pointer, not the border's.

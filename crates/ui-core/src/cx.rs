@@ -4,9 +4,11 @@
 //! direction (`ui-core` → `ui-platform` → `ui-widgets`) intact. Anything style-shaped is
 //! added by a wrapper one layer up.
 
+use crate::collections::FastMap;
 use crate::geom::Point;
 use crate::id::{Id, NodeId};
 use crate::memo::{CachedKey, DeclCache, Dep, Entry, Recorder};
+use crate::signal::{SharedSignals, Signal};
 use crate::tree::Tree;
 use crate::{AnimSpec, AnimStore};
 
@@ -177,6 +179,14 @@ pub struct Routing {
     /// The text input an input method is composing into, and the preedit string.
     pub preedit: Option<(Id, crate::ime::Preedit)>,
     pub hovered_path: Vec<Id>,
+    /// Declaration paths of the components containing the hovered node, innermost first.
+    pub hovered_scopes: Vec<Id>,
+    /// Declaration paths of the components containing the focused node, innermost first.
+    pub focused_scopes: Vec<Id>,
+    /// Declaration paths of the components containing the node a drag is captured by.
+    pub dragging_scopes: Vec<Id>,
+    /// Declaration paths of the components containing the node a live drag is over.
+    pub drag_target_scopes: Vec<Id>,
     pub pressed_path: Vec<Id>,
     pub drag_owner: Option<Id>,
     /// Whether the live press has travelled past the click threshold.
@@ -187,6 +197,13 @@ pub struct Routing {
     pub press_origin: Option<Point>,
     pub local: Option<Point>,
     pub disabled: Vec<Id>,
+}
+
+/// What a build compares before keeping a retained component.
+#[derive(Clone)]
+pub(crate) struct Reuse {
+    pub props: Option<u64>,
+    pub deps: Vec<Dep>,
 }
 
 pub struct Cx<'a> {
@@ -277,6 +294,17 @@ pub struct Cx<'a> {
     /// between frames. Drained with the pictures, after the view returns.
     canvas_req: Rc<RefCell<Vec<crate::draw::Canvas>>>,
     hovered_path: Vec<Id>,
+    /// Declaration paths of the components containing the hovered node, innermost first.
+    ///
+    /// A template cannot name its own routing id, so hover reaches it through the path the
+    /// reconciler gives its component.
+    hovered_scopes: Vec<Id>,
+    /// Declaration paths of the components containing the focused node, innermost first.
+    focused_scopes: Vec<Id>,
+    /// Declaration paths of the components containing the node a drag is captured by.
+    dragging_scopes: Vec<Id>,
+    /// Declaration paths of the components containing the node a live drag is over.
+    drag_target_scopes: Vec<Id>,
     pressed_path: Vec<Id>,
     drag_owner: Option<Id>,
     /// Whether the live press has travelled past the click threshold.
@@ -296,6 +324,13 @@ pub struct Cx<'a> {
     rec: Rc<RefCell<Recorder>>,
     /// The cache itself, when a frame is building under one.
     cache: Option<&'a mut DeclCache>,
+    /// The signal store this build keeps component state in, when the host attached one.
+    signals: Option<SharedSignals>,
+    /// Retained components a build may keep instead of declaring, keyed by declaration
+    /// path; installed by the reconciler for the duration of one build.
+    reuse: Option<FastMap<Id, Reuse>>,
+    /// The declaration path of the component being built; signal keys derive from it.
+    scope: Id,
     /// Entries on the validation stack; a key met twice means the graph has a loop.
     visiting: crate::collections::FastSet<Id>,
     /// The engine's text measurer, when the host has one: a build may size a label
@@ -368,6 +403,10 @@ impl<'a> Cx<'a> {
             image_req: Rc::new(RefCell::new(Vec::new())),
             canvas_req: Rc::new(RefCell::new(Vec::new())),
             hovered_path: Vec::new(),
+            hovered_scopes: Vec::new(),
+            focused_scopes: Vec::new(),
+            dragging_scopes: Vec::new(),
+            drag_target_scopes: Vec::new(),
             pressed_path: Vec::new(),
             drag_owner: None,
             drag_started: false,
@@ -379,6 +418,9 @@ impl<'a> Cx<'a> {
             anim,
             rec: Rc::new(RefCell::new(Recorder::default())),
             cache: None,
+            signals: None,
+            reuse: None,
+            scope: crate::template::ROOT_SCOPE,
             visiting: crate::collections::FastSet::default(),
             measure: None,
             math: None,
@@ -472,6 +514,83 @@ impl<'a> Cx<'a> {
     /// Build under a declaration cache, so subtrees whose facts held can be reused.
     pub fn attach_cache(&mut self, cache: &'a mut DeclCache) {
         self.cache = Some(cache);
+    }
+
+    /// Share the store templates keep their state in.
+    ///
+    /// Without one, `use_signal` panics: a component that asks for instance state must be
+    /// built by a host that has a store to keep it in.
+    pub fn attach_signals(&mut self, store: SharedSignals) {
+        store.borrow_mut().set_observer(Rc::clone(&self.rec));
+        self.signals = Some(store);
+    }
+
+    /// Open a component's dependency scope; `Template::build_at` brackets `declare` with it.
+    pub(crate) fn begin_component(&mut self) {
+        self.rec.borrow_mut().begin_component();
+    }
+
+    /// Close the innermost component scope and return everything it read.
+    pub(crate) fn end_component(&mut self) -> Vec<Dep> {
+        self.rec.borrow_mut().end_component()
+    }
+
+    /// Install the retained components this build may keep instead of declaring.
+    pub(crate) fn install_reuse(&mut self, reuse: FastMap<Id, Reuse>) {
+        self.reuse = Some(reuse);
+    }
+
+    pub(crate) fn clear_reuse(&mut self) {
+        self.reuse = None;
+    }
+
+    /// Whether the component at `path` may keep its retained subtree.
+    ///
+    /// The props fingerprint must match and every fact its subtree read last time must
+    /// still hold. A reused component's readings are attributed to the enclosing
+    /// component, so skipping it cannot hide a descendant's change from an ancestor.
+    pub(crate) fn reuse(&mut self, path: Id, props: Option<u64>) -> bool {
+        if props.is_none() {
+            return false;
+        }
+        let Some(facts) = self.reuse.as_ref().and_then(|map| map.get(&path)).cloned() else {
+            return false;
+        };
+        if facts.props != props || !self.deps_hold(&facts.deps) {
+            return false;
+        }
+        self.rec.borrow_mut().absorb(&facts.deps);
+        true
+    }
+
+    fn deps_hold(&mut self, deps: &[Dep]) -> bool {
+        let now = self.now;
+        deps.iter().all(|dep| self.dep_holds(dep, now))
+    }
+
+    /// The declaration path of the component currently being built.
+    pub fn scope(&self) -> Id {
+        self.scope
+    }
+
+    /// Build `f` as the component at `path`, restoring the outer scope afterwards.
+    pub fn with_scope<R>(&mut self, path: Id, f: impl FnOnce(&mut Self) -> R) -> R {
+        let outer = std::mem::replace(&mut self.scope, path);
+        let result = f(self);
+        self.scope = outer;
+        result
+    }
+
+    /// The cell for `part` in the component being built.
+    ///
+    /// The key is the component's declaration path plus `part`, so state survives a
+    /// re-declaration and moves with a keyed component. `init` runs only on first use.
+    pub fn use_signal<T: 'static>(&mut self, part: Id, init: impl FnOnce() -> T) -> Signal<T> {
+        let Some(store) = self.signals.clone() else {
+            panic!("use_signal needs a signal store: call Cx::attach_signals before building");
+        };
+        let id = self.scope.with(("signal", part));
+        Signal::new(&store, id, init)
     }
 
     /// Throw away every cached declaration; an app that mutated state must call this.
@@ -661,6 +780,11 @@ impl<'a> Cx<'a> {
 
     fn dep_holds(&mut self, dep: &Dep, now: f64) -> bool {
         match dep {
+            Dep::Signal(id, version) => self.signals.as_ref().is_some_and(|store| {
+                store
+                    .try_borrow()
+                    .is_ok_and(|store| store.version(*id) == *version)
+            }),
             Dep::Hovered(v) => self.hovered == *v,
             Dep::Pressed(v) => self.pressed == *v,
             Dep::Focused(v) => self.focused == *v,
@@ -697,11 +821,13 @@ impl<'a> Cx<'a> {
             Dep::HoveredPath(v) => self.hovered_path == *v,
             Dep::PressedPath(v) => self.pressed_path == *v,
             Dep::HoveredWithin(id, v) => self.hovered_path.contains(id) == *v,
+            Dep::HoveredScope(id, v) => self.hovered_scopes.contains(id) == *v,
+            Dep::FocusedScope(id, v) => self.focused_scopes.contains(id) == *v,
+            Dep::DraggingScope(id, v) => self.dragging_scopes.contains(id) == *v,
+            Dep::DragTargetScope(id, v) => self.drag_target_scopes.contains(id) == *v,
             Dep::PressedWithin(id, v) => self.pressed_path.contains(id) == *v,
             Dep::ClickedWithin(id, v) => self.clicked_path.contains(id) == *v,
-            Dep::ClicksWithin(id, v) => {
-                self.clicked_path.contains(id) && self.clicks == *v
-            }
+            Dep::ClicksWithin(id, v) => self.clicked_path.contains(id) && self.clicks == *v,
             Dep::ActivatedWithin(id, v) => self.activated_path.contains(id) == *v,
             Dep::DroppedWithin(id, v) => self.dropped_path.contains(id) == *v,
             Dep::DragOverWithin(id, v) => self.drag_path.contains(id) == *v,
@@ -757,6 +883,10 @@ impl<'a> Cx<'a> {
         self.selection = r.selection;
         self.preedit = r.preedit;
         self.hovered_path = r.hovered_path;
+        self.hovered_scopes = r.hovered_scopes;
+        self.focused_scopes = r.focused_scopes;
+        self.dragging_scopes = r.dragging_scopes;
+        self.drag_target_scopes = r.drag_target_scopes;
         self.pressed_path = r.pressed_path;
         self.drag_owner = r.drag_owner;
         self.drag_started = r.drag_started;
@@ -1168,11 +1298,9 @@ impl<'a> Cx<'a> {
     /// then arrives as `Change::MenuItem` on `owner`. A later request in the same build
     /// replaces an earlier one, so a frame shows at most one menu.
     pub fn open_menu(&self, owner: Id, at: crate::geom::Point, items: Vec<crate::menu::MenuItem>) {
-        self.menu_req.borrow_mut().push(MenuRequest {
-            owner,
-            at,
-            items,
-        });
+        self.menu_req
+            .borrow_mut()
+            .push(MenuRequest { owner, at, items });
     }
 
     /// Take the menus the build asked for; the engine calls this once the view returns.
@@ -1340,6 +1468,37 @@ impl<'a> Cx<'a> {
         v
     }
 
+    /// Whether the pointer is over any node this component declared.
+    ///
+    /// A template never sees its own routing id, so the engine reports hover against the
+    /// declaration path the reconciler gave the component instead.
+    pub fn hovered_in_component(&self) -> bool {
+        let v = self.hovered_scopes.contains(&self.scope);
+        self.record(Dep::HoveredScope(self.scope, v));
+        v
+    }
+
+    /// Whether keyboard focus is on a node this component declared.
+    pub fn focused_in_component(&self) -> bool {
+        let v = self.focused_scopes.contains(&self.scope);
+        self.record(Dep::FocusedScope(self.scope, v));
+        v
+    }
+
+    /// Whether a drag that started inside this component is live.
+    pub fn dragging_in_component(&self) -> bool {
+        let v = self.dragging_scopes.contains(&self.scope);
+        self.record(Dep::DraggingScope(self.scope, v));
+        v
+    }
+
+    /// Whether a live drag is over a node this component declared.
+    pub fn drag_target_in_component(&self) -> bool {
+        let v = self.drag_target_scopes.contains(&self.scope);
+        self.record(Dep::DragTargetScope(self.scope, v));
+        v
+    }
+
     pub fn pressed_within(&self, id: Id) -> bool {
         let v = self.pressed_path.contains(&id);
         self.record(Dep::PressedWithin(id, v));
@@ -1461,6 +1620,10 @@ impl<'a> Cx<'a> {
             image_req: Rc::clone(&self.image_req),
             canvas_req: Rc::clone(&self.canvas_req),
             hovered_path: self.hovered_path.clone(),
+            hovered_scopes: self.hovered_scopes.clone(),
+            focused_scopes: self.focused_scopes.clone(),
+            dragging_scopes: self.dragging_scopes.clone(),
+            drag_target_scopes: self.drag_target_scopes.clone(),
             pressed_path: self.pressed_path.clone(),
             disabled: self.disabled.clone(),
             inherited_disabled: self.inherited_disabled,
@@ -1473,6 +1636,9 @@ impl<'a> Cx<'a> {
             rec: Rc::clone(&self.rec),
             tree: self.tree,
             cache: self.cache.as_deref_mut(),
+            signals: self.signals.clone(),
+            reuse: None,
+            scope: self.scope,
             visiting: crate::collections::FastSet::default(),
             measure: self.measure.clone(),
             math: self.math.clone(),

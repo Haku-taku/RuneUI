@@ -147,9 +147,7 @@ impl MenuStyle {
         // The optical size axis follows the drawn size, as the icon slot resolves it.
         let style = TextStyle::new(self.compact_icon_size)
             .family(icon.family)
-            .variations(
-                Variations::NONE.optical_size(self.compact_icon_size),
-            );
+            .variations(Variations::NONE.optical_size(self.compact_icon_size));
         TextBlock::plain(icon.glyph.to_string(), style)
     }
 }
@@ -296,9 +294,9 @@ impl Menu {
 
     /// Whether a row can be hovered or opened: a command or a submenu header, enabled.
     pub fn hoverable(&self, index: usize) -> bool {
-        self.items.get(index).is_some_and(|item| {
-            item.enabled && !matches!(item.kind, MenuRow::Separator)
-        })
+        self.items
+            .get(index)
+            .is_some_and(|item| item.enabled && !matches!(item.kind, MenuRow::Separator))
     }
 
     fn next_row(&self, from: Option<usize>) -> Option<usize> {
@@ -319,9 +317,9 @@ impl Menu {
     }
 
     fn default_row(&self) -> Option<usize> {
-        self.items.iter().position(|item| {
-            item.enabled && item.is_default && matches!(item.kind, MenuRow::Item)
-        })
+        self.items
+            .iter()
+            .position(|item| item.enabled && item.is_default && matches!(item.kind, MenuRow::Item))
     }
 
     /// Move the hover one row, clamped at either end.
@@ -393,7 +391,11 @@ impl Menu {
             let Some(index) = level.hovered else {
                 return false;
             };
-            if level.child.as_ref().is_some_and(|child| child.header == Some(index)) {
+            if level
+                .child
+                .as_ref()
+                .is_some_and(|child| child.header == Some(index))
+            {
                 return false;
             }
             level.open_child(index)
@@ -615,12 +617,8 @@ pub(crate) fn level_width(
             continue;
         }
         let label = width_of(&style.label_block(&item.label, item.is_default));
-        let mut row = margin
-            + check
-            + label
-            + trailing_width(style, item, width_of)
-            + style.pad_x
-            + trailing;
+        let mut row =
+            margin + check + label + trailing_width(style, item, width_of) + style.pad_x + trailing;
         if let Some(reason) = reason_of(item) {
             row = row.max(
                 margin + check + width_of(&style.reason_block(reason)) + style.pad_x + trailing,
@@ -659,7 +657,10 @@ mod tests {
         assert!(level.pointer_over(Some(1)));
         assert_eq!(level.hovered, Some(1));
         assert!(level.pointer_over(None), "the row it left is unlit");
-        assert_eq!(level.hovered, None, "no row keeps a highlight the pointer left");
+        assert_eq!(
+            level.hovered, None,
+            "no row keeps a highlight the pointer left"
+        );
 
         let mut level = Menu::open(
             Id::str("owner"),

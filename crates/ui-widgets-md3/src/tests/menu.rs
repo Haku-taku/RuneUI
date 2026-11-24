@@ -16,7 +16,7 @@ fn build(entries: Vec<Md3MenuEntry>) -> Decl {
     let mut store = AnimStore::new();
     let mut core = ui_core::cx::Cx::new(&mut store, 0, 800, 600, 0.0, 0.0, 1.0, None);
     core.route(ui_core::cx::Routing::default());
-    let mut cx = ui_widgets::Cx::new(&mut core, ui_style::Env::root());
+    let mut cx = ui_widgets::Cx::new(&mut core, ui_core::Env::root());
     let control = Md3Menu::new_with(
         Md3MenuParams::new(MENU, entries),
         &mut cx,

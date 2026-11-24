@@ -468,7 +468,7 @@ impl ui_platform::App for OpeningMenu {
         )
         .open(self.open);
         let menu = {
-            let mut wx = ui_widgets::Cx::new(cx, ui_style::Env::root());
+            let mut wx = ui_widgets::Cx::new(cx, ui_core::Env::root());
             let menu = FluentMenuFlyout::new(params, &mut wx, &pack());
             wx.element(Box::new(menu))
         };
@@ -530,6 +530,46 @@ fn an_opening_menu_travels_inside_a_window_that_never_moves() {
         "it comes to rest on its window"
     );
     assert_eq!(mask, home, "and the clip never followed it");
+}
+
+#[test]
+fn an_opening_menu_does_not_paint_over_its_trigger() {
+    // The window is the clip, not merely the box the surface rests on: the half that has
+    // not unfolded yet stays invisible, cut at the edge it will finally land on. Unclipped,
+    // a combo's dropdown washes over the field it hangs under while it opens.
+    let mut target = ui_platform::present::OffscreenTarget::new(240, 240);
+    let mut app = ui_platform::AppLoop::new(OpeningMenu {
+        open: false,
+        pad: 0.0,
+    });
+    app.frame_with_dt(&mut target, None, 0.0);
+    app.app_mut().open = true;
+    app.frame_with_dt(&mut target, None, 0.0);
+    app.frame_with_dt(&mut target, None, 0.08);
+    let window = ui_core::Id::str("menu");
+    let (home, _) = node_rects(&app, window);
+    let (panel, _) = node_rects(&app, window.with("panel"));
+    let page = target.pixels.get(239, 239);
+    let mid = (home.origin.x + home.size.w * 0.5) as u32;
+
+    // The surface still hangs above its window, so its own top edge is on the trigger.
+    let edge = panel.origin.y.ceil() as u32;
+    assert!(
+        edge < home.origin.y as u32,
+        "the surface is still on its way in: panel {:?} in window {:?}",
+        panel,
+        home
+    );
+    assert_eq!(
+        target.pixels.get(mid, edge),
+        page,
+        "the part of the surface above its window must not be painted"
+    );
+
+    // The same stroke is painted where the window lets it through, so the probe above is
+    // reading the surface's edge and not an empty pixel.
+    let side = target.pixels.get(home.origin.x as u32, (home.origin.y + 8.0) as u32);
+    assert_ne!(side, page, "the surface's own edge is on screen inside it");
 }
 
 #[test]
@@ -608,7 +648,7 @@ fn a_fluent_formula_takes_the_packs_body_ink_and_size() {
     let pack = pack();
     let mut store = ui_core::AnimStore::new();
     let mut core = ui_core::cx::Cx::new(&mut store, 0, 400, 200, 0.0, 0.0, 1.0, None);
-    let mut cx = ui_widgets::Cx::new(&mut core, ui_style::Env::root());
+    let mut cx = ui_widgets::Cx::new(&mut core, ui_core::Env::root());
     let decl = cx.with_cx(|cx| FluentMath::new(ui_core::Id::str("m"), "x^2", pack).resolve_in(cx));
     let ui_core::NodeData::Text { ink, block, .. } = &decl.data else {
         panic!("a host with no math face draws the source text");

@@ -751,7 +751,7 @@ mod tests {
             offset_y: 40.0,
             active: true,
         }]);
-        let cx = Cx::new(&mut core, ui_style::Env::root());
+        let cx = Cx::new(&mut core, ui_core::Env::root());
         let scroll = Scroll::fixed(Id::str("s"), 200.0, 100.0)
             .child(Decl::container(Id::str("c"), NodeKind::Box));
         let decl = scroll.resolve_in(&cx);
@@ -806,7 +806,7 @@ mod tests {
             offset_y: 0.0,
             active: false,
         }]);
-        let cx = Cx::new(&mut core, ui_style::Env::root());
+        let cx = Cx::new(&mut core, ui_core::Env::root());
         let scroll =
             Scroll::fixed(Id::str("s"), 200.0, 100.0).with_scrollbar(ScrollbarConf::always());
         let decl = scroll.resolve_in(&cx);
@@ -840,7 +840,7 @@ mod tests {
             offset_y: 40.0,
             active: true,
         }]);
-        let cx = Cx::new(&mut core, ui_style::Env::root());
+        let cx = Cx::new(&mut core, ui_core::Env::root());
         let scroll = Scroll::both(Id::str("s")).with_scrollbar(ScrollbarConf::always());
         let decl = scroll.resolve_in(&cx);
         let bar = decl
@@ -883,7 +883,7 @@ mod tests {
             offset_y: 0.0,
             active: true,
         }]);
-        let cx = Cx::new(&mut core, ui_style::Env::root());
+        let cx = Cx::new(&mut core, ui_core::Env::root());
         let scroll = Scroll::fixed(Id::str("s"), 200.0, 100.0).with_scrollbar(ScrollbarConf {
             style: ScrollbarStyle::Solid,
             ..ScrollbarConf::default()

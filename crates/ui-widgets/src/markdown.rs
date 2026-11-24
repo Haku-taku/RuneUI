@@ -211,6 +211,12 @@ pub struct Markdown {
     pub popover_fill: Color,
     /// The column's width; each row wraps inside it.
     pub width: f32,
+    /// Whether `width` is the widest the column may be rather than its width outright.
+    ///
+    /// A page fills a column of a known width; a pinned card is as wide as its content, so
+    /// it lays the document out at [`Markdown::document_width`] and asks each row to use
+    /// that width rather than reserving its markers' room out of it.
+    pub hug_width: bool,
     /// Body size. Heading levels and code scale from it.
     pub size: f32,
     pub ink: Color,
@@ -316,6 +322,55 @@ impl Markdown {
             column = column.child(preview);
         }
         column
+    }
+
+    /// The width the document wants: its widest line, markers and atoms included.
+    ///
+    /// A column knows the width it is given, not the width it needs. A caller that sizes a
+    /// surface to its content — a pinned card, say — asks this first and builds the control
+    /// at the answer. Text wraps at `self.width`, so a line never asks for more; a display
+    /// formula has no wrap points and may, which is the one answer that exceeds it. A block
+    /// construct spans the column by design (a fence, a table, a picture, a rule), so a
+    /// document holding one takes the full width.
+    pub fn document_width(&self, cx: &crate::Cx<'_, '_>) -> f32 {
+        let rows = self.scene(cx).rows;
+        let rooms = self.cell_rooms(&rows, cx);
+        let mut width: f32 = 0.0;
+        for (row, room) in rows.iter().zip(&rooms) {
+            let id = self.row_id(row);
+            let (style, parts) = match &row.kind {
+                RowKind::Text { style, parts } => (text_style(self.size, *style), parts),
+                RowKind::Empty { parts } => (TextStyle::new(self.size), parts),
+                // A display formula has no wrap points: measure the formula the row would
+                // draw, so a surface follows it instead of spilling it. Everything else
+                // that spans the column by design keeps the full width.
+                RowKind::Math { form } if *form == ui_richtext::Form::Rendered => {
+                    let Some(block) = self.block_at(&row.path) else {
+                        return self.width;
+                    };
+                    let decl = self.math_block(block, id, self.width, *form, cx);
+                    let Some(formula_width) = math_width(&decl) else {
+                        return self.width;
+                    };
+                    width = width.max(formula_width);
+                    continue;
+                }
+                _ => return self.width,
+            };
+            let (line, _) = self.line_row(row, id, room, style, parts, self.width, cx);
+            // The row's own text carries the markers' room, so this is the whole line.
+            let Some(block) = text_block(&line) else {
+                return self.width;
+            };
+            match cx.text_size(block, f32::INFINITY) {
+                // The line was built to wrap at the column, so it cannot ask for more.
+                Some(size) => width = width.max(size.w.min(self.width)),
+                // With no measurer, the column's width is the only answer that cannot wrap
+                // a line that would not wrap.
+                None => return self.width,
+            }
+        }
+        width
     }
 
     /// This frame's rows.
@@ -475,7 +530,12 @@ impl Markdown {
     fn row(&self, row: &Row, room: &RowRoom, cx: &crate::Cx<'_, '_>) -> Decl {
         let id = self.row_id(row);
         let taken: f32 = room.widths.iter().sum();
-        let width = (self.width - taken).max(0.0);
+        // The markers' room is inside the line either way; a hugging column was measured
+        // with it, so taking it out of the width again would wrap a line that fits.
+        let width = match self.hug_width {
+            true => self.width,
+            false => (self.width - taken).max(0.0),
+        };
         let (style, parts) = match &row.kind {
             RowKind::Text { style, parts } => (text_style(self.size, *style), parts),
             RowKind::Empty { parts } => (TextStyle::new(self.size), parts),
@@ -689,6 +749,8 @@ impl Markdown {
             selection: None,
             composing: None,
             nowrap: true,
+            inline: None,
+            wrap_width: ui_core::content::WrapWidth::Exact(f32::INFINITY),
         };
         decl
     }
@@ -942,6 +1004,8 @@ impl Markdown {
                         selection: None,
                         composing: None,
                         nowrap: true,
+                        inline: None,
+                        wrap_width: ui_core::content::WrapWidth::Exact(f32::INFINITY),
                     };
                 }
                 decl
@@ -1357,6 +1421,8 @@ impl Markdown {
             selection: selection_prim,
             composing,
             nowrap,
+            inline: None,
+            wrap_width: ui_core::content::WrapWidth::Exact(f32::INFINITY),
         };
         text
     }
@@ -2055,6 +2121,8 @@ impl Markdown {
             selection: None,
             composing: None,
             nowrap: !self.code.wrap,
+            inline: None,
+            wrap_width: ui_core::content::WrapWidth::Exact(f32::INFINITY),
         };
         text
     }
@@ -2710,6 +2778,8 @@ impl Markdown {
                     selection: None,
                     composing: None,
                     nowrap: true,
+                    inline: None,
+                    wrap_width: ui_core::content::WrapWidth::Exact(f32::INFINITY),
                 };
             }
             return decl;
@@ -2787,6 +2857,8 @@ impl Markdown {
                 selection: None,
                 composing: None,
                 nowrap: false,
+                inline: None,
+                wrap_width: ui_core::content::WrapWidth::Exact(f32::INFINITY),
             };
         }
         decl
@@ -3102,6 +3174,8 @@ impl Markdown {
             selection: None,
             composing: None,
             nowrap: false,
+            inline: None,
+            wrap_width: ui_core::content::WrapWidth::Exact(f32::INFINITY),
         };
         decl
     }
@@ -3283,6 +3357,22 @@ impl Markdown {
         }
         Some(runs)
     }
+}
+
+/// The text a built row draws, wherever it sits inside the row's frame.
+fn text_block(decl: &Decl) -> Option<&TextBlock> {
+    if let NodeData::Text { block, .. } = &decl.data {
+        return Some(block);
+    }
+    decl.children.iter().find_map(|child| text_block(child))
+}
+
+/// The width of the formula a built math row typesets, wherever it sits in the row's frame.
+fn math_width(decl: &Decl) -> Option<f32> {
+    if let NodeData::Math { formula, .. } = &decl.data {
+        return Some(formula.width);
+    }
+    decl.children.iter().find_map(|child| math_width(child))
 }
 
 /// The style a row's text is set in.

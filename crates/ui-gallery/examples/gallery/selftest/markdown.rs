@@ -1439,14 +1439,14 @@ pub(crate) fn markdown_edit(lp: &mut AppLoop<Gallery>, size: (u32, u32)) -> bool
             let ui_core::NodeData::Text { block, .. } = &node.data else {
                 return None;
             };
-            let layout = node.inline.as_deref()?;
+            let layout = node.inline().map(|layout| &**layout)?;
             Some(
                 layout
                     .line_origin(
                         index,
                         node.rect.origin,
                         node.rect.size.h,
-                        node.wrap_width,
+                        node.wrap_width(),
                         block.edges(),
                         block.align,
                     )
@@ -1544,7 +1544,7 @@ pub(crate) fn markdown_edit(lp: &mut AppLoop<Gallery>, size: (u32, u32)) -> bool
 fn atom_rect(lp: &AppLoop<Gallery>, text: Id, len: usize) -> Option<Rect> {
     let nid = lp.tree().find_by_id(text)?;
     let node = lp.tree().get(nid)?;
-    let inline = node.inline.as_ref()?;
+    let inline = node.inline()?;
     let origin = node.visual_rect().origin;
     inline.lines.iter().find_map(|line| {
         line.atoms
@@ -1585,6 +1585,7 @@ fn source_preview(touched: bool, mode: ui_widgets::MathEditing) -> (bool, Option
         math_editing: mode,
         popover_fill: Color::TRANSPARENT,
         width: 400.0,
+        hug_width: false,
         size: 14.0,
         ink: Color::TRANSPARENT,
         marker_ink: Color::TRANSPARENT,
@@ -1723,7 +1724,7 @@ fn text_ink_bounds(lp: &AppLoop<Gallery>, id: Id) -> Option<(f32, f32, f32, f32)
     let ui_core::NodeData::Text { block, .. } = &node.data else {
         return None;
     };
-    let line = node.inline.as_ref()?.lines.first()?;
+    let line = node.inline()?.lines.first()?;
     let rect = node.visual_rect();
     let pad = node.box_model.padding;
     let left = rect.origin.x + pad.left;
@@ -1897,8 +1898,7 @@ pub(crate) fn markdown_code_options(lp: &mut AppLoop<Gallery>, size: (u32, u32))
             .and_then(|node| match &node.data {
                 ui_core::NodeData::Text { block, .. } => Some((
                     block.line_numbers.is_some(),
-                    node.inline
-                        .as_ref()
+                    node.inline()
                         .map(|layout| layout.lines.len())
                         .unwrap_or(0),
                     node.rect,
@@ -2021,6 +2021,7 @@ impl App for ScrolledMarkdown {
             math_editing: ui_widgets::MathEditing::Structural,
             popover_fill: Color::WHITE,
             width: 240.0,
+            hug_width: false,
             size: 14.0,
             ink: Color::from_rgba8(32, 35, 42, 255),
             marker_ink: Color::from_rgba8(60, 66, 78, 255),
@@ -2090,6 +2091,7 @@ impl App for ImageMarkdown {
             math_editing: ui_widgets::MathEditing::Structural,
             popover_fill: Color::WHITE,
             width: IMAGE_WIDTH,
+            hug_width: false,
             size: 14.0,
             ink: Color::from_rgba8(32, 35, 42, 255),
             marker_ink: Color::from_rgba8(60, 66, 78, 255),

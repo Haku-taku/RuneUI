@@ -26,8 +26,12 @@ const GS_IFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
 const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
 /// Interface for a portal session, used to close it.
 const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
+/// Interface that ties this bus connection to an application id.
+const REGISTRY_IFACE: &str = "org.freedesktop.host.portal.Registry";
 /// Portal version that first defines the methods we use.
 const MIN_VERSION: u32 = 1;
+/// The id portals attribute this process to; it must name the desktop entry we ship.
+const APP_ID: &str = "crabsnap";
 
 /// The shared mailbox between the D-Bus reader thread and the frame's `poll`.
 #[derive(Default)]
@@ -84,6 +88,16 @@ impl PortalHotkeys {
         conn: zbus::blocking::Connection,
         wake: Option<Arc<OwnedFd>>,
     ) -> Result<Self, GlobalHotkeyError> {
+        // Portals since 1.19 refuse every app-id-bound feature, `GlobalShortcuts` included,
+        // from a peer they cannot identify, and the refusal only shows up as an error reply
+        // to a call — so an unidentified daemon waits forever on a request nobody created.
+        // The registry must be told before any portal method.
+        match register_host(&conn) {
+            Ok(()) => {}
+            // A portal older than the registry predates the requirement as well.
+            Err(GlobalHotkeyError::Unsupported) => {}
+            Err(error) => log::warn!("portal app id: {error:?}"),
+        }
         let version: u32 = portal_proxy(&conn)?
             .get_property("version")
             .map_err(bus_error)?;
@@ -213,6 +227,17 @@ impl PortalHotkeys {
     }
 }
 
+/// Associate this connection with [`APP_ID`] so app-id-bound portals answer it at all.
+fn register_host(conn: &zbus::blocking::Connection) -> Result<(), GlobalHotkeyError> {
+    let proxy = zbus::blocking::Proxy::new(conn, DESKTOP_DEST, DESKTOP_PATH, REGISTRY_IFACE)
+        .map_err(bus_error)?;
+    let options: HashMap<String, OwnedValue> = HashMap::new();
+    proxy
+        .call_method("Register", &(APP_ID, &options))
+        .map_err(bus_error)?;
+    Ok(())
+}
+
 /// A proxy on the desktop root for the `GlobalShortcuts` interface.
 fn portal_proxy(
     conn: &zbus::blocking::Connection,
@@ -231,11 +256,19 @@ fn create_session(
     options.insert("session_handle_token".into(), owned_str(token)?);
 
     // Subscribe to this request's response before the call, so a fast reply is never missed.
-    let request_proxy = request_proxy(conn, request_path(conn, token))?;
+    let path = request_path(conn, token);
+    let request_proxy = request_proxy(conn, path.clone())?;
     let mut response = response_stream(&request_proxy)?;
-    portal_proxy(conn)?
-        .call_noreply("CreateSession", &options)
+    // A refused request has no object and emits no `Response`: waiting on the stream first
+    // would hang the caller forever, so the method's own reply is where a refusal shows.
+    let handle: OwnedObjectPath = portal_proxy(conn)?
+        .call("CreateSession", &options)
         .map_err(bus_error)?;
+    if handle.as_str() != path {
+        return Err(GlobalHotkeyError::Failed(format!(
+            "portal put the request at {handle}, not {path}"
+        )));
+    }
     let reply = read_response(&mut response)?;
     if reply.code != 0 {
         return Err(GlobalHotkeyError::Failed(format!(
@@ -270,11 +303,17 @@ fn bind_shortcuts(
 
     // `BindShortcuts(o session, a(sa{sv}) shortcuts, s parent_window, a{sv} options)`.
     let body = (session, &shortcuts, "", &options);
-    let request_proxy = request_proxy(conn, request_path(conn, token))?;
+    let path = request_path(conn, token);
+    let request_proxy = request_proxy(conn, path.clone())?;
     let mut response = response_stream(&request_proxy)?;
-    portal_proxy(conn)?
-        .call_noreply("BindShortcuts", &body)
+    let handle: OwnedObjectPath = portal_proxy(conn)?
+        .call("BindShortcuts", &body)
         .map_err(bus_error)?;
+    if handle.as_str() != path {
+        return Err(GlobalHotkeyError::Failed(format!(
+            "portal put the request at {handle}, not {path}"
+        )));
+    }
     let reply = read_response(&mut response)?;
     // Code 1 is the documented "user cancelled"; other codes are refusals we cannot retry.
     Ok(reply.code == 0)

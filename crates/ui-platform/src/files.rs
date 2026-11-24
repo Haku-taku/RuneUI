@@ -187,7 +187,10 @@ mod tests {
             FileKind::Archive
         );
         assert_eq!(FileKind::of_path(Path::new("main.rs")), FileKind::Code);
-        assert_eq!(FileKind::of_path(Path::new("notes.markdown")), FileKind::Text);
+        assert_eq!(
+            FileKind::of_path(Path::new("notes.markdown")),
+            FileKind::Text
+        );
         assert_eq!(FileKind::of_path(Path::new("README")), FileKind::Generic);
         assert_eq!(FileKind::of_mime("inode/directory"), FileKind::Folder);
     }

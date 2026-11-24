@@ -49,6 +49,8 @@ fn text(
             selection: None,
             composing: None,
             nowrap: false,
+            inline: None,
+            wrap_width: ui_core::content::WrapWidth::Exact(f32::INFINITY),
         },
         size_class: SizeClass {
             // `fixed`, not `hug`: a hug's max is infinite and the column would stretch it.
@@ -60,6 +62,8 @@ fn text(
         ink_margin: Insets::ZERO,
         box_model: Default::default(),
         offset: ui_core::geom::Point::new(0.0, 0.0),
+        paint: ui_core::tree::PaintDecl::NONE,
+        transitions: ui_core::tree::PaintTransitions::NONE,
         cursor: None,
         sense: ui_core::Sense::NONE,
         disabled: false,
@@ -208,7 +212,7 @@ fn main() {
             .find(|n| n.id == *id)
             .expect("node");
         let (block, wrap) = match &node.data {
-            NodeData::Text { block, .. } => (block.clone(), node.wrap_width),
+            NodeData::Text { block, .. } => (block.clone(), node.wrap_width()),
             _ => continue,
         };
         let m = app.text_pass_mut().measure(&block, wrap);

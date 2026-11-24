@@ -548,6 +548,8 @@ impl App for ScrolledText {
             selection: None,
             composing: None,
             nowrap: self.nowrap,
+            inline: None,
+            wrap_width: ui_core::content::WrapWidth::Exact(f32::INFINITY),
         };
         crate::from_decl(
             Decl::container(Id::str("scroller"), NodeKind::Column)
@@ -822,6 +824,8 @@ fn tall_paragraph(index: usize) -> Decl {
             selection: None,
             composing: None,
             nowrap: false,
+            inline: None,
+            wrap_width: ui_core::content::WrapWidth::Exact(f32::INFINITY),
         },
         size_class: SizeClass {
             width: ui_core::layout::AxisSize::hug(0.0, 180.0),
@@ -832,6 +836,8 @@ fn tall_paragraph(index: usize) -> Decl {
         ink_margin: geom::Insets::ZERO,
         box_model: ui_core::layout::BoxModel::default(),
         offset: geom::Point::new(0.0, 0.0),
+        paint: ui_core::tree::PaintDecl::NONE,
+        transitions: ui_core::tree::PaintTransitions::NONE,
         cursor: None,
         sense: ui_core::Sense::NONE,
         disabled: false,

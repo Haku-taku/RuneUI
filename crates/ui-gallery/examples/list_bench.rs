@@ -56,6 +56,8 @@ fn row(i: usize, y: f32) -> Decl {
                 selection: None,
                 composing: None,
                 nowrap: false,
+                inline: None,
+                wrap_width: ui_core::content::WrapWidth::Exact(f32::INFINITY),
             },
             size_class: SizeClass {
                 width: AxisSize::hug(0.0, 200.0),
@@ -66,6 +68,8 @@ fn row(i: usize, y: f32) -> Decl {
             ink_margin: Insets::ZERO,
             box_model: Default::default(),
             offset: ui_core::geom::Point::new(6.0, 2.0),
+            paint: ui_core::tree::PaintDecl::NONE,
+            transitions: ui_core::tree::PaintTransitions::NONE,
             cursor: None,
             sense: ui_core::Sense::NONE,
             disabled: false,

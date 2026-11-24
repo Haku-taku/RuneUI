@@ -43,6 +43,8 @@ mod contracts {
             size_class: SizeClass::fixed(w, h),
             ink_margin: Insets::ZERO,
             offset: crate::geom::Point::new(0.0, 0.0),
+            paint: PaintDecl::NONE,
+            transitions: PaintTransitions::NONE,
             cursor: None,
             sense: crate::sense::Sense::NONE,
             disabled: false,
@@ -99,5 +101,98 @@ mod contracts {
         assert_eq!(second.created, 0);
         assert_eq!(tree.root(), root_before);
         assert_eq!(tree.find_by_id(Id::str("a")), child_before);
+    }
+
+    fn linear(duration: f32) -> crate::anim::AnimSpec {
+        crate::anim::AnimSpec::new(duration, crate::anim::Easing::Linear)
+    }
+
+    #[test]
+    fn a_node_is_born_at_its_declared_paint() {
+        let mut tree = Tree::new();
+        tree.apply(
+            &Decl::container(Id::str("root"), NodeKind::Box).animate_opacity(0.4, linear(0.2)),
+        );
+        let nid = tree.find_by_id(Id::str("root")).expect("the root");
+        let node = tree.get(nid).expect("the root");
+        assert_eq!(
+            node.paint.current.opacity, 0.4,
+            "a node born with a transition is already at its declared value"
+        );
+        assert!(!node.paint.active());
+        assert!(
+            tree.paint_nodes().is_empty(),
+            "there is no previous value to travel from"
+        );
+    }
+
+    #[test]
+    fn a_changed_value_with_a_transition_keeps_the_current_value() {
+        let mut tree = Tree::new();
+        let id = Id::str("root");
+        let red = crate::geom::Color::from_rgba8(255, 0, 0, 255);
+        let blue = crate::geom::Color::from_rgba8(0, 0, 255, 255);
+        tree.apply(&Decl::container(id, NodeKind::Box).background(red, crate::geom::Corners::ZERO));
+        tree.apply(
+            &Decl::container(id, NodeKind::Box)
+                .background(blue, crate::geom::Corners::ZERO)
+                .transition(crate::paint::PaintProperty::Fill, linear(0.2)),
+        );
+        let nid = tree.find_by_id(id).expect("the root");
+        let node = tree.get(nid).expect("the root");
+        assert_eq!(
+            node.paint.current.fill, red,
+            "apply states the target; only the resolve step moves the value"
+        );
+        assert_eq!(node.paint.target.fill, blue);
+        assert!(node.paint.spec(crate::paint::PaintProperty::Fill).is_some());
+        assert_eq!(tree.paint_nodes(), &[nid]);
+    }
+
+    #[test]
+    fn a_changed_value_without_a_transition_lands_at_once() {
+        let mut tree = Tree::new();
+        let id = Id::str("root");
+        let red = crate::geom::Color::from_rgba8(255, 0, 0, 255);
+        let blue = crate::geom::Color::from_rgba8(0, 0, 255, 255);
+        tree.apply(&Decl::container(id, NodeKind::Box).background(red, crate::geom::Corners::ZERO));
+        tree.apply(
+            &Decl::container(id, NodeKind::Box).background(blue, crate::geom::Corners::ZERO),
+        );
+        let node = tree
+            .get(tree.find_by_id(id).expect("the root"))
+            .expect("the root");
+        assert_eq!(node.paint.current.fill, blue);
+        assert_eq!(node.paint.target.fill, blue);
+        assert!(tree.paint_nodes().is_empty());
+    }
+
+    #[test]
+    fn a_travelling_translate_is_folded_as_the_owed_delta() {
+        let mut tree = Tree::new();
+        let target = crate::geom::Point::new(10.0, 4.0);
+        tree.apply(
+            &Decl::container(Id::str("root"), NodeKind::Box).child(box_node("child", 10.0, 10.0)),
+        );
+        tree.apply(
+            &Decl::container(Id::str("root"), NodeKind::Box)
+                .animate_offset(target, linear(0.2))
+                .child(box_node("child", 10.0, 10.0)),
+        );
+        tree.fold_presence();
+
+        let root = tree
+            .get(tree.find_by_id(Id::str("root")).expect("root"))
+            .expect("root");
+        let child = tree
+            .get(tree.find_by_id(Id::str("child")).expect("child"))
+            .expect("child");
+        assert_eq!(root.paint.current.translate, crate::geom::Point::ZERO);
+        let owed = crate::geom::Point::new(-target.x, -target.y);
+        assert_eq!(root.paint_shift, owed);
+        assert_eq!(
+            child.paint_shift, owed,
+            "the subtree travels with the node whose translate is still owed"
+        );
     }
 }

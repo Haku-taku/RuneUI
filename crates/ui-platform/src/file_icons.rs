@@ -19,10 +19,10 @@ use std::sync::Arc;
 use ui_core::colour::ContentColour;
 use ui_core::draw::{ImageEntry, ImageSource, Sampling};
 
+use crate::IDLE_WINDOW;
 use crate::files::FileKind;
 use crate::jobs::Waker;
 use crate::keep_alive::KeepAlive;
-use crate::IDLE_WINDOW;
 use crate::pictures::{Limits, Pictures, Produced, State};
 use crate::thumbnails::ThumbnailPicture;
 
@@ -340,10 +340,7 @@ mod tests {
         let (provider, calls) = counting(square);
         let icons = FileIcons::new(provider, waker());
         for path in ["/a.txt", "/b.txt"] {
-            assert!(matches!(
-                icons.get(&request(path)),
-                FileIconState::Loading
-            ));
+            assert!(matches!(icons.get(&request(path)), FileIconState::Loading));
         }
         wait_for(&icons, 2);
         assert_eq!(calls.load(Ordering::Acquire), 2);
@@ -408,19 +405,13 @@ mod tests {
         let (provider, _calls) = counting(square);
         let icons = FileIcons::new(provider, waker());
         let request = request("/a.txt");
-        assert!(matches!(
-            icons.get(&request),
-            FileIconState::Loading
-        ));
+        assert!(matches!(icons.get(&request), FileIconState::Loading));
         wait_for(&icons, 1);
         let FileIconState::Ready(first) = icons.get(&request) else {
             panic!("the first picture is ready");
         };
         icons.clear();
-        assert!(matches!(
-            icons.get(&request),
-            FileIconState::Loading
-        ));
+        assert!(matches!(icons.get(&request), FileIconState::Loading));
         wait_for(&icons, 2);
         let FileIconState::Ready(second) = icons.get(&request) else {
             panic!("the re-made picture is ready");
@@ -478,7 +469,11 @@ mod tests {
         assert_eq!(picture.width, 2);
         assert_eq!(picture.height, 2);
         assert_eq!(&picture.rgba[0..4], &[10, 10, 10, 255], "top-left is base");
-        assert_eq!(&picture.rgba[8..12], &[10, 10, 10, 255], "top-right is base");
+        assert_eq!(
+            &picture.rgba[8..12],
+            &[10, 10, 10, 255],
+            "top-right is base"
+        );
         // Half-covered red over the grey: each channel is the coverage-weighted mix.
         let corner = &picture.rgba[12..16];
         assert_eq!(corner[0], 105, "red, blended");

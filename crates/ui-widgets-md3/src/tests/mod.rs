@@ -86,7 +86,7 @@ fn region_rect(tree: &Tree, id: Id) -> (f32, f32, f32, f32) {
 /// Build one toggle with a fresh store, so the first call lands at the target value.
 fn toggle_decl(
     style: &dyn ui_widgets::StyleKit,
-    env: &std::sync::Arc<ui_style::Env>,
+    env: &std::sync::Arc<ui_core::Env>,
     hot: bool,
 ) -> Decl {
     let id = Id::str("t");
@@ -105,8 +105,8 @@ fn toggle_decl(
     cx.with_cx(|inner| control.decl(inner))
 }
 
-fn md3_scope(outline_width: f32) -> std::sync::Arc<ui_style::Env> {
-    ui_style::Env::with(
+fn md3_scope(outline_width: f32) -> std::sync::Arc<ui_core::Env> {
+    ui_core::Env::with(
         None,
         Md3Options {
             outline_width,

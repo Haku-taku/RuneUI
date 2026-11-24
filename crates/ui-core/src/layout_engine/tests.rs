@@ -3,6 +3,7 @@
 mod layout {
     use crate::layout::LayoutEngine;
     use crate::layout_engine::*;
+    use crate::tree::Tree;
 
     /// A stack overlays its children: same origin, parent sized by the largest layer.
     #[test]
@@ -786,18 +787,18 @@ mod layout {
         let node = tree
             .get(tree.find_by_id(Id::str("label")).unwrap())
             .unwrap();
-        let layout = node.inline.as_ref().unwrap();
+        let layout = node.inline().unwrap();
         let line = &layout.lines[0];
         let origin = layout.line_origin(
             0,
             node.rect.origin,
             node.rect.size.h,
-            node.wrap_width,
+            node.wrap_width(),
             crate::LineEdges::default(),
             crate::TextAlign::End,
         );
         assert_eq!(
-            node.wrap_width, 100.0,
+            node.wrap_width(), 100.0,
             "the unbreakable line is measured in the box it occupies"
         );
         assert_eq!(
@@ -838,6 +839,8 @@ mod layout {
                 selection: None,
                 composing: None,
                 nowrap: false,
+                inline: None,
+                wrap_width: crate::content::WrapWidth::Exact(f32::INFINITY),
             },
             size_class: crate::layout::SizeClass {
                 width: crate::layout::AxisSize::hug(0.0, max_width),
@@ -906,7 +909,7 @@ mod layout {
     }
 
     use crate::id::Id;
-    use crate::tree::Decl;
+    use crate::tree::{Decl, NodeData, NodeKind};
 
     fn box_node(id: &'static str, w: f32, h: f32) -> Decl {
         Decl {
@@ -918,6 +921,8 @@ mod layout {
             ink_margin: Insets::ZERO,
             box_model: Default::default(),
             offset: crate::geom::Point::new(0.0, 0.0),
+            paint: crate::tree::PaintDecl::NONE,
+            transitions: crate::tree::PaintTransitions::NONE,
             cursor: None,
             sense: crate::Sense::NONE,
             disabled: false,
@@ -961,6 +966,8 @@ mod layout {
                 selection: None,
                 composing: None,
                 nowrap: false,
+                inline: None,
+                wrap_width: crate::content::WrapWidth::Exact(f32::INFINITY),
             },
             size_class: SizeClass {
                 width: crate::layout::AxisSize::hug(0.0, 0.0),
@@ -971,6 +978,8 @@ mod layout {
             ink_margin: Insets::ZERO,
             box_model: Default::default(),
             offset: crate::geom::Point::new(0.0, 0.0),
+            paint: crate::tree::PaintDecl::NONE,
+            transitions: crate::tree::PaintTransitions::NONE,
             cursor: None,
             sense: crate::Sense::NONE,
             disabled: false,
@@ -1922,8 +1931,7 @@ mod layout {
 
         let node = tree.get(tree.find_by_id(Id::str("para")).unwrap()).unwrap();
         let layout = node
-            .inline
-            .as_ref()
+            .inline()
             .expect("a measured text leaf has lines");
         assert_eq!(layout.lines.len(), 1, "the box fits beside the text");
         let atom = &layout.lines[0].atoms[0];
@@ -1962,13 +1970,13 @@ mod layout {
         solve_holder(&mut tree, 200.0, 200.0);
 
         let node = tree.get(tree.find_by_id(Id::str("para")).unwrap()).unwrap();
-        let layout = node.inline.clone().unwrap();
+        let layout = node.inline().cloned().unwrap();
         let atom = layout.lines[0].atoms[0];
         let line = layout.line_origin(
             0,
             node.rect.origin,
             node.rect.size.h,
-            node.wrap_width,
+            node.wrap_width(),
             crate::LineEdges::default(),
             crate::TextAlign::Start,
         );
@@ -2008,7 +2016,7 @@ mod layout {
         solve_holder(&mut tree, 200.0, 200.0);
 
         let node = tree.get(tree.find_by_id(Id::str("para")).unwrap()).unwrap();
-        let layout = node.inline.as_ref().unwrap();
+        let layout = node.inline().unwrap();
         let atom = &layout.lines[0].atoms[0];
         assert_eq!(
             layout.lines[0].height, 26.0,
@@ -2039,7 +2047,7 @@ mod layout {
         solve_holder(&mut tree, 200.0, 200.0);
 
         let node = tree.get(tree.find_by_id(Id::str("para")).unwrap()).unwrap();
-        let layout = node.inline.as_ref().unwrap();
+        let layout = node.inline().unwrap();
         let line = &layout.lines[0];
         let atom = &line.atoms[0];
         assert_eq!(
@@ -2073,7 +2081,7 @@ mod layout {
         solve_holder(&mut tree, 200.0, 200.0);
 
         let node = tree.get(tree.find_by_id(Id::str("para")).unwrap()).unwrap();
-        let layout = node.inline.as_ref().unwrap();
+        let layout = node.inline().unwrap();
         assert_eq!(
             layout.lines.len(),
             3,
@@ -2173,8 +2181,8 @@ mod layout {
         let first = tree
             .get(tree.find_by_id(Id::str("para")).unwrap())
             .unwrap()
-            .inline
-            .clone()
+            .inline()
+            .cloned()
             .unwrap();
         assert_eq!(
             first.lines.len(),
@@ -2185,7 +2193,7 @@ mod layout {
         tree.apply(&root(60.0));
         solve_holder(&mut tree, 200.0, 200.0);
         let node = tree.get(tree.find_by_id(Id::str("para")).unwrap()).unwrap();
-        let second = node.inline.as_ref().unwrap();
+        let second = node.inline().unwrap();
         assert_eq!(
             second.lines.len(),
             3,

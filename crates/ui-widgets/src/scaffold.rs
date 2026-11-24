@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use ui_core::Id;
-use ui_style::Env;
+use ui_core::Env;
 
 use crate::widget::Widget;
 

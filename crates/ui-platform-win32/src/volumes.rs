@@ -62,10 +62,8 @@ impl VolumeMounter for Win32Volumes {
             }
             let drive = format!("{}:\\", letter as char);
             let wide: Vec<u16> = drive.encode_utf16().chain(std::iter::once(0)).collect();
-            if unsafe {
-                SetVolumeMountPointW(PCWSTR(wide.as_ptr()), PCWSTR(volume.as_ptr()))
-            }
-            .is_ok()
+            if unsafe { SetVolumeMountPointW(PCWSTR(wide.as_ptr()), PCWSTR(volume.as_ptr())) }
+                .is_ok()
             {
                 return Ok(PathBuf::from(drive));
             }

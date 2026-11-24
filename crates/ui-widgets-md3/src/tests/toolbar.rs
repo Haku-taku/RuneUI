@@ -27,7 +27,7 @@ fn dot(id: Id, ink: Color) -> Decl {
 fn build(store: &mut AnimStore, theme: ToolbarTheme, medium: bool) -> Decl {
     let mut core = ui_core::cx::Cx::new(store, 0, 600, 64, 0.0, 0.0, 1.0, None);
     core.route(Routing::default());
-    let mut cx = ui_widgets::Cx::new(&mut core, ui_style::Env::root());
+    let mut cx = ui_widgets::Cx::new(&mut core, ui_core::Env::root());
     let actions = [ToolbarAction::new(
         Id::str("toolbar/member"),
         ui_widgets::IconSource::Custom(dot),

@@ -689,6 +689,30 @@ impl SurfaceHandle for Presenter {
         self.finished()
     }
 
+    fn request_close(&mut self) {
+        self.win.request_close();
+    }
+
+    fn set_min_size(&mut self, size: Option<(u32, u32)>) {
+        self.win.set_min_size(size);
+    }
+
+    fn set_title(&mut self, title: &str) {
+        self.win.set_title(title);
+    }
+
+    fn set_pointer_override(&mut self, pointer: Option<Point>) {
+        self.set_pointer(pointer);
+    }
+
+    fn set_supersample(&mut self, factor: u32) {
+        Presenter::set_supersample(self, factor);
+    }
+
+    fn dump_frame(&mut self, path: &std::path::Path) -> Result<(), String> {
+        self.dump_frame_ppm(path)
+    }
+
     fn take_copies(&mut self, engine: &mut Engine) -> Vec<ClipboardCopy> {
         let mut copies = Vec::new();
         for command in engine.take_clipboard_commands() {
@@ -1070,10 +1094,7 @@ impl SurfaceHandle for PopupPresenter {
             self.win
                 .set_client_size(size)
                 .map_err(|error| error.to_string())?;
-            self.spec.role = SurfaceRole::Dialog {
-                size,
-                modal: false,
-            };
+            self.spec.role = SurfaceRole::Dialog { size, modal: false };
             return Ok(());
         }
         self.win
@@ -1163,6 +1184,10 @@ impl<A: App> HostSession<A> for Session<A> {
         Session::scale(self)
     }
 
+    fn reduced_motion(&self) -> Option<bool> {
+        client_area_animations()
+    }
+
     fn request_close(&mut self) {
         self.presenter.window_mut().request_close();
     }
@@ -1239,6 +1264,27 @@ fn process_cpu_seconds() -> Option<f64> {
     }
     // A FILETIME counts 100 ns intervals.
     Some((ticks(kernel) + ticks(user)) as f64 / 1e7)
+}
+
+/// The "Show animations in Windows" preference, inverted to the motion reading.
+pub(crate) fn client_area_animations() -> Option<bool> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    use windows::core::BOOL;
+
+    let mut enabled = BOOL(1);
+    // SAFETY: the out-parameter is a live local `BOOL` and `fwinini` is ignored for a GET.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut enabled as *mut _ as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .ok()
+    .map(|()| !enabled.as_bool())
 }
 
 /// The frame work that stays on the loop's thread, as the engine's scene target.

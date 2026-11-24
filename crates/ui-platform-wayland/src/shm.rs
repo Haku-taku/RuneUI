@@ -77,15 +77,38 @@ impl ShmBuffer {
         self.busy.get()
     }
 
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.map
+    }
+
     /// Bytes for `wl_buffer` to interpret, as ARGB8888 (little-endian BGRA).
     pub fn bytes(&self) -> &[u8] {
         &self.map
     }
 
-    /// Copy premultiplied BGRA rows from `src` into the mapping.
+    /// Copy BGRA bytes into the mapping.
+    ///
+    /// Padding after each row stays untouched: a padded buffer is a capture's, and those
+    /// bytes are written through a separate view.
     pub fn copy_from(&mut self, src: &[u8]) {
-        let n = self.map.len().min(src.len());
-        self.map[..n].copy_from_slice(&src[..n]);
+        let row = (self.width as usize).saturating_mul(4);
+        if self.stride as usize == row {
+            let n = self.map.len().min(src.len());
+            self.map[..n].copy_from_slice(&src[..n]);
+            return;
+        }
+        let height = self.height as usize;
+        for y in 0..height {
+            let src_start = y * row;
+            let dst_start = y * self.stride as usize;
+            let Some(src_row) = src.get(src_start..src_start + row) else {
+                break;
+            };
+            let Some(dst_row) = self.map.get_mut(dst_start..dst_start + row) else {
+                break;
+            };
+            dst_row.copy_from_slice(src_row);
+        }
     }
 
     pub fn format() -> Format {

@@ -183,6 +183,57 @@ pub struct Reverse {
     pub easing: Easing,
 }
 
+/// How the app asks motion to run: the system's reduced-motion setting plus a
+/// duration scale the app chooses.
+///
+/// It is a context property. `AnimStore` applies it once to every spec it
+/// drives, so a leg declared in a control, on a declaration, or by CSS all
+/// land the same way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MotionPreference {
+    /// The system asks for less movement; every leg lands immediately.
+    pub reduce: bool,
+    /// Multiplier on each duration and delay. `1.0` keeps the declared values.
+    pub duration_scale: f32,
+}
+
+impl Default for MotionPreference {
+    fn default() -> Self {
+        Self {
+            reduce: false,
+            duration_scale: 1.0,
+        }
+    }
+}
+
+impl MotionPreference {
+    pub const fn new(reduce: bool, duration_scale: f32) -> Self {
+        Self {
+            reduce,
+            duration_scale,
+        }
+    }
+
+    /// The spec this preference actually drives.
+    pub fn spec(self, spec: AnimSpec) -> AnimSpec {
+        let scale = if self.duration_scale > 0.0 && !self.reduce {
+            self.duration_scale
+        } else {
+            0.0
+        };
+        let down = spec.down.map(|down| Reverse {
+            duration: down.duration * scale,
+            easing: down.easing,
+        });
+        AnimSpec {
+            duration: spec.duration * scale,
+            delay: spec.delay * scale,
+            down,
+            ..spec
+        }
+    }
+}
+
 impl AnimSpec {
     pub const fn new(duration: f32, easing: Easing) -> Self {
         Self {
@@ -541,6 +592,8 @@ pub struct AnimStore {
     springs: FastMap<Id, SpringEntry>,
     /// When each time-driven id was first seen, so a loop can start at phase zero.
     births: FastMap<Id, f64>,
+    /// Applied to every spec this store drives, wherever the spec was declared.
+    motion: MotionPreference,
 }
 
 impl AnimStore {
@@ -548,10 +601,24 @@ impl AnimStore {
         Self::default()
     }
 
+    /// Install the frame's motion preference; every leg the store drives reads it.
+    pub fn set_motion(&mut self, motion: MotionPreference) {
+        self.motion = motion;
+    }
+
+    pub fn motion(&self) -> MotionPreference {
+        self.motion
+    }
+
     /// Drive the value at `id` toward `target`; returns what to draw this frame.
     ///
     /// First call settles at `target`: a value never animated has nowhere to travel from.
     pub fn animate(&mut self, id: Id, target: f32, spec: AnimSpec, now: f64) -> f32 {
+        let spec = self.motion.spec(spec);
+        self.animate_gated(id, target, spec, now)
+    }
+
+    fn animate_gated(&mut self, id: Id, target: f32, spec: AnimSpec, now: f64) -> f32 {
         let Some(entry) = self.entries.get_mut(&id) else {
             self.entries.insert(
                 id,
@@ -639,6 +706,7 @@ impl AnimStore {
         let Some(last) = stops.get(n.wrapping_sub(1)) else {
             return self.animate(id, 0.0, spec, now);
         };
+        let spec = self.motion.spec(spec);
         let target = last.value;
         let mut buf = [Stop::new(0.0, target, Easing::Linear); MAX_STOPS];
         buf[..n].copy_from_slice(&stops[..n]);
@@ -681,6 +749,17 @@ impl AnimStore {
     ///
     /// The control resolves the colour its state calls for; the engine carries the blend.
     pub fn animate_colour(
+        &mut self,
+        id: Id,
+        target: crate::geom::Color,
+        spec: AnimSpec,
+        now: f64,
+    ) -> crate::geom::Color {
+        let spec = self.motion.spec(spec);
+        self.animate_colour_gated(id, target, spec, now)
+    }
+
+    fn animate_colour_gated(
         &mut self,
         id: Id,
         target: crate::geom::Color,
@@ -757,6 +836,7 @@ impl AnimStore {
     /// Unlike [`animate`](Self::animate) the first call has somewhere to come from, which is
     /// what an entering node needs: CSS calls the same idea `@starting-style`.
     pub fn travel(&mut self, id: Id, from: f32, target: f32, spec: AnimSpec, now: f64) -> f32 {
+        let spec = self.motion.spec(spec);
         if let std::collections::hash_map::Entry::Vacant(slot) = self.entries.entry(id) {
             slot.insert(Entry {
                 from: [from; 4],
@@ -769,7 +849,32 @@ impl AnimStore {
                 previous_target: None,
             });
         }
-        self.animate(id, target, spec, now)
+        self.animate_gated(id, target, spec, now)
+    }
+
+    /// A colour version of [`travel`](Self::travel), for a channel that knows its start.
+    pub fn travel_colour(
+        &mut self,
+        id: Id,
+        from: crate::geom::Color,
+        target: crate::geom::Color,
+        spec: AnimSpec,
+        now: f64,
+    ) -> crate::geom::Color {
+        let spec = self.motion.spec(spec);
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.entries.entry(id) {
+            slot.insert(Entry {
+                from: [from.r, from.g, from.b, from.a],
+                to: [target.r, target.g, target.b, target.a],
+                lanes: 4,
+                committed_at: now,
+                spec,
+                stops: [Stop::new(0.0, 0.0, Easing::Linear); MAX_STOPS],
+                stop_count: 0,
+                previous_target: None,
+            });
+        }
+        self.animate_colour_gated(id, target, spec, now)
     }
 
     /// Drop the instance at `id`, so a node that reappears travels from its start again.

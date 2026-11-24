@@ -4,8 +4,8 @@
 //! provider sets, and the loop forces a frame so the picker can read the directory again.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::jobs::Waker;
 
@@ -71,10 +71,7 @@ impl Watches {
                 _guard: guard,
             }),
             Err(error) => {
-                log::warn!(
-                    "ui-platform: cannot watch {}: {error}",
-                    path.display()
-                );
+                log::warn!("ui-platform: cannot watch {}: {error}", path.display());
                 None
             }
         }

@@ -44,31 +44,24 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_CROSS,
-    IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
-    IsWindow, KillTimer,
+    GetWindowLongPtrW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO,
+    IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsWindow, KillTimer,
     LoadCursorW, MA_ACTIVATE, MA_NOACTIVATE, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE,
     MsgWaitForMultipleObjectsEx, PM_NOREMOVE, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
-    RegisterClassExW, SM_CXMINTRACK, SM_CYMINTRACK, SW_SHOW, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOZORDER, SetCursor, SetCursorPos, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED,
-    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE,
-    WM_ERASEBKGND, WM_EXITSIZEMOVE,
-    WM_GETMINMAXINFO,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
-    WM_KEYDOWN, WM_KEYUP,
+    RegisterClassExW, SM_CXMINTRACK, SM_CYMINTRACK, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOZORDER, SetCursor, SetCursorPos, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
     WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
     WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST,
-    WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_WINDOWPOSCHANGED,
-    WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_TIMER, WM_APP,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
-    WS_SYSMENU,
+    WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WINDOWPOSCHANGED,
+    WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
 };
 use windows::core::PCWSTR;
 
@@ -245,10 +238,7 @@ impl Win32Window {
 
     /// A panel's window: framed and owned like a dialog, but with no sizing border, because
     /// its size is its content's and the user must not drag it away from that.
-    pub fn new_panel_dialog(
-        parent: &Win32Window,
-        spec: SurfaceSpec,
-    ) -> Result<Self, WindowError> {
+    pub fn new_panel_dialog(parent: &Win32Window, spec: SurfaceSpec) -> Result<Self, WindowError> {
         Self::open_dialog(parent, spec, WS_CAPTION | WS_SYSMENU)
     }
 
@@ -413,7 +403,10 @@ impl Win32Window {
             }
         };
         let owner = owner.map(|(owner, popup)| {
-            owner.popups.borrow_mut().push(OwnedPopup { hwnd, spec: popup });
+            owner
+                .popups
+                .borrow_mut()
+                .push(OwnedPopup { hwnd, spec: popup });
             owner
         });
         // A layer's pixels are a second window: owned, so it stays above and dies with this
@@ -563,7 +556,7 @@ impl Win32Window {
             bottom: size.1.max(1) as i32,
         };
         unsafe { AdjustWindowRectExForDpi(&mut frame, style, false, ex_style, dpi) }
-        .map_err(|error| WindowError::Win32(format!("AdjustWindowRectExForDpi: {error}")))?;
+            .map_err(|error| WindowError::Win32(format!("AdjustWindowRectExForDpi: {error}")))?;
         unsafe {
             SetWindowPos(
                 self.hwnd,
@@ -650,6 +643,20 @@ impl Win32Window {
     /// Close the window the way its title-bar button does, for scripted exit tests.
     pub fn request_close(&mut self) {
         self.state.borrow_mut().close_requested = true;
+    }
+
+    /// Change the smallest client area a user may size the window to; `None` restores the
+    /// system's own floor.
+    pub fn set_min_size(&mut self, size: Option<(u32, u32)>) {
+        self.state.borrow_mut().min_size = size;
+        // A live drag reads the state on its next move; otherwise the next resize does.
+    }
+
+    /// Rename the window without touching the surface spec it was opened with.
+    pub fn set_title(&mut self, title: &str) {
+        let wide = wide(title);
+        // A refused title leaves the old one, which is still the app's own name.
+        let _ = unsafe { SetWindowTextW(self.hwnd, PCWSTR(wide.as_ptr())) };
     }
 
     /// Take every message waiting for this thread; true when there was one.
@@ -764,7 +771,12 @@ impl Win32Window {
             }
             let millis = bounded_millis(Some(deadline - now));
             let result = unsafe {
-                MsgWaitForMultipleObjectsEx(Some(&[handle]), millis, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+                MsgWaitForMultipleObjectsEx(
+                    Some(&[handle]),
+                    millis,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                )
             };
             if result == WAIT_OBJECT_0 {
                 // The wait consumed the auto-reset object: the frame is finished.
@@ -940,10 +952,7 @@ impl Win32Window {
         let Some(content) = crate::clipboard::read_paste(Some(self.hwnd)) else {
             return false;
         };
-        self.state
-            .borrow_mut()
-            .events
-            .push(Event::Paste(content));
+        self.state.borrow_mut().events.push(Event::Paste(content));
         true
     }
 }
@@ -1018,10 +1027,8 @@ fn opening_dialog(
         right: (size.0 as f32 * scale).round().max(1.0) as i32,
         bottom: (size.1 as f32 * scale).round().max(1.0) as i32,
     };
-    unsafe {
-        AdjustWindowRectExForDpi(&mut frame, style, false, WS_EX_NOREDIRECTIONBITMAP, dpi)
-    }
-    .map_err(|error| WindowError::Win32(format!("AdjustWindowRectExForDpi: {error}")))?;
+    unsafe { AdjustWindowRectExForDpi(&mut frame, style, false, WS_EX_NOREDIRECTIONBITMAP, dpi) }
+        .map_err(|error| WindowError::Win32(format!("AdjustWindowRectExForDpi: {error}")))?;
     let width = frame.right - frame.left;
     let height = frame.bottom - frame.top;
     let mut bounds = RECT::default();
@@ -1420,7 +1427,10 @@ unsafe fn handle(
             let declared = state.borrow().min_size?;
             let (width, height) = tracked_minimum(hwnd, Some(declared));
             let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
-            info.ptMinTrackSize = POINT { x: width, y: height };
+            info.ptMinTrackSize = POINT {
+                x: width,
+                y: height,
+            };
             // Answering keeps `DefWindowProcW` from writing the system minimum back over it.
             Some(LRESULT(0))
         }
@@ -1524,9 +1534,9 @@ unsafe fn handle(
                 Some(KeyboardMode::None) => MA_NOACTIVATE,
                 // Windows has no focus-follows-pointer contract, so `FollowPointer` is the
                 // same rule as `OnDemand`: a click on a consumed area focuses the surface.
-                Some(KeyboardMode::Exclusive | KeyboardMode::OnDemand | KeyboardMode::FollowPointer) => {
-                    MA_ACTIVATE
-                }
+                Some(
+                    KeyboardMode::Exclusive | KeyboardMode::OnDemand | KeyboardMode::FollowPointer,
+                ) => MA_ACTIVATE,
             };
             Some(LRESULT(command as isize))
         }
@@ -1618,10 +1628,7 @@ unsafe fn handle(
                 // Positive is a notch away from the user, which scrolls content up.
                 Point::new(0.0, -notches * input::WHEEL_NOTCH)
             };
-            state
-                .borrow_mut()
-                .events
-                .push(Event::Scroll { pos, delta });
+            state.borrow_mut().events.push(Event::Scroll { pos, delta });
             Some(LRESULT(0))
         }
         WM_CAPTURECHANGED => {
@@ -1641,7 +1648,11 @@ unsafe fn handle(
                 let gained = HWND(lparam.0 as *mut core::ffi::c_void);
                 let kept = gained.is_invalid()
                     || gained == hwnd
-                    || window.popups.borrow().iter().any(|owned| owned.hwnd == gained);
+                    || window
+                        .popups
+                        .borrow()
+                        .iter()
+                        .any(|owned| owned.hwnd == gained);
                 if !kept {
                     window.close_requested = true;
                 }
@@ -1902,14 +1913,7 @@ fn key(state: &RefCell<WindowState>, vk: u16, down: bool) {
 fn sizing_edge(edge: u32) -> bool {
     matches!(
         edge,
-        HTLEFT
-            | HTRIGHT
-            | HTTOP
-            | HTBOTTOM
-            | HTTOPLEFT
-            | HTTOPRIGHT
-            | HTBOTTOMLEFT
-            | HTBOTTOMRIGHT
+        HTLEFT | HTRIGHT | HTTOP | HTBOTTOM | HTTOPLEFT | HTTOPRIGHT | HTBOTTOMLEFT | HTBOTTOMRIGHT
     )
 }
 
@@ -2000,9 +2004,7 @@ fn sizing_step(state: &RefCell<WindowState>, hwnd: HWND, at: POINT) -> bool {
 /// End the drag where it stands; true when one was running.
 fn end_sizing(state: &RefCell<WindowState>) -> bool {
     let running = state.borrow_mut().sizing.take().is_some();
-    if running
-        && let Err(error) = unsafe { ReleaseCapture() }
-    {
+    if running && let Err(error) = unsafe { ReleaseCapture() } {
         // Losing the capture to another window already ended the drag.
         log::warn!("win32: a sizing drag could not release the mouse: {error}");
     }
@@ -2075,7 +2077,10 @@ fn shape(hwnd: HWND, areas: &[Rect], scale: f32) {
     }
     for area in areas {
         let from = |value: f32, round: fn(f32) -> f32| round(value * scale) as i32;
-        let (left, top) = (from(area.origin.x, f32::floor), from(area.origin.y, f32::floor));
+        let (left, top) = (
+            from(area.origin.x, f32::floor),
+            from(area.origin.y, f32::floor),
+        );
         let right = from(area.origin.x + area.size.w, f32::ceil).max(left + 1);
         let bottom = from(area.origin.y + area.size.h, f32::ceil).max(top + 1);
         let piece = unsafe { CreateRectRgn(left, top, right, bottom) };

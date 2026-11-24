@@ -2,7 +2,7 @@
 //! to its own footprint, so it unfolds from that edge.
 
 use ui_core::anim::AnimSpec;
-use ui_core::layout::{Anchor, Len, LenInsets, Side};
+use ui_core::layout::{Anchor, Clip, Len, LenInsets, Overflow, Side};
 use ui_core::{Decl, Id, NodeKind};
 use ui_style::motion::WINUI_SPLINE;
 use ui_widgets::Cx;
@@ -43,10 +43,13 @@ impl PopupMotion {
     }
 }
 
-/// The window an animated surface sits in: an overlay is masked to its own box, so this
-/// final rect is what clips — and reveals — the panel travelling inside it.
+/// The window an animated surface sits in: it is the rect the surface will land on, so it
+/// is also the clip — the part still travelling toward the trigger is cut at that edge.
 pub fn popup_window(id: Id) -> Decl {
-    Decl::container(id, NodeKind::Box)
+    Decl::container(id, NodeKind::Box).clip(Clip {
+        x: Overflow::Hidden,
+        y: Overflow::Hidden,
+    })
 }
 
 /// Drive the entrance of the panel sitting in `window`; ask once per frame, before building it.

@@ -102,10 +102,18 @@ mod tests {
         let bounds = (100.0, 50.0);
 
         let landed = cursor.step(Some(Point::new(10.0, 10.0)), (1.0, -3.0), bounds);
-        assert_eq!(landed, Some(Point::new(11.0, 7.0)), "a step from where it was");
+        assert_eq!(
+            landed,
+            Some(Point::new(11.0, 7.0)),
+            "a step from where it was"
+        );
 
         let corner = cursor.step(Some(Point::new(0.0, 0.0)), (-5.0, -5.0), bounds);
-        assert_eq!(corner, Some(Point::new(0.0, 0.0)), "nothing outside the surface");
+        assert_eq!(
+            corner,
+            Some(Point::new(0.0, 0.0)),
+            "nothing outside the surface"
+        );
 
         let far = cursor.step(Some(Point::new(99.0, 49.0)), (50.0, 50.0), bounds);
         assert_eq!(

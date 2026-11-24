@@ -58,7 +58,7 @@ impl App for WidgetApp {
                 hovered_path: info.hovered_path().to_vec(),
                 ..ui_core::cx::Routing::default()
             });
-            let cx = ui_widgets::Cx::new(&mut core, ui_style::Env::root());
+            let cx = ui_widgets::Cx::new(&mut core, ui_core::Env::root());
             let pack = &self.pack;
             let button = Button::new(Id::str("faded"), "gpu group opacity");
             let list = List {
@@ -136,6 +136,8 @@ fn hand_written() -> Decl {
                 selection: None,
                 composing: None,
                 nowrap: false,
+                inline: None,
+                wrap_width: ui_core::content::WrapWidth::Exact(f32::INFINITY),
             },
             size_class: SizeClass {
                 width: AxisSize::hug(0.0, f32::INFINITY),
@@ -146,6 +148,8 @@ fn hand_written() -> Decl {
             ink_margin: Insets::ZERO,
             box_model: Default::default(),
             offset: Point::new(0.0, 0.0),
+            paint: ui_core::tree::PaintDecl::NONE,
+            transitions: ui_core::tree::PaintTransitions::NONE,
             cursor: None,
             sense: ui_core::Sense::NONE,
             disabled: false,

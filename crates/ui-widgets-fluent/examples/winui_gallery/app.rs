@@ -4,9 +4,9 @@ use ui_core::change::Change;
 use ui_core::geom::{Color, Insets};
 use ui_core::layout::{AxisSize, Grow, SizeClass};
 use ui_core::{Decl, Id, NodeKind, Sense};
-use ui_platform::view::App;
+use ui_host::{App, AppCtx, Root, WindowCtx, WindowId};
 use ui_platform::{Container, Element};
-use ui_style::{Env, StyleScope};
+use ui_style::StyleScope;
 use ui_widgets::Cx;
 use ui_widgets_fluent::{
     CheckState, FluentKit, InfoBarParams, InfoBarSeverity, NavigationItem, NavigationViewParams,
@@ -269,8 +269,8 @@ impl WinUiGallery {
 }
 
 impl App for WinUiGallery {
-    fn view(&mut self, info: &mut ui_core::cx::Cx<'_>) -> Box<dyn Element> {
-        let env = Env::with_scope(
+    fn view(&mut self, _window: &mut WindowCtx, info: &mut ui_core::cx::Cx<'_>) -> Root {
+        let env = ui_style::with_scope(
             None,
             StyleScope {
                 appearance: ui_design::Appearance::Dark,
@@ -354,10 +354,16 @@ impl App for WinUiGallery {
         if self.dialog_open {
             root = root.child(pages::dialog(self, &mut cx));
         }
-        Box::new(root)
+        Root::Element(Box::new(root))
     }
 
-    fn changed(&mut self, id: Id, change: Change) -> bool {
+    fn changed(
+        &mut self,
+        _window: WindowId,
+        id: Id,
+        change: Change,
+        _ctx: &mut AppCtx,
+    ) -> bool {
         if let Change::Selected(Some(target)) = change
             && let Some(row) = NAV.iter().find(|row| match row {
                 NavRow::Page(page) => page.nav_id() == target,

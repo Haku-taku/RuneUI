@@ -1,0 +1,17 @@
+[package]
+name = "ui-css-macro"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Compile-time CSS front end: `css!` and `css_file!` over ui-css's parser."
+
+[lib]
+proc-macro = true
+path = "src/css_macro.rs"
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = "2"
+ui-css = { path = "../ui-css" }

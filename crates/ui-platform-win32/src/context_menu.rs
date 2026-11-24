@@ -327,7 +327,9 @@ fn run(worker: Arc<Worker>) {
     // Entered once and kept: `build` enters again for each menu and releases that count on
     // the way out, so the handlers stay loaded for as long as this thread lives.
     let _apartment = Apartment::enter();
-    worker.thread.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+    worker
+        .thread
+        .store(unsafe { GetCurrentThreadId() }, Ordering::Release);
     loop {
         // The queue comes first: that is what makes a submit before the thread's start safe.
         let job = lock(&worker.queue).pop_front();
@@ -406,7 +408,14 @@ fn wake(owner: HWND) {
     if unsafe { IsWindow(Some(owner)) }.as_bool() {
         // A message that only wakes the pump carries no event, and the loop would sleep
         // again without reading what the job left; this one also owes a frame.
-        let _ = unsafe { PostMessageW(Some(owner), crate::window::WAKE_MESSAGE, WPARAM(0), LPARAM(0)) };
+        let _ = unsafe {
+            PostMessageW(
+                Some(owner),
+                crate::window::WAKE_MESSAGE,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        };
     }
 }
 

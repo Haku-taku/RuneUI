@@ -60,14 +60,16 @@ pub(crate) fn connect() -> Result<
         EventQueue<WindowState>,
         Capabilities,
         GlobalList,
+        crate::seat::SharedSeat,
     ),
     WindowError,
 > {
     let conn = Connection::connect_to_env().map_err(|e| WindowError::Connect(e.to_string()))?;
     let (globals, queue) = registry_queue_init::<WindowState>(&conn)
         .map_err(|e| WindowError::Connect(e.to_string()))?;
-    let caps = bind(&globals, &queue.handle())?;
-    Ok((conn, queue, caps, globals))
+    let seat = crate::seat::SharedSeat::default();
+    let caps = bind(&globals, &queue.handle(), &seat)?;
+    Ok((conn, queue, caps, globals, seat))
 }
 
 /// Bind this client's globals into a queue on an existing registry.
@@ -77,6 +79,7 @@ pub(crate) fn connect() -> Result<
 pub(crate) fn bind(
     globals: &GlobalList,
     qh: &QueueHandle<WindowState>,
+    seat: &crate::seat::SharedSeat,
 ) -> Result<Capabilities, WindowError> {
     // Hard requirements: without these there is no window at all.
     let compositor = globals
@@ -92,7 +95,7 @@ pub(crate) fn bind(
     let dialog: Option<XdgWmDialogV1> = globals.bind(qh, 1..=1, ()).ok();
     let layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1> =
         globals.bind(qh, 1..=4, ()).ok();
-    let seat: Option<wl_seat::WlSeat> = globals.bind(qh, 1..=9, ()).ok();
+    let seat: Option<wl_seat::WlSeat> = seat.seat(globals, qh);
     let data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager> =
         globals.bind(qh, 1..=3, ()).ok();
     // Named shapes only; absent means the pointer keeps its default appearance.

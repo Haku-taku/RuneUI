@@ -1,0 +1,22 @@
+.button {
+    background-color: var(--accent);
+    border-radius: 6px;
+    padding: 8px 12px;
+    transition: background-color 100ms linear, opacity 200ms ease-out;
+}
+
+.button.primary:hover {
+    background-color: #2f6f4f;
+    opacity: 0.9;
+}
+
+#composer > .button:focus-visible {
+    border-radius: 4px;
+    cursor: pointer;
+}
+
+@media (prefers-color-scheme: dark) and (min-width: 600px) {
+    .button {
+        background-color: #101820;
+    }
+}

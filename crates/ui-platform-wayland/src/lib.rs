@@ -20,10 +20,12 @@ pub mod link;
 pub(crate) mod listing;
 #[cfg(feature = "global-hotkeys")]
 pub mod portal_hotkeys;
+pub(crate) mod seat;
 pub mod session;
 pub mod shm;
 pub mod theme;
 pub mod thumbnails;
+pub(crate) mod tray;
 pub(crate) mod watch;
 pub(crate) mod wheel;
 pub mod window;

@@ -82,6 +82,8 @@ mod contracts {
             ink_margin: Insets::ZERO,
             box_model: Default::default(),
             offset: ui_core::geom::Point::new(0.0, 0.0),
+            paint: ui_core::tree::PaintDecl::NONE,
+            transitions: ui_core::tree::PaintTransitions::NONE,
             cursor: None,
             // The bar is the demo's one interactive, keyboard-reachable node.
             sense: ui_core::Sense::HOVER
@@ -128,6 +130,8 @@ mod contracts {
                     ink_margin: Insets::ZERO,
                     box_model: Default::default(),
                     offset: ui_core::geom::Point::new(0.0, 0.0),
+                    paint: ui_core::tree::PaintDecl::NONE,
+                    transitions: ui_core::tree::PaintTransitions::NONE,
                     cursor: None,
                     // The extra box is Tab-reachable, like the bar.
                     sense: ui_core::Sense::HOVER
@@ -599,6 +603,8 @@ mod contracts {
                 selection: None,
                 composing: None,
                 nowrap: false,
+                inline: None,
+                wrap_width: ui_core::content::WrapWidth::Exact(f32::INFINITY),
             },
             size_class: SizeClass {
                 width: AxisSize::hug(0.0, 600.0),
@@ -612,6 +618,8 @@ mod contracts {
                 ..ui_core::layout::BoxModel::default()
             },
             offset: ui_core::geom::Point::new(0.0, 0.0),
+            paint: ui_core::tree::PaintDecl::NONE,
+            transitions: ui_core::tree::PaintTransitions::NONE,
             cursor: None,
             sense: ui_core::Sense::SELECT,
             disabled: false,
@@ -1263,6 +1271,8 @@ mod contracts {
                 selection: None,
                 composing: None,
                 nowrap: false,
+                inline: None,
+                wrap_width: ui_core::content::WrapWidth::Exact(f32::INFINITY),
             };
             crate::from_decl(
                 Decl::container(Id::str("field"), ui_core::NodeKind::Row)
@@ -1388,6 +1398,8 @@ mod contracts {
             selection: None,
             composing: None,
             nowrap: false,
+            inline: None,
+            wrap_width: ui_core::content::WrapWidth::Exact(f32::INFINITY),
         };
         node
     }
@@ -2495,7 +2507,11 @@ mod contracts {
             .filter(|(owner, _)| *owner == panel)
             .map(|(_, rect)| *rect)
             .collect();
-        assert_eq!(painted.len(), 1, "the panel's background, once: {painted:?}");
+        assert_eq!(
+            painted.len(),
+            1,
+            "the panel's background, once: {painted:?}"
+        );
         let background = painted.remove(0);
         assert_eq!(
             (background.origin.x, background.origin.y),
@@ -2566,6 +2582,48 @@ mod contracts {
     }
 
     #[test]
+    fn a_live_entrance_owes_frames_after_the_event_flag_is_spent() {
+        // The host sleeps on `frame_due()`. A menu's entrance is the only demand left once
+        // the press's `dispatched` flag is taken: without this, the panel shows its first
+        // step until unrelated input wakes the loop.
+        let (mut lp, mut target) = menu_sink();
+        lp.set_panel_surfaces(true);
+        lp.frame(&mut target, None);
+        assert!(lp.open_menu_at(
+            Id::str("row"),
+            ui_core::geom::Point::new(20.0, 20.0),
+            vec![ui_core::menu::MenuItem::new(Id::str("copy"), "Copy")],
+        ));
+        lp.frame(&mut target, None);
+        let panel = lp
+            .platform_panels()
+            .first()
+            .expect("the menu is a platform panel")
+            .node;
+        lp.set_panel_presentation(panel, true);
+
+        assert!(
+            lp.take_dispatched(),
+            "the build that declared the panel asked for its surface"
+        );
+        assert!(
+            lp.is_animating(),
+            "the panel is still entering after that build"
+        );
+        assert!(
+            lp.frame_due(),
+            "the entrance owes the next frame even without a new event"
+        );
+        let wake = lp.next_wake().expect("the entrance names a deadline");
+        assert!(
+            wake <= std::time::Duration::from_millis(200),
+            "the next frame is due by the end of the 167 ms entrance, got {wake:?}"
+        );
+        lp.frame_with_dt(&mut target, None, 0.2);
+        assert!(!lp.is_animating(), "the entrance has landed");
+    }
+
+    #[test]
     fn a_menu_opened_after_an_idle_gap_starts_its_entrance_at_the_click() {
         // The entrance's zero used the last frame's stamp. No frame is built while the user
         // sits idle, so after a pause the 167 ms entrance was already over before the first
@@ -2581,11 +2639,7 @@ mod contracts {
         let button = ui_core::PointerButton::Secondary;
         lp.dispatch(ui_core::Event::PointerPressed { pos: at, button });
         lp.dispatch(ui_core::Event::PointerReleased { pos: at, button });
-        let centre = lp
-            .menu
-            .as_ref()
-            .expect("the press opened a menu")
-            .at;
+        let centre = lp.menu.as_ref().expect("the press opened a menu").at;
         let (x, y) = ((centre.x + 10.0) as u32, (centre.y + 10.0) as u32);
 
         lp.frame_with_dt(&mut target, None, 0.0);
@@ -3216,7 +3270,11 @@ mod contracts {
         });
         lp.frame(&mut target, Some(outside));
 
-        assert_eq!(lp.app_mut().closed, [owner], "the owner hears the dismissal");
+        assert_eq!(
+            lp.app_mut().closed,
+            [owner],
+            "the owner hears the dismissal"
+        );
         assert!(lp.app_mut().picked.is_empty(), "no row was picked");
         assert!(lp.menu.is_none(), "the menu is closed");
     }
@@ -3336,7 +3394,10 @@ mod contracts {
             [Id::str("nested")],
             "the flyout's row runs the command it stands for"
         );
-        assert!(lp.app_mut().closed.is_empty(), "the click is not a dismissal");
+        assert!(
+            lp.app_mut().closed.is_empty(),
+            "the click is not a dismissal"
+        );
         assert!(lp.menu.is_none(), "the pick closes the menu");
     }
 
@@ -3452,6 +3513,74 @@ mod contracts {
         );
     }
 
+    /// A caret takes text it can insert, and nothing else: a file list is the app's.
+    ///
+    /// The caret used to clear the target, so a paste made with a field open anywhere on the
+    /// page was dropped whole — the file list had no editor to land in.
+    #[test]
+    fn a_caret_open_elsewhere_does_not_swallow_a_file_paste() {
+        struct CaretAndFiles {
+            text: String,
+            pastes: Vec<(Id, ui_core::clipboard::ClipboardContent)>,
+        }
+
+        impl App for CaretAndFiles {
+            fn view(&mut self, _cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn crate::Element> {
+                crate::from_decl(
+                    Decl::container(Id::str("field"), NodeKind::Row)
+                        .size(SizeClass::fixed(200.0, 40.0))
+                        .sense(ui_core::Sense::CLICK | ui_core::Sense::FOCUSABLE)
+                        .text_input(self.text.clone()),
+                )
+            }
+
+            fn changed(&mut self, id: Id, change: ui_core::change::Change) -> bool {
+                match change {
+                    ui_core::change::Change::Text(next) => self.text = next,
+                    ui_core::change::Change::Paste(content) => self.pastes.push((id, content)),
+                    _ => {}
+                }
+                true
+            }
+        }
+
+        let mut target = OffscreenTarget::new(300, 200);
+        let mut lp = AppLoop::new(CaretAndFiles {
+            text: String::new(),
+            pastes: Vec::new(),
+        });
+        lp.frame(&mut target, None);
+        let pos = ui_core::geom::Point::new(20.0, 20.0);
+        let button = ui_core::PointerButton::Primary;
+        lp.dispatch(ui_core::Event::PointerPressed { pos, button });
+        lp.dispatch(ui_core::Event::PointerReleased { pos, button });
+        assert_eq!(lp.editing.map(|(owner, _)| owner), Some(Id::str("field")));
+
+        assert!(press_ctrl(
+            &mut lp,
+            'v',
+            ui_core::Modifiers {
+                ctrl: true,
+                ..ui_core::Modifiers::default()
+            },
+        ));
+        let files = ui_core::clipboard::ClipboardContent::Files {
+            paths: vec![std::path::PathBuf::from("/tmp/a.txt")],
+            effect: ui_core::DropEffect::Copy,
+        };
+        assert!(lp.dispatch(ui_core::Event::Paste(files.clone())));
+        assert_eq!(
+            lp.app_mut().pastes,
+            [(Id::str("field"), files)],
+            "the payload reached the app even with a caret open"
+        );
+        assert_eq!(
+            lp.app_mut().text,
+            "",
+            "and nothing was inserted into the field"
+        );
+    }
+
     /// An app whose node declares no menu and opens its own from the press point.
     #[derive(Default)]
     struct RequestedMenu {
@@ -3534,7 +3663,10 @@ mod contracts {
             lp.menu.is_some(),
             "Cx::open_menu shows the rows the app built"
         );
-        assert_eq!(lp.menu.as_ref().map(|menu| menu.owner), Some(Id::str("row")));
+        assert_eq!(
+            lp.menu.as_ref().map(|menu| menu.owner),
+            Some(Id::str("row"))
+        );
 
         lp.dispatch(ui_core::Event::KeyPressed {
             key: ui_core::Key::Down,
@@ -3747,10 +3879,7 @@ mod contracts {
                     Decl::container(Id::str("source"), NodeKind::Column)
                         .size(ui_core::layout::SizeClass::fixed(60.0, 60.0))
                         .sense(ui_core::Sense::HOVER)
-                        .drag_data(ui_core::DragData::bytes(
-                            "text/plain",
-                            b"hello".to_vec(),
-                        )),
+                        .drag_data(ui_core::DragData::bytes("text/plain", b"hello".to_vec())),
                 )
                 .child(
                     Decl::container(Id::str("zone"), NodeKind::Column)
@@ -3792,10 +3921,14 @@ mod contracts {
         });
         lp.frame(&mut target, None);
         drag_across(&mut lp, ui_core::geom::Point::new(50.0, 80.0));
-        let entered = lp.app_mut().seen.iter().find_map(|(id, change)| match change {
-            ui_core::change::Change::DragEntered { types } => Some((*id, types.clone())),
-            _ => None,
-        });
+        let entered = lp
+            .app_mut()
+            .seen
+            .iter()
+            .find_map(|(id, change)| match change {
+                ui_core::change::Change::DragEntered { types } => Some((*id, types.clone())),
+                _ => None,
+            });
         assert_eq!(
             entered,
             Some((Id::str("zone"), vec!["text/plain".to_string()])),
@@ -3807,10 +3940,14 @@ mod contracts {
             pos: at,
             button: ui_core::PointerButton::Primary,
         });
-        let dropped = lp.app_mut().seen.iter().find_map(|(id, change)| match change {
-            ui_core::change::Change::DroppedOn(data) => Some((*id, data.clone())),
-            _ => None,
-        });
+        let dropped = lp
+            .app_mut()
+            .seen
+            .iter()
+            .find_map(|(id, change)| match change {
+                ui_core::change::Change::DroppedOn(data) => Some((*id, data.clone())),
+                _ => None,
+            });
         assert_eq!(
             dropped.as_ref().map(|(id, _)| *id),
             Some(Id::str("zone")),
@@ -3865,11 +4002,10 @@ mod contracts {
             button: ui_core::PointerButton::Primary,
         });
         assert!(
-            !lp.app_mut()
-                .seen
-                .iter()
-                .any(|(_, change)| matches!(change, ui_core::change::Change::DragEntered { .. }
-                    | ui_core::change::Change::DroppedOn(_))),
+            !lp.app_mut().seen.iter().any(|(_, change)| matches!(
+                change,
+                ui_core::change::Change::DragEntered { .. } | ui_core::change::Change::DroppedOn(_)
+            )),
             "no highlight, no payload: {:?}",
             lp.app_mut()
                 .seen
@@ -3878,8 +4014,14 @@ mod contracts {
                 .collect::<Vec<_>>()
         );
         assert!(
-            lp.app_mut().seen.iter().any(|(id, change)| *id == Id::str("source")
-                && matches!(change, ui_core::change::Change::Dropped { target: None, .. })),
+            lp.app_mut()
+                .seen
+                .iter()
+                .any(|(id, change)| *id == Id::str("source")
+                    && matches!(
+                        change,
+                        ui_core::change::Change::Dropped { target: None, .. }
+                    )),
             "the source hears that its payload landed nowhere"
         );
     }
@@ -4327,12 +4469,15 @@ mod contracts {
         for _ in 0..5 {
             lp.frame(&mut target, None);
         }
-        assert_eq!(
-            lp.images.len(),
-            2,
-            "the run's picture and this frame's, not five frames' worth"
+        assert!(lp.images.entry(3).is_some(), "the run's picture stays");
+        assert!(
+            lp.images.entry(14).is_some(),
+            "the frame that just built keeps its picture"
         );
-        assert!(lp.images.contains_key(&3), "the run's picture stays");
+        assert!(
+            lp.images.entry(10).is_none(),
+            "an earlier frame's picture goes with it, not five frames' worth"
+        );
     }
 
     /// An app whose picture is a canvas: two columns, and a version the app owns.
@@ -4500,6 +4645,8 @@ mod contracts {
                 selection: None,
                 composing: None,
                 nowrap: false,
+                inline: None,
+                wrap_width: ui_core::content::WrapWidth::Exact(f32::INFINITY),
             };
             label.size_class = SizeClass::fixed(120.0, 20.0);
             let decl = Decl::container(Id::str("root"), ui_core::NodeKind::Column).child(label);
@@ -4850,6 +4997,76 @@ mod contracts {
         );
     }
 
+    /// A panel that slides in, with a row inside it: the row is what a menu's text sits in.
+    struct SlidingPanel {
+        shown: bool,
+    }
+
+    impl App for SlidingPanel {
+        fn view(&mut self, _cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn crate::Element> {
+            Box::new(
+                crate::Container::new(Id::str("host"), NodeKind::Stack).child_if(
+                    self.shown,
+                    || {
+                        Box::new(
+                            crate::Container::new(Id::str("panel"), NodeKind::Column)
+                                .size(SizeClass::fixed(100.0, 80.0))
+                                .background(Color::from_rgba8(220, 60, 60, 255), Corners::ZERO)
+                                .enter(ui_core::tree::Presence::slide(
+                                    ui_core::AnimSpec::new(1.0, ui_core::Easing::Linear),
+                                    1.0,
+                                    ui_core::geom::Point::new(0.0, 40.0),
+                                ))
+                                .child(Box::new(
+                                    crate::Container::new(Id::str("row"), NodeKind::Row)
+                                        .size(SizeClass::fixed(100.0, 20.0)),
+                                )),
+                        )
+                    },
+                ),
+            )
+        }
+    }
+
+    #[test]
+    fn an_entering_panel_carries_the_rows_inside_it() {
+        // Presence is declared on the panel and painted on its subtree. Without the fold the
+        // panel's own background travels while the rows stay at their laid-out place, which
+        // reads as a menu whose text has already arrived before the panel slides under it.
+        let mut target = OffscreenTarget::new(200, 200);
+        let mut lp = AppLoop::new(SlidingPanel { shown: false });
+        lp.frame_with_dt(&mut target, None, 0.0);
+        lp.app_mut().shown = true;
+        lp.frame_with_dt(&mut target, None, 0.0);
+
+        let row_origin = |lp: &AppLoop<SlidingPanel>| {
+            let row = lp.tree.find_by_id(Id::str("row")).expect("the row");
+            let node = lp.tree.get(row).expect("the row");
+            (node.rect.origin, node.visual_rect().origin)
+        };
+        let (laid_out, painted) = row_origin(&lp);
+        assert_eq!(
+            painted.y - laid_out.y,
+            40.0,
+            "the row starts where the panel's declared offset puts it"
+        );
+
+        lp.frame_with_dt(&mut target, None, 0.5);
+        let (_, halfway) = row_origin(&lp);
+        assert_eq!(
+            halfway.y - laid_out.y,
+            20.0,
+            "half way through the leg the row is half way home"
+        );
+
+        lp.frame_with_dt(&mut target, None, 0.6);
+        let (_, landed) = row_origin(&lp);
+        assert_eq!(
+            landed.y, laid_out.y,
+            "and it lands on the box layout gave it"
+        );
+    }
+
     #[test]
     fn an_entering_node_scales_about_its_centre_and_hits_where_it_is_painted() {
         // A declared scale wraps the node about its own centre, so the box it will land on
@@ -5003,6 +5220,211 @@ mod contracts {
             "and the 300 ms scale is still on its way, got {}",
             card.presence_scale
         );
+    }
+
+    /// A page whose one box follows a target opacity.
+    struct Fading {
+        target: f32,
+    }
+
+    impl App for Fading {
+        fn view(&mut self, _: &mut ui_core::cx::Cx<'_>) -> Box<dyn crate::Element> {
+            Box::new(
+                crate::Container::new(Id::str("card"), NodeKind::Box)
+                    .size(SizeClass::fixed(40.0, 40.0))
+                    .map(|decl| {
+                        decl.opacity(self.target).transition(
+                            ui_core::PaintProperty::Opacity,
+                            ui_core::AnimSpec::new(0.2, ui_core::Easing::Linear),
+                        )
+                    }),
+            )
+        }
+    }
+
+    #[test]
+    fn a_paint_transition_retargets_from_the_onscreen_value_and_settles() {
+        let mut target = OffscreenTarget::new(120, 120);
+        let mut lp = AppLoop::new(Fading { target: 1.0 });
+        lp.frame_with_dt(&mut target, None, 0.0);
+        let card_id = Id::str("card");
+
+        lp.app_mut().target = 0.0;
+        lp.frame_with_dt(&mut target, None, 0.0);
+        lp.frame_with_dt(&mut target, None, 0.1);
+        let card = lp
+            .tree
+            .get(lp.tree.find_by_id(card_id).expect("card"))
+            .expect("card");
+        let halfway = card.paint.current.opacity;
+        assert!(
+            halfway > 0.0 && halfway < 1.0,
+            "the property is still travelling, got {halfway}"
+        );
+        assert_eq!(
+            card.rect.size,
+            ui_core::geom::Size::new(40.0, 40.0),
+            "a paint property never changes layout"
+        );
+
+        lp.app_mut().target = 1.0;
+        lp.frame_with_dt(&mut target, None, 0.0);
+        let card = lp
+            .tree
+            .get(lp.tree.find_by_id(card_id).expect("card"))
+            .expect("card");
+        assert!(
+            (card.paint.current.opacity - halfway).abs() < 1e-3,
+            "a retarget continues from the value on screen, got {} after {halfway}",
+            card.paint.current.opacity
+        );
+
+        lp.frame_with_dt(&mut target, None, 0.25);
+        let card = lp
+            .tree
+            .get(lp.tree.find_by_id(card_id).expect("card"))
+            .expect("card");
+        assert_eq!(card.paint.current.opacity, 1.0);
+        assert!(
+            !card.paint.active(),
+            "a settled property stops asking for frames"
+        );
+    }
+
+    /// A page whose box slides visually, with a child inside it.
+    struct Sliding {
+        shift: ui_core::geom::Point,
+    }
+
+    impl App for Sliding {
+        fn view(&mut self, _: &mut ui_core::cx::Cx<'_>) -> Box<dyn crate::Element> {
+            let shift = self.shift;
+            Box::new(
+                crate::Container::new(Id::str("card"), NodeKind::Box)
+                    .size(SizeClass::fixed(40.0, 40.0))
+                    .child_decl(
+                        ui_core::Decl::container(Id::str("inner"), NodeKind::Box)
+                            .size(SizeClass::fixed(10.0, 10.0)),
+                    )
+                    .map(move |decl| {
+                        decl.offset(shift.x, shift.y).transition(
+                            ui_core::PaintProperty::Translate,
+                            ui_core::AnimSpec::new(0.2, ui_core::Easing::Linear),
+                        )
+                    }),
+            )
+        }
+    }
+
+    #[test]
+    fn a_travelling_translate_moves_the_child_without_reflow() {
+        let mut target = OffscreenTarget::new(120, 120);
+        let mut lp = AppLoop::new(Sliding {
+            shift: ui_core::geom::Point::ZERO,
+        });
+        lp.frame_with_dt(&mut target, None, 0.0);
+        let inner_id = Id::str("inner");
+        let inner_start = lp
+            .tree
+            .get(lp.tree.find_by_id(inner_id).expect("inner"))
+            .expect("inner")
+            .rect;
+
+        lp.app_mut().shift = ui_core::geom::Point::new(12.0, 6.0);
+        lp.frame_with_dt(&mut target, None, 0.0);
+        lp.frame_with_dt(&mut target, None, 0.1);
+        let inner = lp
+            .tree
+            .get(lp.tree.find_by_id(inner_id).expect("inner"))
+            .expect("inner");
+        let moved = inner.visual_rect().origin - inner.rect.origin;
+        assert!(
+            moved.x > 0.0 && moved.x < 12.0 && moved.y > 0.0 && moved.y < 6.0,
+            "the subtree moves with the leg, got {moved:?}"
+        );
+        assert_eq!(
+            inner.rect, inner_start,
+            "layout keeps the slot where it was"
+        );
+
+        lp.frame_with_dt(&mut target, None, 0.2);
+        let inner = lp
+            .tree
+            .get(lp.tree.find_by_id(inner_id).expect("inner"))
+            .expect("inner");
+        assert_eq!(
+            inner.visual_rect().origin - inner.rect.origin,
+            ui_core::geom::Point::new(12.0, 6.0),
+            "hit testing and damage read the settled offset"
+        );
+    }
+
+    /// A card whose fill and radii change together on different clocks.
+    struct Repainting {
+        hot: bool,
+    }
+
+    impl App for Repainting {
+        fn view(&mut self, _: &mut ui_core::cx::Cx<'_>) -> Box<dyn crate::Element> {
+            let fill = if self.hot {
+                Color::from_rgba8(0, 0, 255, 255)
+            } else {
+                Color::from_rgba8(255, 0, 0, 255)
+            };
+            let corners = if self.hot {
+                ui_core::Corners::all(8.0)
+            } else {
+                ui_core::Corners::ZERO
+            };
+            Box::new(
+                crate::Container::new(Id::str("card"), NodeKind::Box)
+                    .size(SizeClass::fixed(40.0, 40.0))
+                    .background(fill, corners)
+                    .map(|decl| {
+                        decl.transition(
+                            ui_core::PaintProperty::Fill,
+                            ui_core::AnimSpec::new(0.1, ui_core::Easing::Linear),
+                        )
+                        .transition(
+                            ui_core::PaintProperty::Radius,
+                            ui_core::AnimSpec::new(0.3, ui_core::Easing::Linear),
+                        )
+                    }),
+            )
+        }
+    }
+
+    #[test]
+    fn a_fill_and_a_radius_travel_on_their_own_clocks() {
+        let mut target = OffscreenTarget::new(120, 120);
+        let mut lp = AppLoop::new(Repainting { hot: false });
+        lp.frame_with_dt(&mut target, None, 0.0);
+
+        lp.app_mut().hot = true;
+        lp.frame_with_dt(&mut target, None, 0.0);
+        lp.frame_with_dt(&mut target, None, 0.15);
+        let card = lp
+            .tree
+            .get(lp.tree.find_by_id(Id::str("card")).expect("card"))
+            .expect("card");
+        assert_eq!(
+            card.paint.current.fill,
+            Color::from_rgba8(0, 0, 255, 255),
+            "the 100 ms fill has landed"
+        );
+        assert!(
+            card.paint.current.radius.tl > 0.0 && card.paint.current.radius.tl < 8.0,
+            "the 300 ms radius is still travelling, got {}",
+            card.paint.current.radius.tl
+        );
+
+        lp.frame_with_dt(&mut target, None, 0.2);
+        let card = lp
+            .tree
+            .get(lp.tree.find_by_id(Id::str("card")).expect("card"))
+            .expect("card");
+        assert_eq!(card.paint.current.radius.tl, 8.0);
+        assert!(!card.paint.active());
     }
 
     /// The dialogs' scrim is translucent and its surface scales: MD3's exact shape.
@@ -5543,6 +5965,7 @@ mod contracts {
             button: ui_core::PointerButton::Primary,
         });
         lp.dispatch(ui_core::Event::PointerMoved { pos: moved });
+
         lp.frame(&mut target, Some(moved));
         assert!(*lp.app_mut().dragging.last().unwrap(), "a live drag");
 
@@ -5610,9 +6033,7 @@ mod contracts {
             text: "abc".to_string(),
             seen,
         });
-        lp.clock = FrameClock::scripted(vec![
-            0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8,
-        ]);
+        lp.clock = FrameClock::scripted(vec![0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]);
         let mut target = OffscreenTarget::new(200, 120);
         lp.frame(&mut target, None);
         let at = ui_core::geom::Point::new(20.0, 20.0);
@@ -5636,7 +6057,8 @@ mod contracts {
             lp.frame(&mut target, None);
         }
         assert!(
-            lp.editing.is_some_and(|(_, selection)| selection.caret < start.1.caret),
+            lp.editing
+                .is_some_and(|(_, selection)| selection.caret < start.1.caret),
             "the keys walked the caret, so the cycle was under a moving caret"
         );
         // Seven tenths past the first frame that held the caret: the lit half is over.
@@ -5645,7 +6067,6 @@ mod contracts {
             "a caret that kept moving must still reach its dark half"
         );
     }
-
 
     /// A platform panel is placed against the output the host names: the surface a backend
     /// opens for it stands where the tree put it, so the tree is what constrains it.
@@ -5706,6 +6127,8 @@ mod layer_emission_tests {
             ink_margin: InsetsT::ZERO,
             box_model: Default::default(),
             offset: ui_core::geom::Point::new(0.0, 0.0),
+            paint: ui_core::tree::PaintDecl::NONE,
+            transitions: ui_core::tree::PaintTransitions::NONE,
             cursor: None,
             sense: ui_core::Sense::NONE,
             disabled: false,
@@ -5901,7 +6324,6 @@ mod layer_emission_tests {
             "the ring must sit inside the layer, got {group:?}"
         );
     }
-
 }
 
 mod sense_subscription_tests {
@@ -5955,6 +6377,8 @@ mod sense_subscription_tests {
             ink_margin: Insets::ZERO,
             box_model: Default::default(),
             offset: ui_core::geom::Point::new(x, y),
+            paint: ui_core::tree::PaintDecl::NONE,
+            transitions: ui_core::tree::PaintTransitions::NONE,
             cursor: None,
             sense,
             disabled: false,
@@ -6121,7 +6545,7 @@ mod sense_subscription_tests {
                 ui_core::draw::Op::PopClip => {
                     clips.pop()?;
                 }
-                ui_core::draw::Op::Prim(prim) if prim.kind == PrimKind::Rect => {
+                ui_core::draw::Op::Prim(prim) if prim.kind == ui_core::draw::PrimKind::Rect => {
                     let p = &list.prims.rects[prim.index as usize];
                     let black = p.fill.r == 0.0 && p.fill.g == 0.0 && p.fill.b == 0.0;
                     // The node's own box is white, so anything dark here is the splat.
@@ -7256,9 +7680,8 @@ mod windowed_list_tests {
                 .size(ui_core::layout::SizeClass::fixed(100.0, self.content));
             if first > 0 {
                 column = column.child(
-                    Decl::container(Id::str("above"), NodeKind::Box).size(
-                        ui_core::layout::SizeClass::fixed(100.0, first as f32 * ROW),
-                    ),
+                    Decl::container(Id::str("above"), NodeKind::Box)
+                        .size(ui_core::layout::SizeClass::fixed(100.0, first as f32 * ROW)),
                 );
             }
             for row in first..last {
@@ -7337,7 +7760,11 @@ mod windowed_list_tests {
         lp.app_mut().content = 300.0;
         lp.take_dispatched();
         lp.frame(&mut target, None);
-        assert_eq!(offset(&lp), 200.0, "layout clamps the offset past the new end");
+        assert_eq!(
+            offset(&lp),
+            200.0,
+            "layout clamps the offset past the new end"
+        );
         assert!(
             lp.frame_due(),
             "the frame that shrank the box owes the window that follows it"
@@ -7638,7 +8065,9 @@ mod cursor_command_tests {
     use crate::{Container, OffscreenTarget};
     use ui_core::geom::Point;
     use ui_core::layout::SizeClass;
-    use ui_core::{Event, Id, Key, KeyChord, Modifiers, NodeKind, PointerButton, Sense, ShortcutId};
+    use ui_core::{
+        Event, Id, Key, KeyChord, Modifiers, NodeKind, PointerButton, Sense, ShortcutId,
+    };
 
     /// A `MIDDLE` root with a child that takes the primary button, recording what the
     /// middle button reports.
@@ -7770,7 +8199,10 @@ mod cursor_command_tests {
         let mut target = OffscreenTarget::new(200, 120);
         lp.frame(&mut target, None);
         assert_eq!(lp.take_pointer_steps(), vec![(-2.0, 1.0)]);
-        assert!(lp.take_pointer_steps().is_empty(), "a request is drained once");
+        assert!(
+            lp.take_pointer_steps().is_empty(),
+            "a request is drained once"
+        );
     }
 }
 
@@ -7831,11 +8263,7 @@ mod press_burst_tests {
         }
     }
 
-    fn press(
-        lp: &mut AppLoop<Taps>,
-        button: ui_core::PointerButton,
-        at: Point,
-    ) {
+    fn press(lp: &mut AppLoop<Taps>, button: ui_core::PointerButton, at: Point) {
         lp.dispatch(ui_core::Event::PointerPressed { button, pos: at });
         lp.dispatch(ui_core::Event::PointerReleased { button, pos: at });
     }
@@ -7861,13 +8289,21 @@ mod press_burst_tests {
         lp.frame(&mut target, None);
         press(&mut lp, primary, at);
         lp.frame(&mut target, None);
-        assert_eq!(*clicks.borrow(), [1, 2], "one double-click reads as two presses");
+        assert_eq!(
+            *clicks.borrow(),
+            [1, 2],
+            "one double-click reads as two presses"
+        );
 
         // Past the desktop's half second, the next press is a new single click.
         lp.build_with_dt((200, 200), None, 0.6);
         press(&mut lp, primary, at);
         lp.frame(&mut target, None);
-        assert_eq!(*clicks.borrow(), [1, 2, 1], "a slow second press starts over");
+        assert_eq!(
+            *clicks.borrow(),
+            [1, 2, 1],
+            "a slow second press starts over"
+        );
 
         // The rectangle is what separates a double-click from two clicks in one row.
         press(&mut lp, primary, Point::new(20.0, 32.0));
@@ -7883,6 +8319,318 @@ mod press_burst_tests {
             *secondary.borrow(),
             [1, 2],
             "the secondary button counts its own presses, so a right double-click reads 2"
+        );
+    }
+}
+
+mod template_lane {
+    use crate::app::Root;
+    use crate::present::OffscreenTarget;
+    use crate::view::*;
+    use ui_core::geom::{Corners, Insets};
+    use ui_core::layout::SizeClass;
+    use ui_core::{
+        Color, Signal, SignalStore, TextBlock, TextRun, TextStyle, Weight, div, span, text,
+    };
+
+    const FIRST: Color = Color::from_rgba8(0x20, 0x40, 0x80, 0xff);
+    const SECOND: Color = Color::from_rgba8(0x80, 0x40, 0x20, 0xff);
+
+    /// A page whose one box is coloured by a signal the app owns.
+    struct Page {
+        count: Signal<i32>,
+    }
+
+    impl App for Page {
+        fn view(&mut self, _cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn crate::Element> {
+            unreachable!("the template lane never asks for an element")
+        }
+
+        fn root(&mut self, _cx: &mut ui_core::cx::Cx<'_>) -> Root {
+            let fill = if self.count.get() == 0 { FIRST } else { SECOND };
+            Root::template(
+                div()
+                    .size(SizeClass::fixed(200.0, 100.0))
+                    .background_color(fill),
+            )
+        }
+    }
+
+    /// What a presented scene carried: one fill per rect primitive.
+    #[derive(Default)]
+    struct FillTarget {
+        fills: Vec<Color>,
+        presents: usize,
+    }
+
+    impl crate::present::SceneTarget for FillTarget {
+        fn size(&self) -> (u32, u32) {
+            (200, 120)
+        }
+
+        fn present_scene(
+            &mut self,
+            scene: &ui_core::draw::DrawList,
+            _text: &crate::text_pass::TextPass,
+            _damage: &ui_core::Damage,
+            _canvases: &[crate::present::CanvasFrame],
+        ) -> Result<crate::present::PresentStats, String> {
+            self.fills = scene.prims.rects.iter().map(|prim| prim.fill).collect();
+            self.presents += 1;
+            Ok(crate::present::PresentStats {
+                draw_calls: 1,
+                band: None,
+            })
+        }
+    }
+
+    /// A template window builds, presents its first frame, stays still when nothing moved,
+    /// and asks for a frame when a signal it read is written.
+    #[test]
+    fn a_template_window_redraws_only_when_a_signal_moves() {
+        let signals = SignalStore::shared();
+        let count = Signal::new(&signals, Id::str("count"), || 0i32);
+        let mut lp = AppLoop::new(Page { count });
+        lp.enable_template(std::rc::Rc::clone(&signals));
+        assert!(lp.runs_template(), "the window runs the template lane");
+
+        let mut target = FillTarget::default();
+        let first = lp.frame_scene(&mut target, None).expect("a frame");
+        assert!(first.presented.is_some(), "the first frame shows the page");
+        assert_eq!(target.fills, [FIRST], "the page paints its box");
+
+        let still = lp.frame_scene(&mut target, None).expect("a frame");
+        assert!(
+            still.presented.is_none(),
+            "a second build with nothing changed hands the target nothing"
+        );
+        assert_eq!(target.presents, 1);
+        assert!(!lp.frame_due(), "a still template window owes no frame");
+
+        // A write from outside any event is exactly what a background job does; the lane
+        // must turn it into frame demand even though no input arrived.
+        lp.app_mut().count.set(1);
+        assert!(lp.frame_due(), "a written signal owes a frame");
+        assert!(lp.take_dispatched(), "and the driver's demand flag says so");
+        let moved = lp.frame_scene(&mut target, None).expect("a frame");
+        assert!(moved.presented.is_some(), "the changed page is painted");
+        assert_eq!(
+            target.fills,
+            [SECOND],
+            "the build saw the signal's new value"
+        );
+        assert!(!lp.frame_due(), "the write was answered by that frame");
+    }
+
+    // ---- the first real page through both lanes -------------------------------
+
+    const BG: Color = Color::from_rgba8(0x10, 0x14, 0x18, 0xff);
+    const INK: Color = Color::from_rgba8(0xee, 0xf2, 0xf8, 0xff);
+    const BODY: Color = Color::from_rgba8(0xc8, 0xd0, 0xdc, 0xff);
+    const ACCENT: Color = Color::from_rgba8(0xff, 0xcc, 0x66, 0xff);
+    const RULE: Color = Color::from_rgba8(0x2a, 0x30, 0x38, 0xff);
+    const CARD_A: Color = Color::from_rgba8(0x24, 0x30, 0x40, 0xff);
+    const CARD_B: Color = Color::from_rgba8(0x3a, 0x2a, 0x2e, 0xff);
+    const CARD_C: Color = Color::from_rgba8(0x2f, 0x3a, 0x2a, 0xff);
+    const EDGE_A: Color = Color::from_rgba8(0x40, 0x50, 0x6a, 0xff);
+    const EDGE_B: Color = Color::from_rgba8(0x6a, 0x40, 0x50, 0xff);
+    const EDGE_C: Color = Color::TRANSPARENT;
+
+    fn style(size: f32, bold: bool) -> TextStyle {
+        let mut style = TextStyle::new(size);
+        if bold {
+            style.weight = Weight::BOLD;
+        }
+        style
+    }
+
+    /// One label the old lane declares directly.
+    fn old_label(
+        id: &'static str,
+        runs: Vec<TextRun>,
+        ink: Color,
+        width: f32,
+        height: f32,
+    ) -> Decl {
+        let mut block = TextBlock::plain("", style(14.0, false));
+        block.runs = runs;
+        block.line_gap = 2.0;
+        let mut decl = Decl::container(Id::str(id), NodeKind::Text);
+        decl.data = NodeData::Text {
+            ink,
+            block: std::sync::Arc::new(block),
+            caret: None,
+            selection: None,
+            composing: None,
+            nowrap: false,
+            inline: None,
+            wrap_width: ui_core::content::WrapWidth::Exact(f32::INFINITY),
+        };
+        decl.size_class = SizeClass::fixed(width, height);
+        decl
+    }
+
+    fn old_card(
+        card: &'static str,
+        label: &'static str,
+        fill: Color,
+        edge: Color,
+        word: &'static str,
+    ) -> Decl {
+        Decl::container(Id::str(card), NodeKind::Row)
+            .size(SizeClass::fixed(90.0, 64.0))
+            .background(fill, Corners::all(8.0))
+            .border(edge, 1.0)
+            .padding(Insets::all(8.0))
+            .child(old_label(
+                label,
+                vec![TextRun::new(word, style(15.0, true))],
+                INK,
+                74.0,
+                20.0,
+            ))
+    }
+
+    /// The reference page as the old lane's declaration.
+    fn old_scene() -> Decl {
+        let base = style(14.0, false);
+        Decl::container(Id::str("root"), NodeKind::Column)
+            .size(SizeClass::fixed(340.0, 200.0))
+            .padding(Insets::all(16.0))
+            .gap(12.0)
+            .background(BG, Corners::ZERO)
+            .child(
+                Decl::container(Id::str("cards"), NodeKind::Row)
+                    .gap(10.0)
+                    .child(old_card("alpha", "alpha-text", CARD_A, EDGE_A, "Alpha"))
+                    .child(old_card("beta", "beta-text", CARD_B, EDGE_B, "Beta"))
+                    .child(old_card("gamma", "gamma-text", CARD_C, EDGE_C, "Gamma")),
+            )
+            .child(old_label(
+                "body",
+                vec![
+                    TextRun::new("The quick brown ", base.clone()),
+                    TextRun::new("fox jumps", style(14.0, true)).inked(ACCENT),
+                    TextRun::new(" over.", base),
+                ],
+                BODY,
+                150.0,
+                60.0,
+            ))
+            .child(
+                Decl::container(Id::str("rule"), NodeKind::Column)
+                    .size(SizeClass::fixed(308.0, 1.0))
+                    .background(RULE, Corners::ZERO),
+            )
+    }
+
+    fn new_card(fill: Color, edge: Color, label: &'static str) -> impl ui_core::Template {
+        div()
+            .size(SizeClass::fixed(90.0, 64.0))
+            .background_color(fill)
+            .border_radius(8.0)
+            .border_color(edge)
+            .border_width(1.0)
+            .padding(8.0)
+            .child(
+                text(label)
+                    .font_size(15.0)
+                    .bold()
+                    .color(INK)
+                    .line_gap(2.0)
+                    .size(SizeClass::fixed(74.0, 20.0)),
+            )
+    }
+
+    /// The same page, declared with templates.
+    fn new_scene() -> impl ui_core::Template {
+        div()
+            .size(SizeClass::fixed(340.0, 200.0))
+            .padding(16.0)
+            .gap(12.0)
+            .background_color(BG)
+            .child(
+                div()
+                    .row()
+                    .gap(10.0)
+                    .child(new_card(CARD_A, EDGE_A, "Alpha"))
+                    .child(new_card(CARD_B, EDGE_B, "Beta"))
+                    .child(new_card(CARD_C, EDGE_C, "Gamma")),
+            )
+            .child(
+                text("The quick brown ")
+                    .font_size(14.0)
+                    .color(BODY)
+                    .line_gap(2.0)
+                    .child(span("fox jumps").bold().color(ACCENT))
+                    .child(span(" over."))
+                    .size(SizeClass::fixed(150.0, 60.0)),
+            )
+            .child(
+                div()
+                    .size(SizeClass::fixed(308.0, 1.0))
+                    .background_color(RULE),
+            )
+    }
+
+    struct OldPage;
+
+    impl App for OldPage {
+        fn view(&mut self, _cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn crate::Element> {
+            crate::from_decl(old_scene())
+        }
+    }
+
+    struct NewPage;
+
+    impl App for NewPage {
+        fn view(&mut self, _cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn crate::Element> {
+            unreachable!("the template lane never asks for an element")
+        }
+
+        fn root(&mut self, _cx: &mut ui_core::cx::Cx<'_>) -> Root {
+            Root::template(new_scene())
+        }
+    }
+
+    /// The same page through both lanes rasterizes to the same bytes: the baseline every
+    /// migrated control is compared against.
+    #[test]
+    fn a_real_page_paints_the_same_in_both_lanes() {
+        let mut old_target = OffscreenTarget::new(340, 200);
+        let mut old = AppLoop::with_stack(OldPage, &[]);
+        old.frame(&mut old_target, None);
+
+        let signals = SignalStore::shared();
+        let mut new_target = OffscreenTarget::new(340, 200);
+        let mut new = AppLoop::with_stack(NewPage, &[]);
+        new.enable_template(std::rc::Rc::clone(&signals));
+        new.frame(&mut new_target, None);
+
+        // The comparison means nothing if both lanes drew an empty page: the card's fill
+        // and the paragraph's glyphs prove the reference scene reached the rasterizer.
+        assert_eq!(
+            old_target.pixels.get(30, 40),
+            [0x24, 0x30, 0x40, 0xff],
+            "the first card painted its fill"
+        );
+        let ink = (16..166)
+            .flat_map(|x| (92..152).map(move |y| (x, y)))
+            .filter(|&(x, y)| old_target.pixels.get(x, y)[0] > 0x90)
+            .count();
+        assert!(ink > 10, "the paragraph painted glyphs, not an empty box");
+
+        let old_pixels = old_target.pixels.as_bytes();
+        let new_pixels = new_target.pixels.as_bytes();
+        let first = old_pixels.iter().zip(new_pixels).position(|(a, b)| a != b);
+        let differing = old_pixels
+            .iter()
+            .zip(new_pixels)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(
+            differing, 0,
+            "the template lane must paint the old lane's page byte for byte; first differs at {first:?}"
         );
     }
 }

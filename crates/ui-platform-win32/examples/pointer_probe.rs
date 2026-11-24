@@ -30,6 +30,7 @@ fn windows_main() -> Result<(), String> {
     use ui_platform::window::SurfaceSpec;
     use ui_platform_win32::Win32Window;
     use windows::Win32::Foundation::{POINT, RECT};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::UI::Controls::{
         CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, POINTER_FEEDBACK_DEFAULT,
         POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
@@ -39,7 +40,6 @@ fn windows_main() -> Result<(), String> {
         POINTER_FLAG_INRANGE, POINTER_FLAG_PRIMARY, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
         POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
     };
-    use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowRect, PT_PEN, PT_TOUCH, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
     };
@@ -157,11 +157,13 @@ fn windows_main() -> Result<(), String> {
         };
         ok &= expect(
             &format!("{name}: a tap presses the primary button where it landed"),
-            events.iter().any(|event| matches!(
-                event,
-                Event::PointerPressed { pos, button: PointerButton::Primary }
-                    if (pos.x - wanted.x).abs() < 2.0 && (pos.y - wanted.y).abs() < 2.0
-            )),
+            events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::PointerPressed { pos, button: PointerButton::Primary }
+                        if (pos.x - wanted.x).abs() < 2.0 && (pos.y - wanted.y).abs() < 2.0
+                )
+            }),
         );
         ok &= expect(
             &format!("{name}: a drag moves the pointer"),
@@ -171,13 +173,15 @@ fn windows_main() -> Result<(), String> {
         );
         ok &= expect(
             &format!("{name}: lifting releases the primary button"),
-            events.iter().any(|event| matches!(
-                event,
-                Event::PointerReleased {
-                    button: PointerButton::Primary,
-                    ..
-                }
-            )),
+            events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::PointerReleased {
+                        button: PointerButton::Primary,
+                        ..
+                    }
+                )
+            }),
         );
     }
     if !ok {

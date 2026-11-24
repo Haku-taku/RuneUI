@@ -29,7 +29,7 @@ struct LongList;
 
 impl App for LongList {
     fn view(&mut self, cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn Element> {
-        let widgets = ui_widgets::Cx::new(cx, ui_style::Env::root());
+        let widgets = ui_widgets::Cx::new(cx, ui_core::Env::root());
         let window = RowWindow::of(widgets.core(), LIST, ROWS, 200.0, row_height);
         let mut column = Decl::container(Id::str("virtual-rows"), NodeKind::Column)
             .size(SizeClass::hug(0.0, 0.0));
@@ -114,7 +114,7 @@ struct WindowedList {
 
 impl App for WindowedList {
     fn view(&mut self, cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn Element> {
-        let widgets = ui_widgets::Cx::new(cx, ui_style::Env::root());
+        let widgets = ui_widgets::Cx::new(cx, ui_core::Env::root());
         let list = ui_widgets::List {
             id: LIST,
             width: 300.0,
@@ -212,7 +212,7 @@ struct WrappingList {
 
 impl App for WrappingList {
     fn view(&mut self, cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn Element> {
-        let widgets = ui_widgets::Cx::new(cx, ui_style::Env::root());
+        let widgets = ui_widgets::Cx::new(cx, ui_core::Env::root());
         let list = ui_widgets::List {
             id: LIST,
             width: WRAP_WIDTH,

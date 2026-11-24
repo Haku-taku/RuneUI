@@ -129,9 +129,10 @@ impl FileTypeFilter {
     pub fn matches_mime(&self, mime: &str) -> bool {
         self.mime_types.iter().any(|named| {
             named.eq_ignore_ascii_case(mime)
-                || named
-                    .strip_suffix("/*")
-                    .is_some_and(|kind| mime.split_once('/').is_some_and(|(actual, _)| kind.eq_ignore_ascii_case(actual)))
+                || named.strip_suffix("/*").is_some_and(|kind| {
+                    mime.split_once('/')
+                        .is_some_and(|(actual, _)| kind.eq_ignore_ascii_case(actual))
+                })
         })
     }
 }
@@ -305,11 +306,7 @@ impl ChooserChoice {
         }
     }
 
-    pub fn boolean(
-        id: impl Into<String>,
-        label: impl Into<String>,
-        initial: bool,
-    ) -> Self {
+    pub fn boolean(id: impl Into<String>, label: impl Into<String>, initial: bool) -> Self {
         Self {
             id: id.into(),
             label: label.into(),
@@ -361,7 +358,10 @@ impl ChooserRequest {
     }
 
     pub fn select_folders(start: impl Into<PathBuf>) -> Self {
-        Self::for_mode(ChooserMode::SelectFolders, StartAt::Remembered(start.into()))
+        Self::for_mode(
+            ChooserMode::SelectFolders,
+            StartAt::Remembered(start.into()),
+        )
     }
 
     /// A save that starts at `path`: its folder, and its name when it has one.
@@ -474,9 +474,11 @@ impl ChooserRequest {
 
     /// The filter the dialog opens on, if any.
     pub fn active_filter(&self) -> Option<&FileTypeFilter> {
-        let index = self
-            .default_filter
-            .or(if self.filters.is_empty() { None } else { Some(0) })?;
+        let index = self.default_filter.or(if self.filters.is_empty() {
+            None
+        } else {
+            Some(0)
+        })?;
         self.filters.get(index)
     }
 
@@ -507,7 +509,9 @@ impl ChooserRequest {
         }
         for (index, filter) in self.filters.iter().enumerate() {
             if filter.patterns.is_empty() && filter.mime_types.is_empty() {
-                return Err(format!("filter {index} has neither patterns nor MIME types"));
+                return Err(format!(
+                    "filter {index} has neither patterns nor MIME types"
+                ));
             }
         }
         for choice in &self.choices {
@@ -571,7 +575,10 @@ pub enum ChooserError {
 impl ChooserError {
     /// Whether another provider could still succeed with the same request.
     pub fn offers_fallback(&self) -> bool {
-        matches!(self, ChooserError::Unsupported(_) | ChooserError::Unavailable(_))
+        matches!(
+            self,
+            ChooserError::Unsupported(_) | ChooserError::Unavailable(_)
+        )
     }
 }
 
@@ -782,7 +789,10 @@ mod tests {
         let mut capabilities = native();
         capabilities.modes[ChooserMode::OpenFiles.index()] = false;
         let request = ChooserRequest::open_files("/tmp");
-        assert_eq!(capabilities.missing(&request), Some("opening several files"));
+        assert_eq!(
+            capabilities.missing(&request),
+            Some("opening several files")
+        );
 
         let folder = ChooserRequest::select_folder("/tmp").place(ChooserPlace::new("Home", "/"));
         capabilities.custom_places = false;
@@ -798,10 +808,10 @@ mod tests {
     fn a_filter_is_checked_but_its_mime_hints_are_not() {
         let mut capabilities = native();
         capabilities.filters = false;
-        let request = ChooserRequest::open_file("/tmp").filter(FileTypeFilter::new(
-            "Images",
-            vec!["*.png".into()],
-        ).mime_types(vec!["image/png".into()]));
+        let request = ChooserRequest::open_file("/tmp").filter(
+            FileTypeFilter::new("Images", vec!["*.png".into()])
+                .mime_types(vec!["image/png".into()]),
+        );
         assert_eq!(capabilities.missing(&request), Some("file type filters"));
 
         capabilities.filters = true;
@@ -848,8 +858,8 @@ mod tests {
 
     #[test]
     fn a_mime_filter_names_an_exact_type_or_a_kind() {
-        let kind = FileTypeFilter::new("Images", vec!["*.png".into()])
-            .mime_types(vec!["image/*".into()]);
+        let kind =
+            FileTypeFilter::new("Images", vec!["*.png".into()]).mime_types(vec!["image/*".into()]);
         assert!(kind.matches_mime("image/png"));
         assert!(!kind.matches_mime("text/plain"));
         let exact = FileTypeFilter::new("Text", Vec::new()).mime_types(vec!["text/plain".into()]);

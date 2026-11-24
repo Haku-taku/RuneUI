@@ -79,6 +79,13 @@ pub trait HostSession<A: App>: Sized {
     /// Physical pixels per logical unit.
     fn scale(&self) -> f32;
 
+    /// Whether the system asks for less motion, where the host can answer.
+    ///
+    /// Wayland has no protocol for it; the host says `None` rather than guessing.
+    fn reduced_motion(&self) -> Option<bool> {
+        None
+    }
+
     fn request_close(&mut self);
 
     /// The platform's classic file context menu, when it has one. A desktop with no such

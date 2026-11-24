@@ -21,7 +21,7 @@ fn a_plain_tooltip_is_a_flipped_overlay_of_inverse_roles() {
     let mut store = AnimStore::new();
     let mut core = ui_core::cx::Cx::new(&mut store, 0, 200, 200, 0.0, 0.0, 1.0, None);
     core.route(ui_core::cx::Routing::default());
-    let mut cx = ui_widgets::Cx::new(&mut core, ui_style::Env::root());
+    let mut cx = ui_widgets::Cx::new(&mut core, ui_core::Env::root());
     let decl = cx.with_cx(|cx| tip.decl(cx));
 
     let overlay = decl.placement.overlay.expect("a tooltip is an overlay");
@@ -53,7 +53,7 @@ fn a_rich_tooltip_reads_its_container_and_bands_from_its_own_table() {
     let mut store = AnimStore::new();
     let mut core = ui_core::cx::Cx::new(&mut store, 0, 400, 300, 0.0, 0.0, 1.0, None);
     core.route(ui_core::cx::Routing::default());
-    let mut cx = ui_widgets::Cx::new(&mut core, ui_style::Env::root());
+    let mut cx = ui_widgets::Cx::new(&mut core, ui_core::Env::root());
     let tip = Md3RichToolTip::new_with(
         Md3Options::default(),
         RichToolTipParams::new(Id::str("rich"), "Body copy", anchor)

@@ -16,7 +16,7 @@ use ui_platform::file_icons::{
 use ui_platform::listing::FsDirectoryLister;
 use ui_platform::places::{Device, Place, PlaceKind};
 use ui_platform::search::FsDirectorySearcher;
-use ui_platform::thumbnails::{Thumbnailer, ThumbnailPicture, ThumbnailRequest};
+use ui_platform::thumbnails::{ThumbnailPicture, ThumbnailRequest, Thumbnailer};
 use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, SIZE};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
@@ -27,19 +27,17 @@ use windows::Win32::Storage::FileSystem::{
     FILE_FLAGS_AND_ATTRIBUTES, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
-use windows::Win32::UI::Controls::{ILD_TRANSPARENT, IImageList};
+use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures,
     FOLDERID_Profile, FOLDERID_Public, FOLDERID_Templates, FOLDERID_Videos, FOLDERID_Windows,
-    IShellItemImageFactory, KF_FLAG_DEFAULT, SHCreateItemFromParsingName, SHFILEINFOW,
+    IShellItemImageFactory, KF_FLAG_DEFAULT, SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_FLAGS,
     SHGFI_ICON, SHGFI_LARGEICON, SHGFI_OVERLAYINDEX, SHGFI_SMALLICON, SHGFI_SYSICONINDEX,
-    SHGFI_USEFILEATTRIBUTES, SHGFI_FLAGS, SHGetFileInfoW, SHGetImageList, SHGetKnownFolderPath,
-    SHIL_EXTRALARGE, SHIL_JUMBO, SHIL_LARGE, SHIL_SMALL, SIIGBF, SIIGBF_BIGGERSIZEOK,
-    SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
+    SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHGetImageList, SHGetKnownFolderPath, SHIL_EXTRALARGE,
+    SHIL_JUMBO, SHIL_LARGE, SHIL_SMALL, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GetIconInfo, HICON, ICONINFO,
-};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 use windows::core::{GUID, PCWSTR};
 
 /// Whether an entry is hidden by Windows' rules: a dotfile, or an attribute the shell hides.
@@ -202,18 +200,10 @@ fn shell_image(path: PCWSTR, requested: u32, flags: SIIGBF) -> Option<ThumbnailP
     ensure_apartment();
     // SAFETY: the path is NUL-terminated and outlives the call; the item is a COM object
     // this thread owns for the duration of the request.
-    let factory: IShellItemImageFactory = unsafe { SHCreateItemFromParsingName(path, None) }.ok()?;
+    let factory: IShellItemImageFactory =
+        unsafe { SHCreateItemFromParsingName(path, None) }.ok()?;
     let size = requested.max(1) as i32;
-    let bitmap = unsafe {
-        factory.GetImage(
-            SIZE {
-                cx: size,
-                cy: size,
-            },
-            flags,
-        )
-    }
-    .ok()?;
+    let bitmap = unsafe { factory.GetImage(SIZE { cx: size, cy: size }, flags) }.ok()?;
     // SAFETY: the bitmap is owned by this call; it is deleted below whatever the answer.
     let picture = unsafe { bitmap_picture(bitmap, None) };
     // SAFETY: the shell handed the bitmap over and nothing else will free it.

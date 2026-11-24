@@ -1,0 +1,20 @@
+[package]
+name = "ui-css"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Typed CSS subset: properties, values, computed styles and their lowering onto Decl."
+
+[lib]
+path = "src/css.rs"
+
+[dependencies]
+cssparser = "0.38"
+cssparser-color = "0.6"
+ui-core = { path = "../ui-core" }
+ui-design = { path = "../ui-design" }
+ui-style = { path = "../ui-style" }
+
+[dev-dependencies]
+ui-css-macro = { path = "../ui-css-macro" }

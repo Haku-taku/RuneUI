@@ -365,7 +365,9 @@ fn settle<R: Clone + Eq + Hash>(shared: &Shared<R>, request: &R, produced: Optio
             Answer::Picture(key)
         }
     };
-    queue.answers.insert(R::clone(request), AnswerSlot { answer, tick });
+    queue
+        .answers
+        .insert(R::clone(request), AnswerSlot { answer, tick });
     queue.evict(shared.limits);
 }
 
@@ -512,7 +514,11 @@ mod tests {
             matches!(pictures.get(&1), State::Ready(_)),
             "the claimed cache was dropped"
         );
-        assert_eq!(made.load(Ordering::Acquire), 1, "the picture was made again");
+        assert_eq!(
+            made.load(Ordering::Acquire),
+            1,
+            "the picture was made again"
+        );
 
         // The claim is the whole difference: released, the window applies as before.
         drop(claim);
