@@ -8,6 +8,8 @@ description = "The window backend an app runs on, chosen by the target and named
 
 [dependencies]
 # A window shows text the app did not bundle, so the OS face stack is on everywhere.
+ui-core = { workspace = true }
+ui-i18n = { workspace = true }
 ui-platform = { workspace = true, features = ["system-fonts"] }
 
 # One backend per target, never both: a backend that names another OS's APIs does not compile

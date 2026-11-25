@@ -166,6 +166,17 @@ properties! {
         paint: Some(PaintProperty::Fill),
         invalidates: Paint,
     }
+    Color {
+        field: color,
+        spec: COLOR,
+        name: "color",
+        ty: Color,
+        initial: Color::TRANSPARENT,
+        inherited: true,
+        animatable: false,
+        paint: None,
+        invalidates: Text,
+    }
     BorderRadius {
         field: border_radius,
         spec: BORDER_RADIUS,

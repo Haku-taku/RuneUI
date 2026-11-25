@@ -21,7 +21,7 @@ use crate::layout::{
 use crate::paint::{PaintDecl, PaintProperty, PaintStyle, PaintTransitions};
 use crate::sense::Sense;
 use crate::shortcut::{KeyChord, ShortcutBinding, ShortcutId};
-use crate::state::State;
+use crate::state::ComputedState;
 use crate::template::{Children, ElementId, ElementTree, Template};
 use crate::text::{
     AtomBox, Decoration, Family, FontStyle, GlyphOutline, LineNumbers, Room, TextAlign, TextBlock,
@@ -34,21 +34,35 @@ use crate::tree::{GridItem, ImageFit, ImageSpec, ShadowSpec};
 /// The frame tree holds a declaration with default state; the arena keeps the state. A
 /// container has no content.
 pub struct Element {
+    /// What this element lays out with, after the sheet folded over [`Self::inline_layout`].
     pub(crate) layout: Layout,
+    /// The builder's own layout. The style pass rebuilds from this, so a rule that stops
+    /// matching stops applying instead of leaving its values behind.
+    pub(crate) inline_layout: Layout,
+    /// What this element paints with, after the sheet folded over [`Self::inline_paint`].
     pub(crate) paint: Paint,
+    pub(crate) inline_paint: Paint,
+    /// What this element takes the pointer with, after the sheet, and the builder's own.
+    /// The style pass restores the latter, so a rule that stops applying stops applying.
     pub(crate) interaction: Interaction,
+    pub(crate) inline_interaction: Interaction,
     pub(crate) content: Option<Box<dyn Content>>,
-    pub(crate) state: State,
+    pub(crate) state: ComputedState,
 }
 
 impl Element {
     pub(crate) fn container(flow: Flow) -> Self {
+        let layout = Layout::container(flow);
+        let paint = Paint::default();
         Self {
-            layout: Layout::container(flow),
-            paint: Paint::default(),
+            inline_layout: layout.clone(),
+            layout,
+            inline_paint: paint.clone(),
+            paint,
             interaction: Interaction::default(),
+            inline_interaction: Interaction::default(),
             content: None,
-            state: State::default(),
+            state: ComputedState::default(),
         }
     }
 
@@ -62,6 +76,36 @@ impl Element {
     /// This node's own displacement; layout folds it into the subtree.
     pub(crate) fn declared_offset(&self) -> Point {
         self.layout.offset
+    }
+
+    /// Rebuild the resolved groups from the builder's own, dropping the last pass's sheet.
+    pub(crate) fn reset_to_inline(&mut self) {
+        self.layout = self.inline_layout.clone();
+        self.paint = self.inline_paint.clone();
+        self.interaction = self.inline_interaction.clone();
+    }
+
+    /// Settle the content's ink and metrics from the folded sources over the declaration.
+    ///
+    /// A source that states nothing restores the builder's values, so a declaration that
+    /// stopped applying leaves no ink or metrics behind. Returns whether the measured
+    /// block moved.
+    pub(crate) fn settle_content(
+        &mut self,
+        sheet_ink: Option<Color>,
+        inline: Option<&crate::view::Decl>,
+    ) -> bool {
+        let Some(content) = self.content.as_mut() else {
+            return false;
+        };
+        let Some(paragraph) = content.as_any_mut().downcast_mut::<Paragraph>() else {
+            return false;
+        };
+        paragraph.set_ink(inline.and_then(|decl| decl.ink).or(sheet_ink));
+        paragraph.set_decl(
+            inline.and_then(|decl| decl.font_size),
+            inline.and_then(|decl| decl.font_weight),
+        )
     }
 
     /// The paint values the node settles at.
@@ -301,6 +345,11 @@ impl Div {
             element: Element::container(Flow::Column),
             children: Children::new(),
         }
+    }
+
+    /// The engine representation behind this declaration.
+    pub fn into_element(self) -> Element {
+        self.element
     }
 
     /// Use a key instead of the position for identity among siblings.
@@ -1084,6 +1133,10 @@ mod tests {
         fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
             self
         }
+
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
     }
 
     struct DiscTemplate;
@@ -1164,6 +1217,10 @@ mod tests {
         fn paint(&self, _ctx: &mut crate::content::PaintCtx<'_>) {}
 
         fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
             self
         }
     }

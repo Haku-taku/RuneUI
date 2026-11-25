@@ -82,6 +82,30 @@ impl ComputedStyle {
     }
 }
 
+/// Resolve each prefix of `path` in turn, feeding one prefix's result into the next.
+///
+/// This is what makes an inherited property travel down the element ancestry; an
+/// element lane builds that path from `Env` layers, a template lane from the tree.
+pub fn cascade_path(
+    sheets: &[&StyleSheet],
+    path: &[ElementMeta<'_>],
+    context: &StyleContext,
+    variables: &VariableSet,
+    parent: Option<&ComputedStyle>,
+) -> ComputedStyle {
+    let mut resolved = parent.cloned();
+    for end in 1..=path.len() {
+        resolved = Some(ComputedStyle::cascade(
+            sheets,
+            &path[..end],
+            context,
+            variables,
+            resolved.as_ref(),
+        ));
+    }
+    resolved.unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use ui_core::Color;

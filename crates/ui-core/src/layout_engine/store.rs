@@ -734,10 +734,13 @@ mod tests {
         assert_eq!(node.element.state.paint.target.fill, blue);
         assert_eq!(node.element.state.offsets.local, Point::new(20.0, 0.0));
 
-        assert!(
-            reconciler.advance_paint(&mut anims, 0.0),
-            "the leg has just started, so a later frame still changes the picture"
-        );
+        {
+            let mut cx = Cx::new(&mut anims, 0, 400, 300, 0.0, 0.0, 1.0, None);
+            assert!(
+                reconciler.advance_paint(&mut cx),
+                "the leg has just started, so a later frame still changes the picture"
+            );
+        }
         let node = reconciler.node(card).expect("card");
         assert_eq!(
             node.element.state.visual_rect().origin,
@@ -745,7 +748,10 @@ mod tests {
             "at t=0 the node draws where it was, not at its new declaration"
         );
 
-        reconciler.advance_paint(&mut anims, 0.1);
+        {
+            let mut cx = Cx::new(&mut anims, 0, 400, 300, 0.1, 0.1, 1.0, None);
+            reconciler.advance_paint(&mut cx);
+        }
         let node = reconciler.node(card).expect("card");
         let halfway = node.element.state.paint.current.fill;
         assert!(
@@ -757,10 +763,13 @@ mod tests {
             Point::new(start.x + 10.0, start.y)
         );
 
-        assert!(
-            !reconciler.advance_paint(&mut anims, 0.3),
-            "a settled node asks for no further frame"
-        );
+        {
+            let mut cx = Cx::new(&mut anims, 0, 400, 300, 0.3, 0.3, 1.0, None);
+            assert!(
+                !reconciler.advance_paint(&mut cx),
+                "a settled node asks for no further frame"
+            );
+        }
         let node = reconciler.node(card).expect("card");
         assert_eq!(node.element.state.paint.current.fill, blue);
         assert!(!node.element.state.paint.active());

@@ -98,7 +98,7 @@ pub enum Dep {
     },
     /// Bit patterns, so a value that only moves in the low bits still invalidates.
     Now(u64),
-    /// A signal cell read by a template, with the version it saw.
+    /// Signal cell at `id`, with the version the scope saw; a write marks the scope dirty.
     Signal(Id, u64),
     Size(u32, u32),
     Scale(u32),
@@ -107,6 +107,13 @@ pub enum Dep {
     Pointer(Option<Point>),
     /// A fact the engine cannot replay, so the entry never survives to the next frame.
     Volatile,
+}
+
+impl Dep {
+    /// Signal versions are accounted for by the store's dirty-scope queue.
+    pub(crate) fn is_snapshot(&self) -> bool {
+        !matches!(self, Self::Signal(..))
+    }
 }
 
 /// The stack of dependency frames currently being recorded.
@@ -119,7 +126,8 @@ pub struct Recorder {
     /// Per recording frame: a child was rebuilt rather than reused, so this subtree changed.
     rebuilt_child: Vec<bool>,
     muted: bool,
-    /// Facts read outside every recording frame this frame, so no entry can own them.
+    /// Facts read outside a scope. The template lane uses them to validate the
+    /// app's root function independently of the component it returns.
     unattributed: Vec<Dep>,
     /// Some live element asked for the clock this frame: the loop must keep running.
     time_driven: bool,
@@ -130,7 +138,37 @@ pub struct Recorder {
     modifier_read: bool,
     /// Open template-component scopes, innermost last. A read belongs to the innermost
     /// one; closing it merges its readings into the enclosing component.
-    components: Vec<Vec<Dep>>,
+    components: Vec<ScopeFrame>,
+    /// Signals read by the root function, before any component scope opened.
+    root_signals: Vec<(Id, u64)>,
+}
+
+/// What one template component scope read.
+///
+/// `own` is what the scope's own `declare` asked. `all` also carries what its subtree
+/// read, because an enclosing reuse check must hold the whole subtree. Only `own` can
+/// answer a routing change in place: a component that never asked about hover is not
+/// rebuilt because something below it did.
+pub struct ScopeReads {
+    pub own: Vec<Dep>,
+    pub all: Vec<Dep>,
+}
+
+/// One open component scope: its path and the two readings it accumulates.
+struct ScopeFrame {
+    path: Id,
+    own: Vec<Dep>,
+    all: Vec<Dep>,
+}
+
+impl ScopeFrame {
+    fn new(path: Id) -> Self {
+        Self {
+            path,
+            own: Vec::new(),
+            all: Vec::new(),
+        }
+    }
 }
 
 impl Recorder {
@@ -184,7 +222,8 @@ impl Recorder {
         // Inside a template component the read is attributed to that component, so it
         // must not also land in the frame-wide bag the old cache drains.
         if let Some(top) = self.components.last_mut() {
-            top.push(dep);
+            top.own.push(dep.clone());
+            top.all.push(dep);
             return;
         }
         match self.frames.last_mut() {
@@ -193,43 +232,92 @@ impl Recorder {
         }
     }
 
+    /// The innermost open component scope, if any.
+    pub fn component_scope(&self) -> Option<Id> {
+        self.components.last().map(|scope| scope.path)
+    }
+
     /// Open a template component's dependency scope.
     pub fn begin_component(&mut self) {
-        self.components.push(Vec::new());
+        self.begin_component_at(Id::of(()));
     }
 
-    /// Close the innermost component scope: everything it and its descendants read.
+    /// Open the component dependency scope at `path`.
+    pub fn begin_component_at(&mut self, path: Id) {
+        self.components.push(ScopeFrame::new(path));
+    }
+
+    /// Close the innermost component scope: what it read itself and what its subtree read.
     ///
-    /// The readings stay attributable to the enclosing component, because skipping an
-    /// ancestor skips the descendants too, so their changes must invalidate it.
-    pub fn end_component(&mut self) -> Vec<Dep> {
-        let deps = self.components.pop().unwrap_or_default();
+    /// A scope that can answer a write itself owns its signal reads, so they do not
+    /// invalidate the enclosing component. Routing and other facts still merge: only a
+    /// signal write has a per-scope queue that can reach the scope on its own, so a fact
+    /// the scope cannot replay must reach an ancestor that can.
+    pub fn end_component(&mut self, omit_signals: bool) -> ScopeReads {
+        let mut scope = self
+            .components
+            .pop()
+            .unwrap_or_else(|| ScopeFrame::new(Id::of(())));
         if let Some(parent) = self.components.last_mut() {
-            parent.extend(deps.iter().cloned());
+            parent.all.extend(
+                scope
+                    .all
+                    .iter()
+                    .filter(|dep| !omit_signals || !matches!(dep, Dep::Signal(..)))
+                    .cloned(),
+            );
         }
-        deps
+        if omit_signals {
+            scope.own.retain(|dep| !matches!(dep, Dep::Signal(..)));
+        }
+        ScopeReads {
+            own: scope.own,
+            all: scope.all,
+        }
     }
 
-    /// Attribute readings to the current component without reading them again.
+    /// Attribute a kept subtree's readings to the enclosing component.
     ///
     /// A reused component did not run, but its subtree still depends on what it read.
-    pub fn absorb(&mut self, deps: &[Dep]) {
+    /// The kept node keeps those readings as its own, so only the merged set grows.
+    pub fn absorb(&mut self, deps: &[Dep], omit_signals: bool) {
         if self.muted {
             return;
         }
         if let Some(top) = self.components.last_mut() {
-            top.extend(deps.iter().cloned());
+            top.all.extend(
+                deps.iter()
+                    .filter(|dep| !omit_signals || !matches!(dep, Dep::Signal(..)))
+                    .cloned(),
+            );
         }
     }
 
-    /// Record a signal read under the current component, if there is one.
-    pub fn push_signal(&mut self, id: Id, version: u64) {
+    /// Record a signal read under the current component, or under the frame root when
+    /// no component scope is open.
+    ///
+    /// Component reads can be replayed locally; root-function reads need a full build.
+    pub fn push_signal_dep(&mut self, id: Id, version: u64) {
         if self.muted {
             return;
         }
-        if let Some(top) = self.components.last_mut() {
-            top.push(Dep::Signal(id, version));
+        match self.components.last_mut() {
+            Some(scope) => {
+                scope.own.push(Dep::Signal(id, version));
+                scope.all.push(Dep::Signal(id, version));
+            }
+            None => self.root_signals.push((id, version)),
         }
+    }
+
+    /// 根函数读取独立保存，不能归给它返回的组件。
+    pub fn take_root_signals(&mut self) -> Vec<(Id, u64)> {
+        std::mem::take(&mut self.root_signals)
+    }
+
+    /// 根函数在组件作用域外读取的快照也由根函数独立持有。
+    pub fn take_root_deps(&mut self) -> Vec<Dep> {
+        std::mem::take(&mut self.unattributed)
     }
 
     /// Whether a build in this frame asked for the clock; resets the flag.

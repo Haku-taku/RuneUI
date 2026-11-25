@@ -221,7 +221,7 @@ pub(crate) struct Gallery {
     pub(crate) theme_snap: bool,
     /// The desktop's scheme when the probe's watcher saw it change; consumed once, so a
     /// manual toggle in the probe lane is not overwritten by the next frame.
-    pub(crate) probe_theme: Option<ui_host::ThemePreference>,
+    pub(crate) probe_theme: Option<ui_host::HostThemePreference>,
     pub(crate) probe_reduced: bool,
 }
 
@@ -361,7 +361,7 @@ impl Gallery {
                 .iter()
                 .any(|page| STYLES.iter().any(|(tag, _)| switch_id(*page, tag) == id))
     }
-    pub(crate) fn new(system: Vec<String>, theme: ui_host::ThemePreference) -> Self {
+    pub(crate) fn new(system: Vec<String>, theme: ui_host::HostThemePreference) -> Self {
         // Publish the catalog scope before the first frame builds any page.
         init_locale(&system);
         // `GALLERY_DARK=0|1` seeds the appearance, so a light-theme screenshot needs no click.
@@ -538,7 +538,7 @@ impl Gallery {
     }
 
     /// The probe's watcher saw the desktop scheme change.
-    pub(crate) fn note_system_theme(&mut self, theme: ui_host::ThemePreference) {
+    pub(crate) fn note_system_theme(&mut self, theme: ui_host::HostThemePreference) {
         self.probe_theme = Some(theme);
     }
 
@@ -547,7 +547,7 @@ impl Gallery {
     }
 
     /// Blend toward the appearance the process's theme policy resolves to.
-    fn sync_theme(&mut self, theme: ui_host::ThemePreference) {
+    fn sync_theme(&mut self, theme: ui_host::HostThemePreference) {
         let want = theme.is_dark(false);
         if want != self.dark {
             self.theme_from = Some(self.dark);

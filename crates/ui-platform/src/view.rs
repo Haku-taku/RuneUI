@@ -1481,6 +1481,11 @@ impl<A: App> AppLoop<A> {
         self.template.is_some()
     }
 
+    /// Mutable access to the template lane, for host-installed passes.
+    pub fn template_mut(&mut self) -> Option<&mut crate::template_frame::TemplateFrame> {
+        self.template.as_mut()
+    }
+
     /// Replace the fallback menu's look with the design system's own.
     pub fn set_menu_style(&mut self, style: crate::menu::MenuStyle) {
         self.menu_style = style;

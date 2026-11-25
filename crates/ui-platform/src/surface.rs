@@ -96,10 +96,7 @@ impl SurfaceHost {
         self.images.register(entry);
     }
 
-    /// Take this build's declarations, after `view` returned and before paint.
-    ///
-    /// Canvases are declared first because the image fingerprint hashes their revision;
-    /// pictures come next because the shapes that refer to them draw this frame.
+    /// 安装完整资源快照；template lane 的复用资源由 reconciler 补齐。
     pub fn declare(&mut self, cx: &Cx<'_>) {
         self.canvases.declare(cx.take_canvas_requests());
         for entry in cx.take_image_requests() {

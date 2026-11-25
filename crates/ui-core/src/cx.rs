@@ -13,6 +13,7 @@ use crate::tree::Tree;
 use crate::{AnimSpec, AnimStore};
 
 use std::cell::{Cell, RefCell};
+use std::hash::Hash;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -204,6 +205,9 @@ pub struct Routing {
 pub(crate) struct Reuse {
     pub props: Option<u64>,
     pub deps: Vec<Dep>,
+    /// The retained component instance that can answer its own view.
+    pub instance: Option<crate::template::NodeInstance>,
+    pub env: Option<std::sync::Arc<crate::env::Env>>,
 }
 
 pub struct Cx<'a> {
@@ -289,10 +293,13 @@ pub struct Cx<'a> {
     ///
     /// A content that rasterizes at the drawn size mints a new one when the pin zooms, and
     /// only a build knows the zoom; the engine drains these after the view returns.
-    image_req: Rc<RefCell<Vec<crate::draw::ImageEntry>>>,
+    image_req: Rc<RefCell<Vec<(Id, crate::draw::ImageEntry)>>>,
     /// Canvases the build wants painted: content at its own resolution, kept on the GPU
     /// between frames. Drained with the pictures, after the view returns.
-    canvas_req: Rc<RefCell<Vec<crate::draw::Canvas>>>,
+    canvas_req: Rc<RefCell<Vec<(Id, crate::draw::Canvas)>>>,
+    resource_scopes: Rc<RefCell<crate::collections::FastSet<Id>>>,
+    retained_images: Rc<RefCell<Option<Vec<crate::draw::ImageEntry>>>>,
+    retained_canvases: Rc<RefCell<Option<Vec<crate::draw::Canvas>>>>,
     hovered_path: Vec<Id>,
     /// Declaration paths of the components containing the hovered node, innermost first.
     ///
@@ -329,6 +336,9 @@ pub struct Cx<'a> {
     /// Retained components a build may keep instead of declaring, keyed by declaration
     /// path; installed by the reconciler for the duration of one build.
     reuse: Option<FastMap<Id, Reuse>>,
+
+    /// Declaration paths whose signal subscribers were marked dirty since the last build.
+    dirty_scopes: crate::collections::FastSet<Id>,
     /// The declaration path of the component being built; signal keys derive from it.
     scope: Id,
     /// Entries on the validation stack; a key met twice means the graph has a loop.
@@ -343,6 +353,13 @@ pub struct Cx<'a> {
     math_edit: Option<Rc<RefCell<dyn crate::MathEdit>>>,
     /// The retained tree, for a build that needs last frame's geometry.
     tree: Option<&'a Tree>,
+    /// Context layers installed by providers on the declaration stack.
+    pub(crate) env: Option<std::sync::Arc<crate::env::Env>>,
+    /// The resolver the reconciler calls after a declaration is taken, before inline
+    /// declarations are applied. `ui-core` never interprets a stylesheet itself.
+    style_resolver: Option<crate::style::SharedStyleResolver>,
+    /// The root environment snapshot a style pass inherits when a node has none.
+    style_env: Option<std::sync::Arc<crate::env::Env>>,
 }
 
 impl<'a> Cx<'a> {
@@ -402,6 +419,9 @@ impl<'a> Cx<'a> {
             nudge_req: Rc::new(RefCell::new(Vec::new())),
             image_req: Rc::new(RefCell::new(Vec::new())),
             canvas_req: Rc::new(RefCell::new(Vec::new())),
+            resource_scopes: Rc::new(RefCell::new(crate::collections::FastSet::default())),
+            retained_images: Rc::new(RefCell::new(None)),
+            retained_canvases: Rc::new(RefCell::new(None)),
             hovered_path: Vec::new(),
             hovered_scopes: Vec::new(),
             focused_scopes: Vec::new(),
@@ -420,12 +440,16 @@ impl<'a> Cx<'a> {
             cache: None,
             signals: None,
             reuse: None,
+            dirty_scopes: crate::collections::FastSet::default(),
             scope: crate::template::ROOT_SCOPE,
             visiting: crate::collections::FastSet::default(),
             measure: None,
             math: None,
             math_edit: None,
             tree: None,
+            env: None,
+            style_resolver: None,
+            style_env: None,
         }
     }
 
@@ -525,19 +549,166 @@ impl<'a> Cx<'a> {
         self.signals = Some(store);
     }
 
-    /// Open a component's dependency scope; `Template::build_at` brackets `declare` with it.
-    pub(crate) fn begin_component(&mut self) {
-        self.rec.borrow_mut().begin_component();
+    /// Whether a signal write has queued this component scope for rebuild.
+    pub fn scope_is_dirty(&self, path: Id) -> bool {
+        self.dirty_scopes.contains(&path)
     }
 
-    /// Close the innermost component scope and return everything it read.
-    pub(crate) fn end_component(&mut self) -> Vec<Dep> {
-        self.rec.borrow_mut().end_component()
+    /// Close signal attribution for this build; writes between builds then have no subscriber.
+    pub(crate) fn finish_signals_build(&mut self) {
+        if let Some(store) = self.signals.as_ref() {
+            store.borrow_mut().end_observer(&self.rec);
+        }
+    }
+
+    /// Attribute this build's signal reads to its recorder, even when the same
+    /// context built an earlier frame.
+    pub(crate) fn begin_signals_build(&mut self) {
+        if let Some(store) = self.signals.as_ref() {
+            store.borrow_mut().set_observer(Rc::clone(&self.rec));
+        }
+    }
+
+    /// Install the style pass and the root environment it inherits from.
+    ///
+    /// The resolver is engine-facing: a build never calls it, and the reconciler runs it
+    /// on the retained tree after reconcile. Passing `None` leaves the tree with only the
+    /// inline declarations the view builders wrote.
+    pub fn attach_style_resolver(
+        &mut self,
+        resolver: Option<crate::style::SharedStyleResolver>,
+        env: Option<std::sync::Arc<crate::env::Env>>,
+    ) {
+        self.style_resolver = resolver;
+        self.style_env = env;
+    }
+
+    pub(crate) fn style_resolver(&self) -> Option<&dyn crate::style::StyleResolver> {
+        self.style_resolver.as_deref()
+    }
+
+    pub(crate) fn style_env(&self) -> Option<&std::sync::Arc<crate::env::Env>> {
+        self.style_env.as_ref()
+    }
+
+    /// Run `f` with one inherited context layer, restoring the outer chain afterwards.
+    pub fn with_env<R>(
+        &mut self,
+        env: std::sync::Arc<crate::env::Env>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let outer = self.env.replace(env);
+        let result = f(self);
+        self.env = outer;
+        result
+    }
+
+    /// The host's translation source, when one is installed.
+    pub fn translations(&self) -> Option<&dyn crate::TranslationSource> {
+        self.env
+            .as_deref()?
+            .property::<std::sync::Arc<dyn crate::TranslationSource>>()
+            .map(|source| source.as_ref())
+    }
+
+    /// The innermost inherited property of type `T`, when a provider installed one.
+    pub fn context<T: 'static>(&self) -> Option<&T> {
+        self.env.as_deref()?.property::<T>()
+    }
+
+    /// A provider value in force here, read live in the calling scope's name.
+    ///
+    /// A provider stores the signal the author owns, so this reports the value as it
+    /// stands and records the read: a scope that branched on the preference runs again
+    /// when it is written, while a scope that only resolved roles does not.
+    pub fn preference<T: Clone + 'static>(&self) -> Option<T> {
+        let env = self.env.as_deref()?;
+        if let Some(signal) = env.property::<crate::signal::Signal<T>>() {
+            return Some(signal.get());
+        }
+        env.property::<T>().cloned()
+    }
+
+    /// The theme in force here, recorded as a read of the calling scope.
+    pub fn theme(&self) -> Option<crate::view::ThemePreference> {
+        self.preference()
+    }
+
+    /// The motion preference in force here, recorded as a read of the calling scope.
+    pub fn motion(&self) -> Option<crate::view::MotionPreference> {
+        self.preference()
+    }
+
+    /// The language preference in force here, recorded as a read of the calling scope.
+    pub fn language(&self) -> Option<crate::view::LanguagePreference> {
+        self.preference()
+    }
+
+    /// Open a component's dependency scope; `Template::build_at` brackets `declare` with it.
+    pub(crate) fn begin_component(&mut self) {
+        self.resource_scopes.borrow_mut().insert(self.scope);
+        self.rec.borrow_mut().begin_component_at(self.scope);
+    }
+
+    /// Close the innermost component scope and return what it and its subtree read.
+    pub(crate) fn end_component(&mut self, omit_signals: bool) -> crate::memo::ScopeReads {
+        self.rec.borrow_mut().end_component(omit_signals)
+    }
+
+    /// Keep root-function reads separate from the returned component: only a full
+    /// build can replay the function, even when the component can rebuild itself.
+    pub(crate) fn take_root_signals(&mut self) -> Vec<Dep> {
+        self.rec
+            .borrow_mut()
+            .take_root_signals()
+            .into_iter()
+            .map(|(id, version)| Dep::Signal(id, version))
+            .collect()
+    }
+
+    /// The other facts the root function read before any component scope opened.
+    pub(crate) fn take_root_deps(&mut self) -> Vec<Dep> {
+        self.rec.borrow_mut().take_root_deps()
+    }
+
+    /// Whether this frame's snapshot answers any of these facts differently.
+    ///
+    /// Signals are left to the store's queue; every other fact is re-answered by building
+    /// again, which is how a routing change finds the scopes that read it.
+    pub(crate) fn snapshot_moved(&mut self, deps: &[Dep]) -> bool {
+        let now = self.now;
+        deps.iter()
+            .any(|dep| dep.is_snapshot() && !self.dep_holds(dep, now))
     }
 
     /// Install the retained components this build may keep instead of declaring.
     pub(crate) fn install_reuse(&mut self, reuse: FastMap<Id, Reuse>) {
         self.reuse = Some(reuse);
+    }
+
+    /// Install the dirty declaration paths for this build.
+    pub(crate) fn install_dirty_scopes(&mut self, dirty: crate::collections::FastSet<Id>) {
+        self.dirty_scopes = dirty;
+    }
+
+    /// Access the build's signal store, for the reconciler's dirty queue.
+    pub(crate) fn signals(&self) -> Option<&SharedSignals> {
+        self.signals.as_ref()
+    }
+
+    /// Mark a cell whose writes only re-resolve styles below the provider that installs it.
+    pub(crate) fn register_style_source<T: 'static>(&self, signal: &Signal<T>) {
+        if let Some(store) = self.signals.as_ref() {
+            store.borrow_mut().register_style_source(signal.id());
+        }
+    }
+
+    /// The retained component instance at `path`, for a template that can answer its own view.
+    pub(crate) fn reuse_instance(&self, path: Id) -> Option<crate::template::NodeInstance> {
+        self.reuse
+            .as_ref()?
+            .get(&path)
+            .and_then(|facts| facts.instance.clone())
     }
 
     pub(crate) fn clear_reuse(&mut self) {
@@ -546,20 +717,39 @@ impl<'a> Cx<'a> {
 
     /// Whether the component at `path` may keep its retained subtree.
     ///
-    /// The props fingerprint must match and every fact its subtree read last time must
-    /// still hold. A reused component's readings are attributed to the enclosing
-    /// component, so skipping it cannot hide a descendant's change from an ancestor.
-    pub(crate) fn reuse(&mut self, path: Id, props: Option<u64>) -> bool {
-        if props.is_none() {
+    /// The retained value must compare equal to the new props, and every fact the
+    /// subtree read last time must still hold. A reused component's readings are
+    /// attributed to the enclosing component, so skipping it cannot hide a
+    /// descendant's change from an ancestor.
+    pub(crate) fn reuse(
+        &mut self,
+        path: Id,
+        props: Option<u64>,
+        equal: impl FnOnce() -> bool,
+    ) -> bool {
+        if props.is_none() || !equal() {
             return false;
         }
         let Some(facts) = self.reuse.as_ref().and_then(|map| map.get(&path)).cloned() else {
             return false;
         };
-        if facts.props != props || !self.deps_hold(&facts.deps) {
+        let same_env = match (&facts.env, &self.env) {
+            (None, None) => true,
+            (Some(previous), Some(current)) => std::sync::Arc::ptr_eq(previous, current),
+            _ => false,
+        };
+        if !same_env
+            || self.scope_is_dirty(path)
+            || facts.props != props
+            || !self.deps_hold(&facts.deps)
+        {
             return false;
         }
-        self.rec.borrow_mut().absorb(&facts.deps);
+        let omit_signals = facts
+            .instance
+            .as_ref()
+            .is_some_and(crate::template::NodeInstance::can_rebuild);
+        self.rec.borrow_mut().absorb(&facts.deps, omit_signals);
         true
     }
 
@@ -571,6 +761,46 @@ impl<'a> Cx<'a> {
     /// The declaration path of the component currently being built.
     pub fn scope(&self) -> Id {
         self.scope
+    }
+
+    /// A local state cell keyed by the current declaration scope and `key`.
+    ///
+    /// The returned handle is typed and compares by identity. Repeating the key
+    /// with the same type reuses the cell; the type tag in the key prevents a
+    /// `State<bool>` from aliasing a `Memo<bool>` with the same name.
+    pub fn state<T: 'static>(
+        &mut self,
+        key: impl Hash + 'static,
+        init: impl FnOnce() -> T,
+    ) -> crate::signal::State<T> {
+        let Some(store) = self.signals.clone() else {
+            panic!("state needs a signal store: call Cx::attach_signals before building");
+        };
+        crate::signal::State::new(&store, self.scope, key, init)
+    }
+
+    /// A memo cell keyed by the current declaration scope and `key`.
+    ///
+    /// The closure runs when the cell is first created and re-runs only when a
+    /// signal it read changed. An unchanged result does not dirty its readers.
+    pub fn memo<T: Clone + PartialEq + 'static>(
+        &mut self,
+        key: impl Hash + 'static,
+        compute: impl Fn() -> T + 'static,
+    ) -> crate::signal::Memo<T> {
+        let Some(store) = self.signals.clone() else {
+            panic!("memo needs a signal store: call Cx::attach_signals before building");
+        };
+        crate::signal::Memo::new(&store, self.scope, key, compute)
+    }
+
+    /// Mark the current declaration scope stale so the next frame rebuilds it.
+    pub fn invalidate(&mut self) {
+        self.signals
+            .as_ref()
+            .expect("invalidate needs a signal store")
+            .borrow_mut()
+            .invalidate();
     }
 
     /// Build `f` as the component at `path`, restoring the outer scope afterwards.
@@ -621,6 +851,37 @@ impl<'a> Cx<'a> {
     /// A handle on the recorder, for a narrower context that must record on its own.
     pub fn recorder_handle(&self) -> Rc<RefCell<Recorder>> {
         Rc::clone(&self.rec)
+    }
+
+    /// Translate `id` through the host's catalog and record the reading scope.
+    ///
+    /// Language is an inherited host property, not a value a component owns, so its
+    /// dependency is recorded directly against the signal the host installs.
+    pub fn tr(&self, id: &str) -> String {
+        self.record_translation(id);
+        self.translations()
+            .map(|source| source.text(id))
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    /// Translate `id` with named arguments.
+    pub fn tr_with(&self, id: &str, args: &[(&str, crate::TranslationArg<'_>)]) -> String {
+        self.record_translation(id);
+        self.translations()
+            .map(|source| source.text_with(id, args))
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    fn record_translation(&self, _id: &str) {
+        let Some(store) = self.signals.as_ref() else {
+            return;
+        };
+        let language = crate::signal::translation_signal_id();
+        let signal = crate::signal::Signal::<()>::from_cell(store, language);
+        let version = signal.version();
+        // A translated scope depends on the language cell exactly as it would on any
+        // signal it read, so the write reaches the scopes that translated and no others.
+        self.rec.borrow_mut().push_signal_dep(language, version);
     }
 
     /// Whether the entries may stand, given the facts the app read outside every build.
@@ -1396,12 +1657,18 @@ impl<'a> Cx<'a> {
     /// is dropped once that frame is painted; one that must outlive it is registered on the
     /// loop instead.
     pub fn register_image(&self, entry: crate::draw::ImageEntry) {
-        self.image_req.borrow_mut().push(entry);
+        self.image_req.borrow_mut().push((self.scope, entry));
     }
 
     /// Take the pictures the build registered; the engine calls this once the view returns.
     pub fn take_image_requests(&self) -> Vec<crate::draw::ImageEntry> {
-        std::mem::take(&mut self.image_req.borrow_mut())
+        if let Some(entries) = self.retained_images.borrow_mut().take() {
+            return entries;
+        }
+        std::mem::take(&mut *self.image_req.borrow_mut())
+            .into_iter()
+            .map(|(_, entry)| entry)
+            .collect()
     }
 
     /// Declare a canvas this build wants painted, keyed by its stable id.
@@ -1409,12 +1676,41 @@ impl<'a> Cx<'a> {
     /// The list is in the canvas's own pixels. The engine repaints the target only when
     /// `version` or `size` changes, so a build may hand the same list every frame.
     pub fn canvas(&self, canvas: crate::draw::Canvas) {
-        self.canvas_req.borrow_mut().push(canvas);
+        self.canvas_req.borrow_mut().push((self.scope, canvas));
     }
 
     /// Take the canvases the build declared; the engine calls this once the view returns.
     pub fn take_canvas_requests(&self) -> Vec<crate::draw::Canvas> {
-        std::mem::take(&mut self.canvas_req.borrow_mut())
+        if let Some(canvases) = self.retained_canvases.borrow_mut().take() {
+            return canvases;
+        }
+        std::mem::take(&mut *self.canvas_req.borrow_mut())
+            .into_iter()
+            .map(|(_, canvas)| canvas)
+            .collect()
+    }
+
+    pub(crate) fn retain_resources(
+        &self,
+        live: &crate::collections::FastSet<Id>,
+        full: bool,
+        images: &mut FastMap<Id, Vec<crate::draw::ImageEntry>>,
+        canvases: &mut FastMap<Id, Vec<crate::draw::Canvas>>,
+    ) {
+        let mut declared = std::mem::take(&mut *self.resource_scopes.borrow_mut());
+        if full {
+            declared.insert(crate::template::ROOT_SCOPE);
+        }
+        images.retain(|scope, _| live.contains(scope) && !declared.contains(scope));
+        canvases.retain(|scope, _| live.contains(scope) && !declared.contains(scope));
+        for (scope, entry) in std::mem::take(&mut *self.image_req.borrow_mut()) {
+            images.entry(scope).or_default().push(entry);
+        }
+        for (scope, canvas) in std::mem::take(&mut *self.canvas_req.borrow_mut()) {
+            canvases.entry(scope).or_default().push(canvas);
+        }
+        *self.retained_images.borrow_mut() = Some(images.values().flatten().cloned().collect());
+        *self.retained_canvases.borrow_mut() = Some(canvases.values().flatten().cloned().collect());
     }
 
     /// Ask the host to close this surface after the frame, as a document window does when
@@ -1619,6 +1915,9 @@ impl<'a> Cx<'a> {
             nudge_req: Rc::clone(&self.nudge_req),
             image_req: Rc::clone(&self.image_req),
             canvas_req: Rc::clone(&self.canvas_req),
+            resource_scopes: Rc::clone(&self.resource_scopes),
+            retained_images: Rc::clone(&self.retained_images),
+            retained_canvases: Rc::clone(&self.retained_canvases),
             hovered_path: self.hovered_path.clone(),
             hovered_scopes: self.hovered_scopes.clone(),
             focused_scopes: self.focused_scopes.clone(),
@@ -1638,11 +1937,15 @@ impl<'a> Cx<'a> {
             cache: self.cache.as_deref_mut(),
             signals: self.signals.clone(),
             reuse: None,
+            dirty_scopes: crate::collections::FastSet::default(),
             scope: self.scope,
             visiting: crate::collections::FastSet::default(),
             measure: self.measure.clone(),
             math: self.math.clone(),
             math_edit: self.math_edit.clone(),
+            env: self.env.clone(),
+            style_resolver: self.style_resolver.clone(),
+            style_env: self.style_env.clone(),
         }
     }
 

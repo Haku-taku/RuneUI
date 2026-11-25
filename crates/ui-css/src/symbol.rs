@@ -25,6 +25,11 @@ impl Symbol {
     pub const fn as_u64(self) -> u64 {
         self.0
     }
+
+    /// Restore a symbol from a hash made by the same FNV-1a function.
+    pub const fn from_u64(value: u64) -> Self {
+        Self(value)
+    }
 }
 
 impl From<&str> for Symbol {
@@ -86,5 +91,12 @@ mod tests {
         // A compiled sheet and a parsed one must agree without a shared registry.
         assert_eq!(Symbol::str("--accent"), Symbol::of("--accent"));
         assert_ne!(Symbol::str("--accent"), Symbol::str("--accent-hover"));
+    }
+
+    #[test]
+    fn a_symbol_restored_from_a_ui_core_hash_matches_its_name() {
+        // ui-core's `Class` stores `Id::str(name).as_u64()`; CSS must read that same hash.
+        let raw = ui_core::Id::str("primary").as_u64();
+        assert_eq!(Symbol::from_u64(raw), Symbol::of("primary"));
     }
 }

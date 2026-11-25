@@ -130,6 +130,7 @@ impl StateSet {
 pub struct Compound {
     pub universal: bool,
     pub type_name: Option<Symbol>,
+    pub role: Option<Symbol>,
     pub id: Option<Symbol>,
     pub classes: Vec<Symbol>,
     pub pseudos: Vec<PseudoClass>,
@@ -152,6 +153,19 @@ impl Compound {
             type_name: Some(name.into()),
             ..Self::default()
         }
+    }
+
+    /// A role selector (`@button`), named after `ui_core::view::Role::name()`.
+    pub fn role(name: impl Into<Symbol>) -> Self {
+        Self {
+            role: Some(name.into()),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_role(mut self, name: impl Into<Symbol>) -> Self {
+        self.role = Some(name.into());
+        self
     }
 
     pub fn class(name: impl Into<Symbol>) -> Self {
@@ -209,6 +223,10 @@ impl Selector {
 
     pub fn element(name: impl Into<Symbol>) -> Self {
         Self::new(Compound::element(name))
+    }
+
+    pub fn role(name: impl Into<Symbol>) -> Self {
+        Self::new(Compound::role(name))
     }
 
     pub fn universal() -> Self {

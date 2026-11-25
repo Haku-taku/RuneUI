@@ -2271,6 +2271,8 @@ dependencies = [
 name = "ui-host"
 version = "0.1.0"
 dependencies = [
+ "ui-core",
+ "ui-i18n",
  "ui-platform",
  "ui-platform-wayland",
  "ui-platform-win32",
@@ -2290,6 +2292,7 @@ dependencies = [
  "icu_provider",
  "intl-memoizer",
  "log",
+ "ui-core",
  "unic-langid",
 ]
 
@@ -2365,8 +2368,10 @@ dependencies = [
  "rustc-hash",
  "tempfile",
  "ui-core",
+ "ui-css",
  "ui-math",
  "ui-paint",
+ "ui-style",
  "ui-text",
  "ui-text-fontique",
 ]

@@ -1183,7 +1183,7 @@ pub struct CanvasId(pub u64);
 /// A canvas is not a subtree: it has no layout, no hit index and no events. The app draws
 /// it at its content's resolution and the engine repaints it only when `version` or `size`
 /// changes, so a zoom or a pan costs one textured quad.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Canvas {
     pub id: CanvasId,
     pub size: (u32, u32),

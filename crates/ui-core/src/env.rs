@@ -15,7 +15,7 @@ use crate::collections::FastMap;
 /// Values are shared behind `Arc`, which lets a resolved snapshot reuse them.
 #[derive(Default)]
 pub struct Props {
-    values: FastMap<TypeId, Arc<dyn Any + Send + Sync>>,
+    values: FastMap<TypeId, Arc<dyn Any>>,
 }
 
 impl Props {
@@ -24,7 +24,7 @@ impl Props {
     }
 
     /// Set the value for `T`; setting it twice keeps the last.
-    pub fn set<T: 'static + Send + Sync>(&mut self, value: T) -> &mut Self {
+    pub fn set<T: 'static>(&mut self, value: T) -> &mut Self {
         self.values.insert(TypeId::of::<T>(), Arc::new(value));
         self
     }

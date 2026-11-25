@@ -128,6 +128,10 @@ impl Content for NodeData {
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         self
     }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
 
 fn measure_math(formula: &Formula, ctx: &MeasureCtx<'_>) -> Measured {

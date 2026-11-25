@@ -1,6 +1,7 @@
 //! The language service: auto resolves the system list, and a switch replaces the text.
 
-use ui_i18n::{Language, LanguageChoice};
+use ui_core::TranslationSource;
+use ui_i18n::{CatalogSource, Language, LanguageChoice};
 use unic_langid::langid;
 
 const EN: &str = "greeting = Hello";
@@ -14,6 +15,10 @@ fn a_switch_changes_the_text_and_bumps_the_revision() {
             .expect("a language");
 
     assert_eq!(&*language.catalog().text_by_id("greeting"), "你好");
+
+    let source = CatalogSource(language.catalog());
+    assert_eq!(source.text("greeting"), "你好");
+
     assert_eq!(language.resolved(), langid!("zh-CN"));
     assert_eq!(language.revision(), 0);
 
@@ -28,4 +33,16 @@ fn a_switch_changes_the_text_and_bumps_the_revision() {
         .set_choice(LanguageChoice::Fixed(langid!("fr")))
         .expect("a catalog still builds");
     assert_eq!(language.resolved(), langid!("en"));
+}
+
+#[test]
+fn an_app_catalog_is_asked_first_and_the_control_catalog_still_answers() {
+    let app = "greeting = Hello from the app";
+    let language = Language::layered(LanguageChoice::Auto, &[], "en", &[("en", app)])
+        .expect("a language");
+    let source = CatalogSource(language.catalog());
+
+    assert_eq!(source.text("greeting"), "Hello from the app");
+    // A key the app does not define still reads from the control package's catalog.
+    assert_eq!(source.text("language-name"), "English");
 }

@@ -213,6 +213,9 @@ pub trait Content: Any {
 
     /// Recover the concrete type after the store took the content out for measuring.
     fn into_any(self: Box<Self>) -> Box<dyn Any>;
+
+    /// Borrow the concrete type for a pass that only needs to read or adjust it.
+    fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
 /// Move `new` into `slot`, diffing when both sides are the same content type.
@@ -237,8 +240,13 @@ pub(crate) fn install(slot: &mut Option<Box<dyn Content>>, new: Option<Box<dyn C
 /// The lines the last measure produced are retained here, not on the element: they are
 /// this content's own layout output, and paint draws exactly them.
 pub struct Paragraph {
+    /// The block the builder declared; [`Self::block`] is derived from it.
+    declared: Arc<TextBlock>,
+    /// The block as painted, after inline and sheet text declarations applied.
     block: Arc<TextBlock>,
     ink: Color,
+    /// The ink the builder declared, so a sheet colour is not read back as a change.
+    declared_ink: Color,
     nowrap: bool,
     lines: Option<Arc<InlineLayout>>,
     wrap_width: Option<WrapWidth>,
@@ -246,9 +254,12 @@ pub struct Paragraph {
 
 impl Paragraph {
     pub fn new(block: TextBlock, ink: Color) -> Self {
+        let block = Arc::new(block);
         Self {
-            block: Arc::new(block),
+            declared: Arc::clone(&block),
+            block,
             ink,
+            declared_ink: ink,
             nowrap: false,
             lines: None,
             wrap_width: None,
@@ -259,6 +270,49 @@ impl Paragraph {
     pub fn nowrap(mut self) -> Self {
         self.nowrap = true;
         self
+    }
+
+    /// Recolour this paragraph without replacing its measured block.
+    ///
+    /// Ink is a paint input, not a layout input: the measured lines stay, so a colour
+    /// applied after layout does not hide the text until the next measure. `None` restores
+    /// the colour the builder declared, so a rule that stopped applying leaves nothing.
+    pub fn set_ink(&mut self, ink: Option<Color>) {
+        self.ink = ink.unwrap_or(self.declared_ink);
+    }
+
+    /// Apply an inline text declaration to every run, and report whether a run's
+    /// metrics moved. A field left `None` restores the declared run, and the measured
+    /// lines are not dropped here: the caller marks the node for a fresh measure, and
+    /// paint re-lays out if the cache is ever absent.
+    pub fn set_decl(&mut self, size: Option<f32>, weight: Option<crate::text::Weight>) -> bool {
+        // Compare the runs against the values they should settle at, so a field that
+        // stopped being declared still counts as a move away from a previous override.
+        let moved = self.block.runs.len() != self.declared.runs.len()
+            || self
+                .block
+                .runs
+                .iter()
+                .zip(self.declared.runs.iter())
+                .any(|(run, declared)| {
+                    run.style.size != size.unwrap_or(declared.style.size)
+                        || run.style.weight != weight.unwrap_or(declared.style.weight)
+                });
+        if !moved {
+            return false;
+        }
+        // Rebuilt from the declared block, never from the previous pass's result.
+        let mut block = (*self.declared).clone();
+        for run in &mut block.runs {
+            if let Some(size) = size {
+                run.style.size = size;
+            }
+            if let Some(weight) = weight {
+                run.style.weight = weight;
+            }
+        }
+        self.block = Arc::new(block);
+        true
     }
 
     /// The block this paragraph draws; tests read it to name the declared text.
@@ -281,12 +335,20 @@ impl Content for Paragraph {
         };
         let new = *new;
         let mut changed = false;
-        if !Arc::ptr_eq(&self.block, &new.block) && *self.block != *new.block {
-            self.block = new.block;
+        // Compare against the previous declaration, not the resolved block: the style
+        // pass rewrites ink and metrics on the retained one, and reading those back as a
+        // change would re-measure the text on every pass.
+        if !Arc::ptr_eq(&self.declared, &new.declared) && *self.declared != *new.declared {
+            self.declared = Arc::clone(&new.declared);
+            self.block = Arc::clone(&new.declared);
+            // The lines describe the previous block; a fresh measure replaces them.
+            self.lines = None;
+            self.wrap_width = None;
             changed = true;
         }
-        if self.ink != new.ink {
-            self.ink = new.ink;
+        if self.declared_ink != new.declared_ink {
+            self.declared_ink = new.declared_ink;
+            self.ink = new.declared_ink;
             changed = true;
         }
         if self.nowrap != new.nowrap {
@@ -312,15 +374,14 @@ impl Content for Paragraph {
     }
 
     fn paint(&self, ctx: &mut PaintCtx<'_>) {
-        let Some(lines) = &self.lines else {
-            return;
-        };
         let wrap = resolve_wrap_width(self.wrap_width, ctx.rect.size.w, ctx.padding);
+        // A cache the frame did not refresh is filled by the text pass itself; text is
+        // never dropped because its measured lines are stale or absent.
         push_text(
             ctx,
             &self.block,
             self.ink,
-            Some(lines.clone()),
+            self.lines.clone(),
             wrap,
             None,
             None,
@@ -341,6 +402,10 @@ impl Content for Paragraph {
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
 }

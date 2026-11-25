@@ -88,6 +88,15 @@ impl Catalog {
         &self.locale
     }
 
+    /// Put `later`'s bundles behind this catalog's, so its keys answer only misses.
+    ///
+    /// The app's own translations come first and the control package's follow: a key the
+    /// app defines is the app's, and a control's key still reads when the app ships none.
+    pub(crate) fn chain_with(mut self, later: Catalog) -> Catalog {
+        self.chain.extend(later.chain);
+        self
+    }
+
     /// The read-only English catalog used when an `Env` carries none.
     pub fn english() -> &'static Catalog {
         static ENGLISH: OnceLock<Catalog> = OnceLock::new();

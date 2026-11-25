@@ -14,7 +14,7 @@ use crate::paint::{PaintState, PaintStyle};
 /// Fields are grouped by the pass that writes them and the pass that reads
 /// them, not by property kind: layout owns `layout` and `text`, animation owns
 /// `paint`, `presence` and the folded offsets, and paint reads most groups.
-pub struct State {
+pub struct ComputedState {
     /// Geometry and the incremental-layout cache.
     pub layout: LayoutState,
     /// Current and declared paint values plus travelling properties.
@@ -29,7 +29,7 @@ pub struct State {
     pub inherited: InheritedState,
 }
 
-impl Default for State {
+impl Default for ComputedState {
     fn default() -> Self {
         Self {
             layout: LayoutState::default(),
@@ -42,7 +42,7 @@ impl Default for State {
     }
 }
 
-impl State {
+impl ComputedState {
     /// Displacement applied at paint and hit time, never to layout.
     pub fn paint_offset(&self) -> Point {
         self.offsets.total()

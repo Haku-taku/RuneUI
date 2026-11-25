@@ -496,6 +496,8 @@ fn open_options(control: &Rc<RefCell<Control>>) -> OpenOptions {
         // Per-window lane and the process store are filled in where the window is opened.
         template: false,
         signals: Some(Rc::clone(&control.signals)),
+        style_resolver: control.style_resolver.clone(),
+        style_env: control.style_env.clone(),
     }
 }
 

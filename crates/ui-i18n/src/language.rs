@@ -47,11 +47,17 @@ impl fmt::Display for LanguageChoice {
 /// The catalog is rebuilt when the choice changes, so a window that keeps this
 /// object follows a switch on its next build without rebuilding its `Env`.
 pub struct Language {
-    sources: Vec<(String, String)>,
+    /// The app's own locales first, the control package's underneath.
+    tiers: Vec<Tier>,
     /// The platform's answer, in the order it gave it.
     system: Vec<String>,
-    fallback: LanguageIdentifier,
     state: RwLock<State>,
+}
+
+/// One origin's FTL sources: an application's own, or the control package's.
+struct Tier {
+    fallback: LanguageIdentifier,
+    sources: Vec<(String, String)>,
 }
 
 struct State {
@@ -63,11 +69,7 @@ struct State {
 impl Language {
     /// Build from the locales embedded in `ui-i18n`.
     pub fn builtin(choice: LanguageChoice, system: &[String]) -> Result<Arc<Language>, LoadError> {
-        let sources: Vec<(String, String)> = crate::LOCALES
-            .iter()
-            .map(|files| (files.tag.to_string(), files.source.to_string()))
-            .collect();
-        Self::with_sources(choice, system, sources)
+        Self::from_tiers(choice, system, vec![builtin_tier()])
     }
 
     /// Build from the application's own FTL sources, keyed by locale tag.
@@ -79,24 +81,47 @@ impl Language {
         system: &[String],
         sources: &[(&str, &str)],
     ) -> Result<Arc<Language>, LoadError> {
-        let sources = sources
-            .iter()
-            .map(|(tag, source)| ((*tag).to_string(), (*source).to_string()))
-            .collect();
-        Self::with_sources(choice, system, sources)
+        let tier = Tier {
+            fallback: langid!("en"),
+            sources: owned_sources(sources),
+        };
+        Self::from_tiers(choice, system, vec![tier])
     }
 
-    fn with_sources(
+    /// Build the application's own catalog over the control package's.
+    ///
+    /// Both tiers negotiate the choice on their own, so each may land on a different
+    /// language; a lookup walks the app's chain first and the control tier answers only
+    /// the keys the app does not define. `app_fallback` is the app's source language,
+    /// used when the platform's preference names a language the app does not ship.
+    pub fn layered(
         choice: LanguageChoice,
         system: &[String],
-        sources: Vec<(String, String)>,
+        app_fallback: &str,
+        app_sources: &[(&str, &str)],
     ) -> Result<Arc<Language>, LoadError> {
-        let fallback = langid!("en");
-        let catalog = Arc::new(resolve(&choice, system, &fallback, &sources)?);
-        Ok(Arc::new(Self {
-            sources,
-            system: system.to_vec(),
+        if app_sources.is_empty() {
+            return Self::builtin(choice, system);
+        }
+        let fallback: LanguageIdentifier = app_fallback
+            .parse()
+            .map_err(|_| LoadError::BadLocale(app_fallback.to_string()))?;
+        let app = Tier {
             fallback,
+            sources: owned_sources(app_sources),
+        };
+        Self::from_tiers(choice, system, vec![app, builtin_tier()])
+    }
+
+    fn from_tiers(
+        choice: LanguageChoice,
+        system: &[String],
+        tiers: Vec<Tier>,
+    ) -> Result<Arc<Language>, LoadError> {
+        let catalog = Arc::new(resolve_tiers(&choice, system, &tiers)?);
+        Ok(Arc::new(Self {
+            tiers,
+            system: system.to_vec(),
             state: RwLock::new(State {
                 choice,
                 catalog,
@@ -128,12 +153,7 @@ impl Language {
     /// Show a different language. The catalog is replaced on success; on failure the
     /// old one stays and the error says why the new one could not be built.
     pub fn set_choice(&self, choice: LanguageChoice) -> Result<(), LoadError> {
-        let catalog = Arc::new(resolve(
-            &choice,
-            &self.system,
-            &self.fallback,
-            &self.sources,
-        )?);
+        let catalog = Arc::new(resolve_tiers(&choice, &self.system, &self.tiers)?);
         let mut state = self.write();
         state.choice = choice;
         state.catalog = catalog;
@@ -154,6 +174,41 @@ impl Language {
             Err(poisoned) => poisoned.into_inner(),
         }
     }
+}
+
+fn builtin_tier() -> Tier {
+    let sources = crate::LOCALES
+        .iter()
+        .map(|files| (files.tag.to_string(), files.source.to_string()))
+        .collect();
+    Tier {
+        fallback: langid!("en"),
+        sources,
+    }
+}
+
+fn owned_sources(sources: &[(&str, &str)]) -> Vec<(String, String)> {
+    sources
+        .iter()
+        .map(|(tag, source)| ((*tag).to_string(), (*source).to_string()))
+        .collect()
+}
+
+/// Resolve each tier and chain the catalogs, the first tier answering first.
+fn resolve_tiers(
+    choice: &LanguageChoice,
+    system: &[String],
+    tiers: &[Tier],
+) -> Result<Catalog, LoadError> {
+    let mut tiers = tiers.iter();
+    let Some(first) = tiers.next() else {
+        return Err(LoadError::NoLocales(String::new()));
+    };
+    let mut catalog = resolve(choice, system, &first.fallback, &first.sources)?;
+    for tier in tiers {
+        catalog = catalog.chain_with(resolve(choice, system, &tier.fallback, &tier.sources)?);
+    }
+    Ok(catalog)
 }
 
 /// Negotiate `choice` against the shipped sources.

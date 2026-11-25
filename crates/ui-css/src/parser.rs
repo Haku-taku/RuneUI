@@ -15,6 +15,7 @@ use core::fmt;
 
 use cssparser::{BasicParseErrorKind, Delimiter, ParseError, ParseErrorKind, Parser, Token};
 use cssparser_color::Color as CssColor;
+use ui_core::view::Role;
 use ui_core::{Color, Corners, CursorShape, Easing, Insets};
 
 use crate::diagnostics::{Diagnostic, Diagnostics, Span};
@@ -27,6 +28,40 @@ use crate::value::Value;
 
 /// CSS's default timing function, which the engine does not name.
 const EASE: Easing = Easing::Cubic(0.25, 0.1, 0.25, 1.0);
+
+/// Registered role names, read from `ui_core::view::Role`; an unknown role is a parse error.
+const ROLES: &[&str] = &[
+    Role::BUTTON.name(),
+    Role::CHECKBOX.name(),
+    Role::DIALOG.name(),
+    Role::GROUP.name(),
+    Role::HEADING.name(),
+    Role::IMAGE.name(),
+    Role::LABEL.name(),
+    Role::LINK.name(),
+    Role::LIST.name(),
+    Role::LIST_ITEM.name(),
+    Role::MENU.name(),
+    Role::MENU_ITEM.name(),
+    Role::PROGRESS.name(),
+    Role::RADIO.name(),
+    Role::SCROLL_REGION.name(),
+    Role::SEPARATOR.name(),
+    Role::SLIDER.name(),
+    Role::STATUS.name(),
+    Role::SWITCH.name(),
+    Role::TAB.name(),
+    Role::TEXTBOX.name(),
+    Role::TOOLBAR.name(),
+    Role::TOOLTIP.name(),
+];
+
+fn role_symbol(name: &str) -> Option<Symbol> {
+    ROLES
+        .iter()
+        .any(|role| name.eq_ignore_ascii_case(role))
+        .then(|| Symbol::of(name))
+}
 
 /// A parse result carrying a positioned failure.
 type PResult<T> = Result<T, ParseError<Failure>>;
@@ -226,6 +261,23 @@ fn parse_rule(
 ) -> PResult<()> {
     let start = token_start(input);
     if let Some(name) = try_at_keyword(input)? {
+        if let Some(role) = role_symbol(&name) {
+            let first = finish_compound(input, Compound::role(role))?;
+            let selectors = input.parse_until_before(Delimiter::CurlyBracketBlock, |input| {
+                parse_selector_list(input, Some(first))
+            })?;
+            expect_block(input, "a rule body")?;
+            let mut declarations = Vec::new();
+            input.parse_nested_block(|block| {
+                parse_declarations(block, &mut declarations, diagnostics, mode)
+            })?;
+            sheet.rules.push(Rule {
+                selectors,
+                condition: parent_condition.cloned(),
+                declarations,
+            });
+            return Ok(());
+        }
         return parse_at_rule(
             input,
             start,
@@ -237,7 +289,9 @@ fn parse_rule(
         );
     }
 
-    let selectors = input.parse_until_before(Delimiter::CurlyBracketBlock, parse_selector_list)?;
+    let selectors = input.parse_until_before(Delimiter::CurlyBracketBlock, |input| {
+        parse_selector_list(input, None)
+    })?;
     expect_block(input, "a rule body")?;
     let mut declarations = Vec::new();
     input.parse_nested_block(|block| {
@@ -348,10 +402,12 @@ fn skip_at_rule(input: &mut Parser<'_>) {
 
 // ---------------------------------------------------------------- selectors
 
-fn parse_selector_list(input: &mut Parser<'_>) -> PResult<Vec<Selector>> {
+fn parse_selector_list(input: &mut Parser<'_>, mut first: Option<Compound>) -> PResult<Vec<Selector>> {
     let mut selectors = Vec::new();
     loop {
-        selectors.push(input.parse_until_before(Delimiter::Comma, parse_selector)?);
+        selectors.push(input.parse_until_before(Delimiter::Comma, |input| {
+            parse_selector(input, first.take())
+        })?);
         if input.try_parse(|input| input.expect_comma()).is_err() {
             return Ok(selectors);
         }
@@ -359,9 +415,15 @@ fn parse_selector_list(input: &mut Parser<'_>) -> PResult<Vec<Selector>> {
 }
 
 /// One selector: compounds separated by whitespace (descendant) or `>` (child).
-fn parse_selector(input: &mut Parser<'_>) -> PResult<Selector> {
-    skip_whitespace(input);
-    let mut selector = Selector::new(parse_compound(input)?);
+fn parse_selector(input: &mut Parser<'_>, first: Option<Compound>) -> PResult<Selector> {
+    let compound = match first {
+        Some(compound) => compound,
+        None => {
+            skip_whitespace(input);
+            parse_compound(input)?
+        }
+    };
+    let mut selector = Selector::new(compound);
     loop {
         let spaced = skip_whitespace(input);
         if input.is_exhausted() {
@@ -379,6 +441,7 @@ fn parse_selector(input: &mut Parser<'_>) -> PResult<Selector> {
                 selector = selector.then(Combinator::Child, parse_compound(input)?);
             }
             Token::Ident(_)
+            | Token::AtKeyword(_)
             | Token::IDHash(_)
             | Token::Hash(_)
             | Token::Colon
@@ -416,8 +479,12 @@ fn parse_compound(input: &mut Parser<'_>) -> PResult<Compound> {
 
 fn parse_compound_with_first(input: &mut Parser<'_>, first: Token<'_>) -> PResult<Compound> {
     let start = Position::of(input);
-    let mut compound = match first {
+    let compound = match first {
         Token::Ident(name) => Compound::element(Symbol::of(&name)),
+        Token::AtKeyword(name) => match role_symbol(&name) {
+            Some(role) => Compound::role(role),
+            None => return Err(start.failure(format!("unknown role `@{name}`"))),
+        },
         Token::Delim('*') => Compound::universal(),
         Token::Delim('.') => {
             let name = expect_ident(input)?;
@@ -427,12 +494,16 @@ fn parse_compound_with_first(input: &mut Parser<'_>, first: Token<'_>) -> PResul
         Token::Colon => Compound::new().pseudo(parse_pseudo(input)?),
         _ => return Err(start.failure("expected a selector")),
     };
+    finish_compound(input, compound)
+}
 
+fn finish_compound(input: &mut Parser<'_>, mut compound: Compound) -> PResult<Compound> {
     loop {
         match input.try_parse(parse_simple_selector) {
             Ok(Step::Class(name)) => compound = compound.with_class(name),
             Ok(Step::Id(name)) => compound = compound.with_id(name),
             Ok(Step::Pseudo(pseudo)) => compound = compound.pseudo(pseudo),
+            Ok(Step::Role(role)) => compound = compound.with_role(role),
             Err(ParseError {
                 kind: ParseErrorKind::Custom(Failure::Rewind),
             }) => return Ok(compound),
@@ -445,6 +516,7 @@ enum Step {
     Class(Symbol),
     Id(Symbol),
     Pseudo(PseudoClass),
+    Role(Symbol),
 }
 
 /// One simple selector attached to the compound just parsed.
@@ -460,6 +532,10 @@ fn parse_simple_selector(input: &mut Parser<'_>) -> PResult<Step> {
         }
         Token::IDHash(name) | Token::Hash(name) => Ok(Step::Id(Symbol::of(&name))),
         Token::Colon => Ok(Step::Pseudo(parse_pseudo(input)?)),
+        Token::AtKeyword(name) => match role_symbol(&name) {
+            Some(role) => Ok(Step::Role(role)),
+            None => Err(Position::of(input).failure(format!("unknown role `@{name}`"))),
+        },
         _ => rewind(),
     }
 }
@@ -570,6 +646,7 @@ fn parse_property_value(name: &str, input: &mut Parser<'_>) -> PResult<Declarati
             input,
             parse_color,
         )?)),
+        "color" => Ok(Declaration::Color(parse_value(input, parse_color)?)),
         "border-radius" => Ok(Declaration::BorderRadius(parse_value(
             input,
             parse_corners,
@@ -1017,7 +1094,8 @@ mod tests {
 
     use crate::media::{ColorScheme, MediaQuery, StyleContext};
     use crate::property::Declaration;
-    use crate::sheet::{Combinator, Compound, Origin, PseudoClass, Selector, StyleSheet};
+    use crate::sheet::{Combinator, Compound, Origin, PseudoClass, Selector, StateSet, StyleSheet};
+    use crate::symbol::Symbol;
     use crate::transition::{TransitionEntry, TransitionTarget};
     use crate::value::Value;
 
@@ -1120,6 +1198,60 @@ mod tests {
             condition,
             &MediaQuery::color_scheme(ColorScheme::Dark).and(MediaQuery::min_width(600.0))
         );
+    }
+
+    #[test]
+    fn a_role_selector_is_distinct_from_a_class() {
+        let source = r#"
+            @button { padding: 4px; }
+            .button { padding: 8px; }
+            @list-item:hover > @label { padding: 2px; }
+        "#;
+        let sheet = StyleSheet::parse(source, Origin::App).expect("roles are in the subset");
+        assert_eq!(sheet.rules.len(), 3);
+
+        let role = Symbol::of(ui_core::view::Role::BUTTON.name());
+        let by_role = [crate::matching::ElementMeta {
+            role: Some(role),
+            ..Default::default()
+        }];
+        let classes = [Symbol::of("button")];
+        let by_class = [crate::matching::ElementMeta {
+            classes: &classes,
+            ..Default::default()
+        }];
+        let resolve = |path: &[crate::matching::ElementMeta<'_>]| {
+            crate::ComputedStyle::cascade(
+                &[&sheet],
+                path,
+                &StyleContext::default(),
+                &crate::VariableSet::new(),
+                None,
+            )
+            .padding
+        };
+        assert_eq!(resolve(&by_role), Some(ui_core::Insets::all(4.0)));
+        assert_eq!(resolve(&by_class), Some(ui_core::Insets::all(8.0)));
+
+        let label_role = Symbol::of(ui_core::view::Role::LABEL.name());
+        let list_role = Symbol::of(ui_core::view::Role::LIST_ITEM.name());
+        let list_item = crate::matching::ElementMeta {
+            role: Some(list_role),
+            states: StateSet::HOVER,
+            ..Default::default()
+        };
+        let label = crate::matching::ElementMeta {
+            role: Some(label_role),
+            ..Default::default()
+        };
+        let hovered = crate::ComputedStyle::cascade(
+            &[&sheet],
+            &[list_item, label],
+            &StyleContext::default(),
+            &crate::VariableSet::new(),
+            None,
+        );
+        assert_eq!(hovered.padding, Some(ui_core::Insets::all(2.0)));
     }
 
     #[test]

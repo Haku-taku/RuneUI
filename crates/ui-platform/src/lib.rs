@@ -41,6 +41,7 @@ pub mod session;
 pub mod shell_menu;
 pub mod shortcut;
 pub mod state;
+pub mod style_pass;
 pub mod surface;
 pub mod template_frame;
 pub mod text_pass;
@@ -92,6 +93,7 @@ pub use present::{OffscreenTarget, PresentTarget, SurfaceKind};
 pub use session::{HostSession, SessionOptions, Tick};
 pub use shell_menu::{ShellMenuHost, ShellMenuRead, ShellMenuRow};
 pub use state::WidgetState;
+pub use style_pass::{CssStyleResolver, root_style_env};
 pub use text_pass::TextPass;
 pub use theme::{FixedTheme, ThemeHandle, ThemePreference, ThemeWatcher};
 pub use thumbnails::{

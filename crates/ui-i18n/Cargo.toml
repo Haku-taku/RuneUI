@@ -6,6 +6,8 @@ license.workspace = true
 build = "build.rs"
 
 [dependencies]
+ui-core = { workspace = true }
+
 fluent-bundle = "0.16.0"
 # Language negotiation over the shipped set: the six matching levels of BCP-47.
 fluent-langneg = "0.14"

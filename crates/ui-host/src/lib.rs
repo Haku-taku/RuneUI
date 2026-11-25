@@ -8,6 +8,9 @@
 //! the other cannot is a runtime question, and the backend answers it with `Option` — a
 //! frame rate, a dma-buf count — rather than by not existing.
 
+mod application;
+pub use application::*;
+
 #[cfg(unix)]
 pub use ui_platform_wayland::{
     PortalThemeWatcher as ThemeWatch, Session, WaylandBackend as HostBackend, allow_debugger,
@@ -33,7 +36,7 @@ pub use ui_platform::app::{
 // in `AppCtx::add_tray`, without reaching into the portable crate.
 pub use ui_platform::tray::{Icon, Menu, MenuEntry, TrayEvent, TrayId};
 pub use ui_platform::host::FontFace;
-pub use ui_platform::theme::{ThemeHandle, ThemePreference};
+pub use ui_platform::theme::{ThemeHandle, ThemePreference as HostThemePreference};
 pub use ui_platform::window::{
     Anchor, AutoHide, ColourPolicy, Constraint, ExclusiveZone, KeyboardMode, Layer, LayerSpec,
     SurfaceRole, SurfaceSpec,

@@ -1,4 +1,4 @@
-//! The resolved values a declaration list hands to a `Decl`.
+//! The resolved values a declaration list hands to a `Decl` or a style sink.
 
 use ui_core::{Color, Corners, CursorShape, Decl, Insets, Sense};
 
@@ -14,6 +14,8 @@ use crate::variable::VariableSet;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ComputedStyle {
     pub background_color: Option<Color>,
+    /// The ink text is drawn in; it inherits, so a body colour reaches descendant text.
+    pub color: Option<Color>,
     pub border_radius: Option<Corners>,
     pub opacity: Option<f32>,
     pub padding: Option<Insets>,
@@ -39,6 +41,37 @@ impl ComputedStyle {
         }
         style.inherit_missing_from(parent);
         style
+    }
+
+    /// Write the properties this style declares into a template style sink.
+    ///
+    /// Values the style does not declare stay unsettled, so a sheet that only sets a
+    /// fill leaves the builder's padding and curve alone.
+    pub fn lower_into_sink(&self, sink: &mut ui_core::style::StyleSink) {
+        if let Some(color) = self.color {
+            sink.ink(color);
+        }
+        if let Some(fill) = self.background_color {
+            sink.fill(fill);
+        }
+        if let Some(radius) = self.border_radius {
+            sink.radius(radius);
+        }
+        if let Some(opacity) = self.opacity {
+            sink.opacity(opacity);
+        }
+        if let Some(padding) = self.padding {
+            sink.padding(padding);
+        }
+        if let Some(cursor) = self.cursor {
+            sink.cursor(cursor);
+        }
+        if let Some(events) = self.pointer_events {
+            sink.pointer_events(events == PointerEvents::None);
+        }
+        if let Some(transitions) = &self.transitions {
+            sink.transitions(transitions.lower());
+        }
     }
 
     /// Write the properties this style declares into `decl`.
@@ -89,6 +122,31 @@ mod tests {
     use crate::variable::{Token, VariableSet};
 
     const ACCENT: Color = Color::rgb(0.2, 0.4, 0.9);
+
+    #[test]
+    fn a_style_lowers_the_declared_properties_into_a_sink() {
+        let computed = ComputedStyle::resolve(
+            &[
+                Declaration::BackgroundColor(ACCENT.into()),
+                Declaration::BorderRadius(Corners::all(6.0).into()),
+                Declaration::Padding(Insets::all(8.0).into()),
+                Declaration::Opacity(0.5.into()),
+                Declaration::PointerEvents(PointerEvents::None.into()),
+            ],
+            &VariableSet::new(),
+            None,
+        );
+        let mut sink = ui_core::style::StyleSink::default();
+        computed.lower_into_sink(&mut sink);
+
+        let mut expected = ui_core::style::StyleSink::default();
+        expected.fill(ACCENT);
+        expected.radius(Corners::all(6.0));
+        expected.padding(Insets::all(8.0));
+        expected.opacity(0.5);
+        expected.pointer_events(true);
+        assert_eq!(sink, expected, "undeclared properties stay unsettled");
+    }
 
     #[test]
     fn a_static_style_lowers_to_the_expected_decl() {

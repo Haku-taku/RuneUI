@@ -11,6 +11,7 @@ use ui_core::Env;
 use ui_core::env::Props;
 use ui_core::geom::Size;
 
+use crate::cascade::cascade_path;
 use crate::computed::ComputedStyle;
 use crate::matching::ElementMeta;
 use crate::media::StyleContext;
@@ -175,6 +176,7 @@ pub fn cascade_element(
         scope = layer.scope.or(scope);
         path.push(ElementMeta {
             type_name: layer.type_name,
+            role: None,
             id: layer.id,
             classes: &layer.classes,
             states: StateSet::NONE,
@@ -185,17 +187,5 @@ pub fn cascade_element(
         last.states = states;
     }
 
-    // Each prefix resolves with the previous prefix as its parent, which is what
-    // an inherited property (`cursor`) travels along.
-    let mut resolved: Option<ComputedStyle> = None;
-    for end in 1..=path.len() {
-        resolved = Some(ComputedStyle::cascade(
-            &sheets,
-            &path[..end],
-            &context,
-            &styles.variables,
-            resolved.as_ref(),
-        ));
-    }
-    resolved
+    Some(cascade_path(&sheets, &path, &context, &styles.variables, None))
 }

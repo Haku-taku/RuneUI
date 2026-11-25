@@ -59,10 +59,22 @@ struct TreeNode {
     handlers: Handlers,
     /// The declaration path of the component whose `build` produced this node.
     path: Option<Id>,
-    /// Fingerprint of the props this declaration was given; `None` never reuses.
     props: Option<u64>,
+    /// The component value whose build produced this node.
+    instance: Option<NodeInstance>,
     /// Everything this component and its descendants read while declaring.
     deps: Vec<Dep>,
+    /// What this component's own `declare` read, as opposed to its subtree.
+    own_deps: Vec<Dep>,
+    /// The inherited context captured where this node was declared.
+    env: Option<std::sync::Arc<crate::env::Env>>,
+    build_env: Option<std::sync::Arc<crate::env::Env>>,
+    /// Selectors this node exposes to the style resolve pass.
+    style: Option<crate::view::StyleFacts>,
+    /// Inline declarations from the view builder.
+    decl: Option<crate::view::Decl>,
+    /// Subtree stylesheet installed by the view builder.
+    stylesheet: Option<crate::view::StyleEnv>,
     /// The build kept the retained subtree and has no declaration for this node.
     reused: bool,
 }
@@ -92,7 +104,7 @@ impl ElementTree {
     }
 
     /// Add a declaration node and return its id.
-    pub(crate) fn declare(
+    pub fn declare(
         &mut self,
         template: TemplateId,
         key: Option<Id>,
@@ -107,19 +119,21 @@ impl ElementTree {
             handlers: Handlers::default(),
             path: None,
             props: None,
+            instance: None,
             deps: Vec::new(),
+            own_deps: Vec::new(),
+            env: None,
+            build_env: None,
+            style: None,
+            decl: None,
+            stylesheet: None,
             reused: false,
         });
         id
     }
 
     /// Record that the build kept this component's retained subtree.
-    fn declare_reused(
-        &mut self,
-        template: TemplateId,
-        key: Option<Id>,
-        path: Id,
-    ) -> ElementId {
+    fn declare_reused(&mut self, template: TemplateId, key: Option<Id>, path: Id) -> ElementId {
         let id = ElementId::new(self.nodes.len());
         self.nodes.push(TreeNode {
             template,
@@ -129,18 +143,33 @@ impl ElementTree {
             handlers: Handlers::default(),
             path: Some(path),
             props: None,
+            instance: None,
             deps: Vec::new(),
+            own_deps: Vec::new(),
+            env: None,
+            build_env: None,
+            style: None,
+            decl: None,
+            stylesheet: None,
             reused: true,
         });
         id
     }
 
     /// Attach the component bookkeeping the reconciler persists on the node.
-    fn set_component(&mut self, id: ElementId, path: Id, props: Option<u64>, deps: Vec<Dep>) {
+    fn set_component(
+        &mut self,
+        id: ElementId,
+        path: Id,
+        props: Option<u64>,
+        deps: Vec<Dep>,
+        own_deps: Vec<Dep>,
+    ) {
         let node = self.node_mut(id);
         node.path = Some(path);
         node.props = props;
         node.deps = deps;
+        node.own_deps = own_deps;
     }
 
     /// Start a declaration root; `build` stamps its template type and key.
@@ -156,15 +185,79 @@ impl ElementTree {
         self.node_mut(parent).children.push(child);
     }
 
-    /// Attach several children in order.
-    pub(crate) fn children(
+    pub(crate) fn set_instance(&mut self, id: ElementId, value: NodeInstance) {
+        self.node_mut(id).instance = Some(value);
+    }
+
+    /// Attach `env` unless the declaration already did.
+    ///
+    /// A transparent wrapper that installs an inherited layer records it here; the
+    /// builder's own sheet layer, installed deeper, is more specific and stays.
+    pub(crate) fn set_env_if_absent(
         &mut self,
-        parent: ElementId,
-        children: impl IntoIterator<Item = ElementId>,
+        id: ElementId,
+        env: Option<std::sync::Arc<crate::env::Env>>,
     ) {
+        let node = self.node_mut(id);
+        if node.env.is_none() {
+            node.env = env;
+        }
+    }
+
+    /// Attach a styling identity to a declared node.
+    pub fn set_style(
+        &mut self,
+        id: ElementId,
+        style: Option<crate::view::StyleFacts>,
+        decl: Option<crate::view::Decl>,
+        stylesheet: Option<crate::view::StyleEnv>,
+    ) {
+        let node = self.node_mut(id);
+        if style.is_some() {
+            node.style = style;
+        }
+        if decl.is_some() {
+            node.decl = decl;
+        }
+        node.stylesheet = stylesheet;
+    }
+
+    /// The view declaration carried by this node.
+    pub fn style(&self, id: ElementId) -> Option<&crate::view::StyleFacts> {
+        self.node(id).style.as_ref()
+    }
+
+    /// Attach several children in order.
+    pub fn children(&mut self, parent: ElementId, children: impl IntoIterator<Item = ElementId>) {
         for child in children {
             self.child(parent, child);
         }
+    }
+
+    /// Install one handler on a declared node, declaring what the node must sense.
+    ///
+    /// A node with a handler but no sense never hears its gesture: hit testing skips it.
+    /// The dedicated methods set the same bits, so both paths route alike.
+    pub fn on(
+        &mut self,
+        id: ElementId,
+        kind: crate::handlers::EventKind,
+        action: crate::handlers::Action,
+    ) {
+        use crate::handlers::EventKind;
+        use crate::sense::Sense;
+        let sense = match kind {
+            EventKind::Click => Sense::CLICK,
+            EventKind::DragStarted
+            | EventKind::DragMoved
+            | EventKind::DragDropped
+            | EventKind::DragCancelled => Sense::DRAG,
+            EventKind::Shortcut => Sense::NONE,
+        };
+        if let Some(element) = self.node_mut(id).element.as_mut() {
+            element.interaction.sense |= sense;
+        }
+        self.handlers_mut(id).on(kind, move |event| action(event));
     }
 
     /// Make `id` the single root of this tree.
@@ -198,7 +291,7 @@ impl ElementTree {
     }
 
     /// The declared element, for a helper building on this node.
-    pub(crate) fn element_mut(&mut self, id: ElementId) -> Option<&mut Element> {
+    pub fn element_mut(&mut self, id: ElementId) -> Option<&mut Element> {
         self.node_mut(id).element.as_mut()
     }
 
@@ -221,19 +314,32 @@ impl ElementTree {
     /// slot is consumed once.
     pub(crate) fn take_declare(&mut self, id: ElementId) -> Declare {
         let node = self.node_mut(id);
-        let element = node
+        let mut element = node
             .element
             .take()
             .expect("a declaration is consumed once per reconcile");
+        // The builders mutate `layout` and `paint` directly; this is where the declaration
+        // becomes the sheet's base, so capture it after every mutation. Interaction has
+        // its own base because a sheet may write the cursor and pointer behavior.
+        element.inline_layout = element.layout.clone();
+        element.inline_paint = element.paint.clone();
+        element.inline_interaction = element.interaction.clone();
         Declare {
             template: node.template,
             key: node.key,
             element,
             handlers: std::mem::take(&mut node.handlers),
+            style: node.style.take(),
+            decl: node.decl.take(),
+            stylesheet: node.stylesheet.take(),
             children: node.children.clone(),
             path: node.path,
             props: node.props,
+            instance: node.instance.take(),
             deps: std::mem::take(&mut node.deps),
+            own_deps: std::mem::take(&mut node.own_deps),
+            env: node.env.take(),
+            build_env: node.build_env.take(),
         }
     }
 }
@@ -244,10 +350,17 @@ pub(crate) struct Declare {
     pub key: Option<Id>,
     pub element: Element,
     pub handlers: Handlers,
+    pub style: Option<crate::view::StyleFacts>,
+    pub decl: Option<crate::view::Decl>,
+    pub stylesheet: Option<crate::view::StyleEnv>,
     pub children: SmallVec<[ElementId; 4]>,
     pub path: Option<Id>,
     pub props: Option<u64>,
+    pub instance: Option<NodeInstance>,
     pub deps: Vec<Dep>,
+    pub own_deps: Vec<Dep>,
+    pub env: Option<std::sync::Arc<crate::env::Env>>,
+    pub(crate) build_env: Option<std::sync::Arc<crate::env::Env>>,
 }
 
 impl Default for ElementTree {
@@ -288,6 +401,19 @@ pub trait Template: 'static + Sized {
         None
     }
 
+    /// Whether the retained props compare equal to this declaration's value.
+    ///
+    /// Templates whose props are not retained answer `false`; only a component can
+    /// compare its concrete value against the one the retained tree kept.
+    fn same_props(&self, _retained: &NodeInstance) -> bool {
+        false
+    }
+
+    /// The value to keep on the retained node, when this template has one.
+    fn retained_instance(&self) -> Option<NodeInstance> {
+        None
+    }
+
     /// Write this component's root and children into `tree`.
     fn declare(self, cx: &mut Cx<'_>, tree: &mut ElementTree) -> ElementId;
 
@@ -306,16 +432,34 @@ pub trait Template: 'static + Sized {
         let key = self.key();
         let props = self.props_fingerprint();
         let path = node_path(cx.scope(), key, position, template);
-        if cx.reuse(path, props) {
+        let retained = cx.reuse_instance(path);
+        let same_props = || {
+            retained
+                .as_ref()
+                .is_none_or(|previous| self.same_props(previous))
+        };
+        if cx.reuse(path, props, same_props) {
             return tree.declare_reused(template, key, path);
         }
+        drop(retained);
+        let instance = self.retained_instance();
+        let rebuildable = instance.as_ref().is_some_and(NodeInstance::can_rebuild);
+        // A scope that can answer a write itself owns its signal reads. Every other
+        // scope lets the write reach the enclosing component, so the full pass can
+        // get there.
+        let owns_reads = rebuildable;
         let root = cx.with_scope(path, |cx| {
             cx.begin_component();
             let root = self.declare(cx, tree);
-            let deps = cx.end_component();
-            tree.set_component(root, path, props, deps);
+            let reads = cx.end_component(owns_reads);
+            tree.set_component(root, path, props, reads.all, reads.own);
+            tree.node_mut(root).build_env = cx.env.clone();
+            tree.set_env_if_absent(root, cx.env.clone());
             root
         });
+        if let Some(value) = instance {
+            tree.set_instance(root, value);
+        }
         tree.stamp_root(root, template, key);
         root
     }
@@ -327,7 +471,12 @@ pub trait DynTemplate: 'static {
     fn build(self: Box<Self>, cx: &mut Cx<'_>, tree: &mut ElementTree) -> ElementId;
 
     /// Write this template as the child at `position` among its siblings.
-    fn build_at(self: Box<Self>, cx: &mut Cx<'_>, tree: &mut ElementTree, position: u32) -> ElementId;
+    fn build_at(
+        self: Box<Self>,
+        cx: &mut Cx<'_>,
+        tree: &mut ElementTree,
+        position: u32,
+    ) -> ElementId;
 
     /// The component type behind the box; a host stamps it onto the root.
     fn template_id(&self) -> TemplateId;
@@ -337,6 +486,22 @@ pub trait DynTemplate: 'static {
 
     /// The props fingerprint, as the concrete template answers it.
     fn props_fingerprint(&self) -> Option<u64>;
+
+    /// Compare the retained props with this value, when the template has a value.
+    fn same_props(&self, retained: &NodeInstance) -> bool;
+
+    /// The retained value this declaration contributes, when it has one.
+    fn retained_instance(&self) -> Option<NodeInstance> {
+        None
+    }
+
+    /// Declare the root this template stands for, without the path and component
+    /// bookkeeping a positioned child gets.
+    ///
+    /// A transparent wrapper contributes the identity of what it wraps, so it
+    /// declares through here: one retained node keeps one declaration scope, and
+    /// the reads made inside it are attributed to the path the node will carry.
+    fn declare(self: Box<Self>, cx: &mut Cx<'_>, tree: &mut ElementTree) -> ElementId;
 }
 
 impl<T: Template> DynTemplate for T {
@@ -344,8 +509,17 @@ impl<T: Template> DynTemplate for T {
         <T as Template>::build(*self, cx, tree)
     }
 
-    fn build_at(self: Box<Self>, cx: &mut Cx<'_>, tree: &mut ElementTree, position: u32) -> ElementId {
+    fn build_at(
+        self: Box<Self>,
+        cx: &mut Cx<'_>,
+        tree: &mut ElementTree,
+        position: u32,
+    ) -> ElementId {
         <T as Template>::build_at(*self, cx, tree, position)
+    }
+
+    fn declare(self: Box<Self>, cx: &mut Cx<'_>, tree: &mut ElementTree) -> ElementId {
+        <T as Template>::declare(*self, cx, tree)
     }
 
     fn template_id(&self) -> TemplateId {
@@ -358,6 +532,14 @@ impl<T: Template> DynTemplate for T {
 
     fn props_fingerprint(&self) -> Option<u64> {
         <T as Template>::props_fingerprint(self)
+    }
+
+    fn same_props(&self, retained: &NodeInstance) -> bool {
+        <T as Template>::same_props(self, retained)
+    }
+
+    fn retained_instance(&self) -> Option<NodeInstance> {
+        <T as Template>::retained_instance(self)
     }
 }
 
@@ -376,8 +558,16 @@ impl Template for Box<dyn DynTemplate> {
         (**self).props_fingerprint()
     }
 
-    fn declare(self, _cx: &mut Cx<'_>, _tree: &mut ElementTree) -> ElementId {
-        unreachable!("a boxed template builds through DynTemplate::build_at")
+    fn same_props(&self, retained: &NodeInstance) -> bool {
+        (**self).same_props(retained)
+    }
+
+    fn retained_instance(&self) -> Option<NodeInstance> {
+        (**self).retained_instance()
+    }
+
+    fn declare(self, cx: &mut Cx<'_>, tree: &mut ElementTree) -> ElementId {
+        DynTemplate::declare(self, cx, tree)
     }
 
     fn build_at(self, cx: &mut Cx<'_>, tree: &mut ElementTree, position: u32) -> ElementId {
@@ -419,6 +609,66 @@ impl Default for Children {
     }
 }
 
+/// The lifecycle hooks a retained component value can answer.
+///
+/// `ui-core` carries the trait object; the component layer implements it.
+pub trait NodeHooks {
+    fn on_mount(&self, cx: &mut Cx<'_>);
+    fn on_unmount(&self, cx: &mut Cx<'_>);
+}
+
+/// A retained value that can produce its own declaration again.
+///
+/// A signal write queues the scopes that read it, and the reconciler rebuilds
+/// exactly those subtrees. The closure or component value that declared the
+/// node is the only thing that can answer its view again.
+pub(crate) trait NodeRebuild {
+    fn rebuild(&self) -> Box<dyn DynTemplate>;
+}
+
+#[derive(Clone)]
+pub struct NodeInstance {
+    value: std::sync::Arc<dyn std::any::Any>,
+    kind: TemplateId,
+    hooks: Option<std::sync::Arc<dyn NodeHooks>>,
+    rebuild: Option<std::sync::Arc<dyn NodeRebuild>>,
+}
+
+impl NodeInstance {
+    pub(crate) fn with_hooks<T: NodeHooks + NodeRebuild + 'static>(value: T) -> Self {
+        let value = std::sync::Arc::new(value);
+        Self {
+            kind: TemplateId::of::<T>(),
+            hooks: Some(value.clone()),
+            rebuild: Some(value.clone()),
+            value,
+        }
+    }
+
+    pub(crate) fn rebuild(&self) -> Option<Box<dyn DynTemplate>> {
+        self.rebuild.as_ref().map(|value| value.rebuild())
+    }
+
+    pub(crate) fn rebuilder(&self) -> Option<std::sync::Arc<dyn NodeRebuild>> {
+        self.rebuild.clone()
+    }
+
+    pub(crate) fn can_rebuild(&self) -> bool {
+        self.rebuild.is_some()
+    }
+
+    pub(crate) fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        if self.kind != TemplateId::of::<T>() {
+            return None;
+        }
+        self.value.downcast_ref::<T>()
+    }
+
+    pub(crate) fn hooks(&self) -> Option<&dyn NodeHooks> {
+        self.hooks.as_deref()
+    }
+}
+
 /// One retained element.
 pub struct Node {
     pub id: NodeId,
@@ -430,14 +680,29 @@ pub struct Node {
     pub template: TemplateId,
     pub element: Element,
     pub children: SmallVec<[NodeId; 8]>,
+    /// Selector metadata resolved from the latest declaration.
+    pub style: Option<crate::view::StyleFacts>,
+    /// Inline declarations from the view builder.
+    pub decl: Option<crate::view::Decl>,
+    /// The style the last pass resolved, which this node's children read as their parent.
+    pub(crate) style_record: Option<crate::style::StyleRecord>,
+    /// Why this node must style again next pass; cleared by the pass.
+    pub(crate) restyle: crate::style::Restyle,
+    /// Subtree stylesheet installed by the view builder.
+    pub stylesheet: Option<crate::view::StyleEnv>,
     /// The handlers the latest declaration installed; refreshed every pass.
     pub handlers: Handlers,
     /// The declaration path of the component, when this node was built by one.
     pub(crate) path: Option<Id>,
-    /// Fingerprint of the props the last declaration was given; `None` never reuses.
     pub(crate) props: Option<u64>,
+    /// The retained component value, when this node was built by a component.
+    pub instance: Option<NodeInstance>,
     /// Everything the component and its descendants read when it was declared.
     pub(crate) deps: Vec<Dep>,
+    /// What the component's own declaration read, as opposed to its subtree.
+    pub(crate) own_deps: Vec<Dep>,
+    pub env: Option<std::sync::Arc<crate::env::Env>>,
+    pub(crate) build_env: Option<std::sync::Arc<crate::env::Env>>,
     /// Kept for an exit leg, detached from the live parent.
     pub held: bool,
 }
@@ -481,9 +746,16 @@ pub(crate) struct NodeInit {
     pub template: TemplateId,
     pub element: Element,
     pub handlers: Handlers,
+    pub style: Option<crate::view::StyleFacts>,
+    pub decl: Option<crate::view::Decl>,
+    pub stylesheet: Option<crate::view::StyleEnv>,
     pub path: Option<Id>,
     pub props: Option<u64>,
+    pub instance: Option<NodeInstance>,
     pub deps: Vec<Dep>,
+    pub own_deps: Vec<Dep>,
+    pub env: Option<std::sync::Arc<crate::env::Env>>,
+    pub(crate) build_env: Option<std::sync::Arc<crate::env::Env>>,
 }
 
 /// The retained element arena.
@@ -511,9 +783,16 @@ impl ElementArena {
             template,
             element,
             handlers,
+            style,
+            decl,
+            stylesheet,
             path,
             props,
+            instance,
             deps,
+            own_deps,
+            env,
+            build_env,
         } = init;
         let (index, generation) = match self.free.pop() {
             Some(index) => (index, self.slots[index as usize].generation),
@@ -536,9 +815,18 @@ impl ElementArena {
             element,
             children: SmallVec::new(),
             handlers,
+            style,
+            decl,
+            style_record: None,
+            restyle: crate::style::Restyle::None,
+            stylesheet,
             path,
             props,
             deps,
+            own_deps,
+            env,
+            build_env,
+            instance,
             held: false,
         });
         id
@@ -560,7 +848,6 @@ impl ElementArena {
             .filter(|node| node.id == id)
     }
 
-    #[cfg(test)]
     pub(crate) fn remove(&mut self, id: NodeId) -> Option<Node> {
         let slot = self.slots.get_mut(id.index())?;
         let is_current = slot.node.as_ref().is_some_and(|node| node.id == id);
@@ -574,7 +861,6 @@ impl ElementArena {
     }
 
     /// Remove `id` and every descendant; returns the number removed.
-    #[cfg(test)]
     pub(crate) fn remove_subtree(&mut self, id: NodeId) -> usize {
         let children = self
             .get(id)

@@ -292,6 +292,10 @@ pub struct AppOptions {
     pub renderer: RendererOptions,
     pub quit: QuitPolicy,
     pub script: Option<Script>,
+    /// The application API's style pass, installed on template windows.
+    pub style_resolver: Option<Rc<crate::style_pass::CssStyleResolver>>,
+    /// The application API's root style environment.
+    pub style_env: Option<Arc<ui_core::Env>>,
 }
 
 impl AppOptions {
@@ -387,6 +391,8 @@ impl Default for AppOptions {
             renderer: RendererOptions::default(),
             quit: QuitPolicy::default(),
             script: None,
+            style_resolver: None,
+            style_env: None,
         }
     }
 }
@@ -542,6 +548,9 @@ pub(crate) struct Control {
     /// The words of the engine's built-in text rows, and a pending change.
     pub text_menu_labels: Option<TextMenuLabels>,
     pub labels_changed: bool,
+    /// The application API's style pass and root environment, shared with new windows.
+    pub style_resolver: Option<Rc<crate::style_pass::CssStyleResolver>>,
+    pub style_env: Option<Arc<ui_core::Env>>,
     pub signals: SharedSignals,
     pub system_theme: ThemeHandle,
     pub effective_theme: ThemeHandle,
@@ -638,6 +647,8 @@ impl Control {
             menu_changed: false,
             text_menu_labels: None,
             labels_changed: false,
+            style_resolver: options.style_resolver.clone(),
+            style_env: options.style_env.clone(),
             signals: ui_core::SignalStore::shared(),
             system_theme,
             effective_theme,
@@ -826,6 +837,7 @@ impl WindowCtx {
 }
 
 /// The process as a callback sees it: services, windows and the policies in force.
+#[derive(Clone)]
 pub struct AppCtx {
     services: Services,
     control: Rc<std::cell::RefCell<Control>>,

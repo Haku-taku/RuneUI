@@ -44,8 +44,55 @@ pub mod sense;
 pub mod signal;
 pub mod slot;
 pub mod state;
+pub mod style;
 pub mod text;
 pub mod text_input;
+pub mod view;
+
+/// The boundary a host supplies so a build can translate a message id.
+pub trait TranslationSource: Send + Sync {
+    fn text(&self, id: &str) -> String;
+
+    fn text_with(&self, id: &str, args: &[(&str, TranslationArg<'_>)]) -> String;
+}
+
+/// A Fluent-compatible argument, without naming Fluent at the UI boundary.
+pub enum TranslationArg<'a> {
+    Str(&'a str),
+    Number(f64),
+}
+
+impl<'a> From<&'a str> for TranslationArg<'a> {
+    fn from(value: &'a str) -> Self {
+        Self::Str(value)
+    }
+}
+
+macro_rules! translation_number {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl From<$ty> for TranslationArg<'_> {
+                fn from(value: $ty) -> Self {
+                    Self::Number(value as f64)
+                }
+            }
+        )*
+    };
+}
+
+translation_number!(f32, f64, i32, u32, i64, u64, isize, usize);
+
+/// Named translation arguments: `args![size, modified]`.
+///
+/// Each argument's name is its variable name, so the message's Fluent placeables
+/// read `{ $size }` and the call site reads like the sentence it fills.
+#[macro_export]
+macro_rules! args {
+    ($($name:ident),* $(,)?) => {
+        &[$( (stringify!($name), $crate::TranslationArg::from($name)) ),*]
+    };
+}
+
 pub use change::Change;
 pub use sense::Sense;
 pub mod reconcile;
@@ -91,16 +138,16 @@ pub use math::{
 pub use memo::{CachedKey, DeclCache, Dep};
 pub use menu::{MenuIcon, MenuItem, MenuRow};
 pub use paint::{PaintDecl, PaintProperty, PaintState, PaintStyle, PaintTransitions};
-pub use reconcile::Reconciler;
+pub use reconcile::{DirtyOutcome, Reconciler};
 pub use router::Router;
 pub use selection::{
     SelectionFragment, SelectionGeometry, SelectionPaint, SelectionPainter, SelectionPainterRef,
     SelectionPrim, TextSelection, flat_selection,
 };
 pub use shortcut::{KeyChord, ShortcutBinding, ShortcutId, ShortcutScope};
-pub use signal::{SharedSignals, Signal, SignalStore};
+pub use signal::{Memo, SharedSignals, Signal, SignalStamp, SignalStore, State as SignalState};
 pub use slot::{SlotFills, SlotName, slot_id};
-pub use state::State;
+pub use state::ComputedState as ElementState;
 pub use template::{DynTemplate, ElementId, ElementTree, Template, TemplateId, props_hash};
 pub use text::{
     AtomBox, Decoration, Family, Features, FontStyle, GenericFamily, GlyphOutline, InlineAtom,

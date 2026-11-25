@@ -75,6 +75,8 @@ pub struct TemplateFrame {
     canvases: Vec<CanvasFrame>,
     /// A build changed something since the last frame asked to be built.
     dirty: bool,
+    /// A router fact moved; only the scopes that read routed state re-declare.
+    routing_changed: bool,
     /// Something in the node model is still travelling.
     animating: bool,
     /// Input is held by a modal above this window.
@@ -87,6 +89,10 @@ pub struct TemplateFrame {
     close: bool,
     /// The clock the last build read, for the animation store.s own deadlines.
     now: f64,
+    /// The style pass this lane runs after reconcile, when the app installed one.
+    style_resolver: Option<Rc<crate::style_pass::CssStyleResolver>>,
+    /// The root environment the style pass and providers inherit from.
+    style_env: Option<Arc<ui_core::Env>>,
 }
 
 impl TemplateFrame {
@@ -104,12 +110,15 @@ impl TemplateFrame {
             cursor: CursorShape::Arrow,
             canvases: Vec::new(),
             dirty: true,
+            routing_changed: false,
             animating: false,
             blocked: false,
             copies: Vec::new(),
             nudges: Vec::new(),
             close: false,
             now: 0.0,
+            style_resolver: None,
+            style_env: None,
         }
     }
 
@@ -151,6 +160,16 @@ impl TemplateFrame {
         self.blocked = blocked;
     }
 
+    /// Install the application API's CSS style pass and root environment.
+    pub fn set_style_pass(
+        &mut self,
+        resolver: Option<Rc<crate::style_pass::CssStyleResolver>>,
+        env: Option<Arc<ui_core::Env>>,
+    ) {
+        self.style_resolver = resolver;
+        self.style_env = env;
+    }
+
     pub fn set_pointer(&mut self, pointer: Option<Point>) {
         self.pointer = pointer;
     }
@@ -183,7 +202,7 @@ impl TemplateFrame {
 
     /// Whether a build is owed: an event changed routing or a handler asked for one.
     pub fn is_dirty(&self) -> bool {
-        self.dirty || self.signals_changed()
+        self.dirty || self.routing_changed || self.signals_changed()
     }
 
     /// Whether the node model is still travelling.
@@ -250,7 +269,7 @@ impl TemplateFrame {
         }
         // Hover, focus, capture and drag changes repaint what reads them even when no
         // handler ran, so the state is what decides the frame, not the handler's answer.
-        self.dirty |= before != self.route_key();
+        self.routing_changed |= before != self.route_key();
         self.cursor = cursor_for(&self.reconciler, self.router.hovered());
         ran
     }
@@ -330,8 +349,7 @@ impl TemplateFrame {
         self.pointer = pointer;
         self.now = now;
         self.dirty = false;
-        // A signal write from outside the routing events still owes this frame.
-        self.signals.borrow_mut().take_changed();
+        let routing_changed = std::mem::take(&mut self.routing_changed);
         let routing = self.routing();
         let mut cx = Cx::new(
             &mut self.anim,
@@ -345,9 +363,49 @@ impl TemplateFrame {
         );
         cx.attach_signals(Rc::clone(&self.signals));
         cx.route(routing);
-        let root = view(&mut cx);
+        if let Some(preference) = crate::style_pass::motion_preference(self.style_env.as_deref()) {
+            cx.anim_mut()
+                .set_motion(ui_core::anim::MotionPreference::new(
+                    matches!(preference, ui_core::view::MotionPreference::Reduced),
+                    1.0,
+                ));
+        }
+        cx.attach_style_resolver(
+            self.style_resolver
+                .clone()
+                .map(|resolver| resolver as Rc<dyn ui_core::style::StyleResolver>),
+            self.style_env.clone(),
+        );
+        // 每帧验证快照读取；provider 写入也可能与尺寸或时钟变化同时发生。
+        // 信号与快照只重建读取者，未读取 provider 的组件只需样式 pass。
+        self.reconciler.queue_routing_dirty(&mut cx);
+        let partial = self.reconciler.try_render_dirty(&mut cx);
+        // A style-only frame needs a tree to restyle and no scope the local pass
+        // declined: a queued reader that cannot re-declare itself is answered by the
+        // full build, not by restyling around it.
+        let style_only = partial == ui_core::DirtyOutcome::Idle
+            && self.reconciler.root().is_some()
+            && (routing_changed || self.signals.borrow().style_changed());
+        let full = partial != ui_core::DirtyOutcome::Rebuilt && !style_only;
+        if full {
+            // The declaration reads the root style layer — translations and the initial
+            // preferences — so the render runs inside it rather than beside it.
+            let reconciler = &mut self.reconciler;
+            let run = |cx: &mut Cx<'_>| {
+                let root = view(cx);
+                reconciler.render(root, cx);
+            };
+            match self.style_env.clone() {
+                Some(env) => {
+                    cx.with_env(env, run);
+                }
+                None => run(&mut cx),
+            }
+        } else if style_only {
+            self.reconciler.restyle(&mut cx);
+        }
+        // reconciler 将复用、重建和退场作用域的资源合并为完整快照。
         self.surface.declare(&cx);
-        self.reconciler.render(root, &mut cx);
         self.copies = cx
             .take_copies()
             .into_iter()
@@ -360,7 +418,7 @@ impl TemplateFrame {
         self.close |= cx.take_close_request();
         // Paint values a transition is moving are advanced before layout, so this frame
         // draws them and the next one is asked for while they still travel.
-        self.animating = self.reconciler.advance_paint(&mut self.anim, now);
+        self.animating = self.reconciler.advance_paint(&mut cx);
         let viewport = Rect::new(0.0, 0.0, width as f32, height as f32);
         if let Some(root) = self.reconciler.root() {
             self.engine.solve(

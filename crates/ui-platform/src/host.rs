@@ -291,6 +291,10 @@ pub struct OpenOptions {
     pub template: bool,
     /// The process's signal store; a template window builds its components against it.
     pub signals: Option<ui_core::SharedSignals>,
+    /// The application API's style pass, installed on a template lane.
+    pub style_resolver: Option<Rc<crate::style_pass::CssStyleResolver>>,
+    /// The application API's root style environment, for the frame and style pass.
+    pub style_env: Option<Arc<ui_core::Env>>,
 }
 
 impl Default for OpenOptions {
@@ -307,6 +311,8 @@ impl Default for OpenOptions {
             text_menu_labels: None,
             template: false,
             signals: None,
+            style_resolver: None,
+            style_env: None,
         }
     }
 }
@@ -531,6 +537,9 @@ fn engine_for(
             .take()
             .ok_or("a template window needs the process signal store")?;
         engine.enable_template(signals);
+        if let Some(lane) = engine.template_mut() {
+            lane.set_style_pass(options.style_resolver.take(), options.style_env.take());
+        }
     }
     // The loop reconciles a panel binding for every frame it presents, so its windows can
     // show a panel on a surface of their own; an engine built without it keeps panels inside

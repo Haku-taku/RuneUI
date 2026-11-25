@@ -7,6 +7,7 @@ use crate::symbol::Symbol;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ElementMeta<'a> {
     pub type_name: Option<Symbol>,
+    pub role: Option<Symbol>,
     pub id: Option<Symbol>,
     pub classes: &'a [Symbol],
     pub states: StateSet,
@@ -32,7 +33,8 @@ impl Selector {
                 specificity.ids += 1;
             }
             specificity.classes += compound.classes.len() as u16 + compound.pseudos.len() as u16;
-            specificity.types += u16::from(compound.type_name.is_some());
+            specificity.types += u16::from(compound.type_name.is_some())
+                + u16::from(compound.role.is_some());
         }
         specificity
     }
@@ -88,6 +90,11 @@ impl Compound {
     pub fn matches(&self, element: &ElementMeta<'_>) -> bool {
         if let Some(type_name) = self.type_name
             && element.type_name != Some(type_name)
+        {
+            return false;
+        }
+        if let Some(role) = self.role
+            && element.role != Some(role)
         {
             return false;
         }

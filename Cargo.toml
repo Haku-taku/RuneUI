@@ -13,6 +13,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 ui-color-hct = { path = "crates/ui-color-hct" }
+ui-css = { path = "crates/ui-css" }
 ui-design = { path = "crates/ui-design" }
 ui-core = { path = "crates/ui-core" }
 ui-i18n = { path = "crates/ui-i18n" }

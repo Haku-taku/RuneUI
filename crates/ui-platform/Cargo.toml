@@ -12,6 +12,8 @@ description = "Presentation targets and the CPU window/surface app loop."
 log = "0.4"
 rustc-hash.workspace = true
 ui-core = { workspace = true }
+ui-css = { workspace = true }
+ui-style = { workspace = true }
 ui-math = { path = "../ui-math" }
 # The host-editing contract: the text shaper a formula's text is measured with.
 math-core = { workspace = true }

@@ -20,6 +20,7 @@ pub mod transition;
 pub mod value;
 pub mod variable;
 
+pub use cascade::cascade_path;
 pub use computed::ComputedStyle;
 pub use diagnostics::{Diagnostic, Diagnostics, Span};
 pub use element::{ElementStyle, Sheet, StyleEnv, cascade_element, element_layer, sheet_layer};
