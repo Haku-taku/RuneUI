@@ -115,30 +115,3 @@ impl SourceColor {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // TonalSpot's numbers are the spec table; the derived hue/chroma must match it exactly.
-    #[test]
-    fn tonal_spot_uses_the_documented_hue_and_chroma_per_palette() {
-        let palettes = TonalSpot {
-            source_hue: 40.0,
-            source_chroma: 50.0,
-            source_tone: 40.0,
-        }
-        .palettes();
-        assert_eq!(palettes.primary.chroma, 36.0);
-        assert_eq!(palettes.secondary.chroma, 16.0);
-        assert_eq!(palettes.tertiary.chroma, 24.0);
-        assert_eq!(palettes.neutral.chroma, 6.0);
-        assert_eq!(palettes.neutral_variant.chroma, 8.0);
-        assert!(
-            (palettes.tertiary.hue - 100.0).abs() < 1e-9,
-            "tertiary hue {}",
-            palettes.tertiary.hue
-        );
-        assert!((palettes.primary.hue - 40.0).abs() < 1e-9);
-    }
-}

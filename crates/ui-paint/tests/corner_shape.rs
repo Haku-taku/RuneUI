@@ -4,9 +4,9 @@
 //! kinds, so the tests check the *geometry* each k produces rather than a switch.
 
 use ui_core::NodeId;
-use ui_core::damage::Damage;
-use ui_core::draw::{DrawList, RectPrim};
-use ui_core::geom::{Color, CornerShape, Corners, Rect};
+use ui_core::foundation::geom::{Color, CornerShape, Corners, Rect};
+use ui_core::render::damage::Damage;
+use ui_core::render::draw::{DrawList, RectPrim};
 use ui_paint::{CpuRenderer, Pixels};
 
 const SIDE: u32 = 40;

@@ -16,6 +16,7 @@ in vec4 v_stops;
 in vec2 v_extent;
 in vec2 v_notch;
 in vec2 v_flip;
+in float v_scale;
 out vec4 frag;
 
 // Coverage-weighted premultiplied colour so one blend equation covers rects
@@ -31,10 +32,12 @@ float remap(float u, float lo, float hi) {
 }
 
 void main() {
-    float d = sd_round_box(v_local, v_half, v_radius, v_shape);
-    // One device pixel of feather; the SDF is already in pixel units.
+    // The SDF is evaluated in the box's own space; the affine's mean scale
+    // brings it to device pixels for the one-pixel feather.
+    float d = sd_round_box(v_local, v_half, v_radius, v_shape) * v_scale;
+    // One device pixel of feather.
     float outer = clamp(AA - d, 0.0, 1.0);
-    float width = v_border_w;
+    float width = v_border_w * v_scale;
     // A gradient is sampled in the box's own space: v_local is centred, v_half is the
     // half extent, so t runs 0..1 across the box on the chosen axis.
     // `along` is the distance from the box's near edge; `span` is either the box's own
@@ -42,6 +45,10 @@ void main() {
     bool vertical = v_grad.x < 0.5;
     float along = vertical ? (v_local.y + v_half.y) : (v_local.x + v_half.x);
     float box = vertical ? 2.0 * v_half.y : 2.0 * v_half.x;
+    if (v_grad.x > 1.5) {
+        along = length(v_local);
+        box = min(v_half.x, v_half.y);
+    }
     // A mirrored brush measures the same run from the far edge; the box mirrors with it.
     float along_f = v_flip.x > 0.5 ? box - along : along;
     float along_b = v_flip.y > 0.5 ? box - along : along;
@@ -62,7 +69,7 @@ void main() {
         // antialiased skirt, which reaches past the band and would otherwise survive as a line.
         float local_x = v_local.x + v_half.x;
         if (v_notch.y > v_notch.x && local_x >= v_notch.x && local_x <= v_notch.y
-            && v_local.y <= -v_half.y + width + 0.5) {
+            && v_local.y <= -v_half.y + v_border_w + 0.5 / v_scale) {
             ring = 0.0;
         }
         vec4 stroke = v_border;

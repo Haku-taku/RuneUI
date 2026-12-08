@@ -41,11 +41,9 @@ impl FileOperator for UnixOperator {
             Ok(()) => Ok(()),
             // The home trash can be on another device; the specification lets the trashing
             // copy instead of renaming, and the copy is only removed after it is complete.
-            Err(error)
-                if error.raw_os_error() == Some(rustix::io::Errno::XDEV.raw_os_error()) =>
-            {
-                if let Err(error) = copy_tree(&absolute, &files.join(&name))
-                    .and_then(|()| remove_any(&absolute))
+            Err(error) if error.raw_os_error() == Some(rustix::io::Errno::XDEV.raw_os_error()) => {
+                if let Err(error) =
+                    copy_tree(&absolute, &files.join(&name)).and_then(|()| remove_any(&absolute))
                 {
                     let _ = std::fs::remove_file(&info_path);
                     return Err(error);
@@ -172,11 +170,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let month_prime = (5 * day_of_year + 2) / 153;
     let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
     let month = month_prime + if month_prime < 10 { 3 } else { -9 };
-    (
-        year + i64::from(month <= 2),
-        month as u32,
-        day as u32,
-    )
+    (year + i64::from(month <= 2), month as u32, day as u32)
 }
 
 fn copy_tree(source: &Path, destination: &Path) -> Result<(), OpError> {

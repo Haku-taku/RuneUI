@@ -1,0 +1,19 @@
+.anchor:has(.leaf) { opacity: 0.2; }
+.anchor:has(> .leaf) { width: 2px; }
+.anchor:has(+ .peer) { height: 3px; }
+.anchor:has(~ .peer > .leaf) { min-width: 4px; }
+.anchor:has(> .branch + .branch .leaf) { max-width: 5px; }
+.anchor:not(:has(.blocked)) { min-height: 6px; }
+.anchor:has(:not(.branch, .leaf)) { max-height: 7px; }
+.anchor:has(.leaf, #unmatched) { color: red; }
+.anchor.anchor { color: blue; }
+.anchor:where(:has(.leaf)) { padding: 8px; }
+.anchor:has(+ .peer + .peer .leaf) { margin: 9px; }
+.anchor:has(.anchor .leaf) { border-width: 10px; }
+.anchor:has(> .branch):has(.leaf) { outline-width: 11px; }
+@scope (.anchor) {
+    &:has(> .leaf:is(:scope > .leaf)) { opacity: 0.4; }
+}
+.anchor {
+    &:has(> &) { opacity: 0.6; }
+}

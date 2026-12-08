@@ -12,8 +12,8 @@
 //! module.
 
 use ui_core::Id;
-use ui_core::event::PointerButton;
-use ui_core::geom::Point;
+use ui_core::foundation::geom::Point;
+use ui_core::input::event::PointerButton;
 use ui_core::menu::MenuItem;
 
 /// A picture for the tray, as the app supplies it.

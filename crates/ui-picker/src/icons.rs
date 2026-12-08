@@ -1,8 +1,8 @@
 //! The marks the sidebar and the rows draw: a glyph per place, and the fallback per file.
 
 use ui_i18n::Msg;
-use ui_platform::places::PlaceKind;
 use ui_platform::FileKind;
+use ui_platform::places::PlaceKind;
 use ui_widgets::{IconSet, IconSource, file_icon};
 
 /// The framework's own mark for a file type, when neither a thumbnail nor a type icon exists.

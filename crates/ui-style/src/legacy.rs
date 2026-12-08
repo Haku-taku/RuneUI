@@ -2,7 +2,7 @@
 //! not in the widgets, is what makes a style switch possible.
 
 use ui_core::Weight;
-use ui_core::geom::{Color, CornerShape, Insets};
+use ui_core::foundation::geom::{Color, CornerShape, Insets};
 
 use crate::Style;
 use crate::capability::Capability;

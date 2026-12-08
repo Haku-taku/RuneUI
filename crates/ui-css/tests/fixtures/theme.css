@@ -1,18 +1,72 @@
+@layer components, app;
+@layer components {
+    @layer { .button { opacity: 0.2; } }
+    @media (min-width: 600px) {
+        @layer tokens.base { .button { opacity: 0.4; } }
+        @media (prefers-color-scheme: dark) {
+            @layer tokens\.base { .button { opacity: 0.6; } }
+        }
+    }
+}
+
 .button {
+    box-sizing: border-box;
+    scroll-behavior: smooth;
+    overscroll-behavior: contain none;
+    transform: translateX(calc(50% - 1em)) translateY(2rem) scale(1.2, 0.8) rotate(10deg);
+    transform-origin: center bottom;
+    --local-accent: var(--accent);
+    --empty: ;
+    --reset: initial;
+    --parent: inherit;
+    --default: unset;
     background-color: var(--accent);
+    color: hsl(none none 50% / none);
+    background-image: linear-gradient(to right, hsl(480deg 100% 50% / 25%), hwb(240 25% 25% / 50%));
     border-radius: 6px;
-    padding: 8px 12px;
-    transition: background-color 100ms linear, opacity 200ms ease-out;
+    border: solid hsla(720, 0%, 100%, 1) 2px;
+    outline: 2px solid currentColor;
+    outline-offset: 4px;
+    box-shadow: 3px 4px 8px 2px #102030, inset -2px -3px 5px hwb(240 75% 75%);
+    visibility: visible;
+    text-decoration: underline;
+    text-decoration-style: wavy;
+    font-size: calc(1rem + 2px);
+    padding: 0.5em max(0.5rem, 12px);
+    margin: 4px auto;
+    position: relative;
+    inset: 3px 5px;
+    left: 7px;
+    overflow: hidden scroll;
+    z-index: 4;
+    align-items: center;
+    align-self: start;
+    justify-self: flex-end;
+    flex: 2 0.5 20px;
+    gap: 12px;
+    width: calc(100% - (1em + 4px));
+    aspect-ratio: 16 / 9;
+    interpolate-size: allow-keywords;
+    min-width: clamp(80px, 120px, 160px);
+    max-width: min(75%, 50%);
+    transition: background-color 100ms cubic-bezier(0.33, 0, 0.67, 1), opacity 200ms ease-out, box-shadow 400ms ease, transform 300ms linear, transform-origin 600ms linear, outline 350ms ease, outline-offset 450ms linear;
 }
 
 .button.primary:hover {
-    background-color: #2f6f4f;
-    opacity: 0.9;
+    background-color: hsl(30 100% 50% / 90%);
+    opacity: calc(9 / 10);
+    visibility: hidden;
+    place-self: center end;
 }
 
 #composer > .button:focus-visible {
     border-radius: 4px;
+    border-color: currentColor;
     cursor: pointer;
+}
+
+.dashed {
+    border-style: dashed;
 }
 
 @media (prefers-color-scheme: dark) and (min-width: 600px) {

@@ -1,6 +1,6 @@
 //! The pressed/hovered/focused control. Its look comes entirely from the pack.
 
-use ui_core::geom::Corners;
+use ui_core::foundation::geom::Corners;
 
 use ui_core::{Decl, Id, NodeKind};
 use ui_style::{RoleDict, RoleName, Style};
@@ -43,7 +43,7 @@ impl Button {
         let mut fill = pick_fill(&pack.roles, state, hover).unwrap_or_else(|| {
             pack.colour_or(
                 ui_design::CommonColor::Accent,
-                ui_core::geom::Color::TRANSPARENT,
+                ui_core::foundation::geom::Color::TRANSPARENT,
             )
         });
         let mut foreground = pack
@@ -52,17 +52,17 @@ impl Button {
             .unwrap_or_else(|| {
                 pack.colour_or(
                     ui_design::CommonColor::OnAccent,
-                    ui_core::geom::Color::TRANSPARENT,
+                    ui_core::foundation::geom::Color::TRANSPARENT,
                 )
             });
         let mut border = if state.focus_visible {
             pack.roles
                 .get(RoleName(roles::FOCUS))
-                .unwrap_or(ui_core::geom::Color::TRANSPARENT)
+                .unwrap_or(ui_core::foundation::geom::Color::TRANSPARENT)
         } else {
             pack.roles
                 .get(RoleName(roles::BORDER))
-                .unwrap_or(ui_core::geom::Color::TRANSPARENT)
+                .unwrap_or(ui_core::foundation::geom::Color::TRANSPARENT)
         };
         // Disabled: prefer the pack's disabled roles; otherwise dim the live colours.
         if state.disabled {
@@ -95,7 +95,11 @@ impl Button {
 
 /// Press wins outright; hover blends the base toward the hover role by `hover`.
 /// `None` when the pack names no fill at all, so the caller can ask the common plane.
-fn pick_fill(dict: &RoleDict, state: WidgetState, hover: f32) -> Option<ui_core::geom::Color> {
+fn pick_fill(
+    dict: &RoleDict,
+    state: WidgetState,
+    hover: f32,
+) -> Option<ui_core::foundation::geom::Color> {
     let base = dict.get(RoleName(roles::FILL))?;
     if state.pressed {
         return Some(dict.get(RoleName(roles::FILL_PRESSED)).unwrap_or(base));
@@ -108,11 +112,11 @@ fn pick_fill(dict: &RoleDict, state: WidgetState, hover: f32) -> Option<ui_core:
 fn disabled_role(
     pack: &Style,
     id: &'static str,
-    fallback: ui_core::geom::Color,
-) -> ui_core::geom::Color {
+    fallback: ui_core::foundation::geom::Color,
+) -> ui_core::foundation::geom::Color {
     match pack.roles.get(RoleName(id)) {
         Some(c) => c,
-        None => ui_core::geom::Color {
+        None => ui_core::foundation::geom::Color {
             a: fallback.a * 0.38,
             ..fallback
         },
@@ -124,7 +128,7 @@ fn corners(pack: &Style, state: WidgetState) -> Corners {
     let radius = pack.metric_or(ui_design::CommonMetric::Radius, metrics.control.radius);
     if state.pressed {
         // Pressed flattens in Fluent and MD3 alike; the pack's own radius still rules.
-        Corners::all(radius).with_shape(ui_core::geom::CornerShape::ROUND)
+        Corners::all(radius).with_shape(ui_core::foundation::geom::CornerShape::ROUND)
     } else {
         Corners::all(radius).with_shape(metrics.control.corner)
     }
@@ -133,7 +137,7 @@ fn corners(pack: &Style, state: WidgetState) -> Corners {
 mod tests {
     use super::*;
     use ui_core::Id;
-    use ui_core::geom::Color;
+    use ui_core::foundation::geom::Color;
     use ui_style::{MetricsSet, MotionTable, RoleDict};
 
     fn pack() -> Style {

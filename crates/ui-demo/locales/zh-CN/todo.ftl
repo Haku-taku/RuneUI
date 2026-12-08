@@ -1,0 +1,17 @@
+todo-app-title = 嵌套待办
+todo-root = 收件箱
+todo-progress = 已完成 { $done }/{ $total }
+todo-add-task = 添加任务
+todo-add-group = 添加分组
+todo-reset = 重置
+todo-delete = 删除
+todo-empty = 这个分组还没有任务。
+todo-new-group = 分组 { $number }
+todo-new-task = 任务 { $number }
+todo-seed-work = 工作
+todo-seed-home = 家庭
+todo-seed-design = 设计
+todo-seed-plan = 规划发布
+todo-seed-review = 审阅设计稿
+todo-seed-groceries = 采购食品
+todo-seed-call = 预约牙医

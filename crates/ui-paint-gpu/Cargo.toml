@@ -48,5 +48,3 @@ required-features = ["egl-probes"]
 ui-gpu-egl = { path = "../ui-gpu-egl" }
 ui-paint = { workspace = true }
 ui-platform = { workspace = true, features = ["system-fonts"] }
-ui-widgets-fluent = { path = "../ui-widgets-fluent" }
-ui-widgets-glass = { path = "../ui-widgets-glass" }

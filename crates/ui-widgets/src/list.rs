@@ -1,6 +1,6 @@
 //! A fixed-height scroll container of rows; the engine owns the wheel offset.
 
-use ui_core::geom::Corners;
+use ui_core::foundation::geom::{Color, Corners};
 
 use ui_core::{Decl, Id, NodeKind};
 use ui_style::{RoleName, Style};
@@ -10,6 +10,16 @@ use crate::scroll::Scroll;
 pub mod roles {
     pub const FILL: &str = "scrollerFill";
     pub const ROW_TEXT: &str = "rowText";
+}
+
+fn scrollbar_conf(pack: &Style) -> crate::scroll::ScrollbarConf {
+    crate::scroll::ScrollbarConf {
+        thumb: Color {
+            a: 0.4,
+            ..pack.colour_or(ui_design::CommonColor::OnSurface, Color::WHITE)
+        },
+        ..crate::scroll::ScrollbarConf::default()
+    }
 }
 
 /// One scrollable list; the engine owns the offset and the caller owns the rows.
@@ -62,7 +72,7 @@ impl<'a> List<'a> {
             .unwrap_or_else(|| {
                 self.pack.colour_or(
                     ui_design::CommonColor::Surface,
-                    ui_core::geom::Color::TRANSPARENT,
+                    ui_core::foundation::geom::Color::TRANSPARENT,
                 )
             });
         let text = self
@@ -72,7 +82,7 @@ impl<'a> List<'a> {
             .unwrap_or_else(|| {
                 self.pack.colour_or(
                     ui_design::CommonColor::OnSurface,
-                    ui_core::geom::Color::WHITE,
+                    ui_core::foundation::geom::Color::WHITE,
                 )
             });
         let size = self.pack.type_table.get(ui_style::TextRole::Caption).size;
@@ -85,7 +95,7 @@ impl<'a> List<'a> {
         // only contributes its rows and a background.
         let mut list = Scroll::fixed(self.id, self.width, self.height)
             .background(fill, Corners::all(radius))
-            .with_scrollbar(crate::scroll::ScrollbarConf::on(&self.pack));
+            .with_scrollbar(scrollbar_conf(self.pack));
         let row_width = self.width
             - self.pack.metrics.control.padding.left
             - self.pack.metrics.control.padding.right;
@@ -113,7 +123,7 @@ impl<'a> List<'a> {
             let row_id = self.id.with(i);
             list = list.child(
                 Decl::container(row_id, NodeKind::Column)
-                    .size(row_size)
+                    .size(row_size.clone())
                     .child(crate::text::leaf(
                         row_id.with("label"),
                         body.clone(),

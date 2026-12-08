@@ -25,7 +25,7 @@ impl Curve {
     }
 }
 
-/// f64 because a tone is a CAM16 lightness: `ui_core::geom::lerp` is the f32 animation curve,
+/// f64 because a tone is a CAM16 lightness: `ui_core::foundation::geom::lerp` is the f32 animation curve,
 /// and rounding here would blur the contrast steps these levels exist to separate.
 fn lerp(start: f64, stop: f64, amount: f64) -> f64 {
     (1.0 - amount) * start + amount * stop

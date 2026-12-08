@@ -109,7 +109,10 @@ fn user_dirs(home: &Path) -> HashMap<&'static str, PathBuf> {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        let Some(key) = key.trim().strip_prefix("XDG_").and_then(|key| key.strip_suffix("_DIR"))
+        let Some(key) = key
+            .trim()
+            .strip_prefix("XDG_")
+            .and_then(|key| key.strip_suffix("_DIR"))
         else {
             continue;
         };

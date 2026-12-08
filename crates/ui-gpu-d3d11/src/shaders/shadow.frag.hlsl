@@ -12,7 +12,7 @@ float4 main(PsIn input) : SV_Target {
     float d = sd_round_box(input.v_local, input.v_half, input.v_radius, input.v_shape);
     // A Gaussian cast of the silhouette: `blur` is its radius, which CSS and Skia define as
     // two sigma, so the shadow is still gone about `blur` past the edge.
-    float sigma = max(input.v_soft.x, 1e-4) * 0.5;
+    float sigma = max(input.v_blur, 1e-4) * 0.5;
     // A ring caster is the band `ring` deep straddling the silhouette; the difference of the
     // two CDFs is that band blurred, and carries its sub-unit alpha on its own.
     float band = input.v_ring * 0.5;
@@ -27,8 +27,8 @@ float4 main(PsIn input) : SV_Target {
     // box. One pixel of feather, the same the surface's fill uses, so a translucent surface
     // shows no seam where its edge meets the cast.
     if (input.v_cut_half.x > 0.0 && input.v_cut_half.y > 0.0) {
-        float edge = sd_round_box(input.v_cut_local, input.v_cut_half, input.v_radius, input.v_shape);
-        float inside = clamp(AA - edge, 0.0, 1.0);
+        float edge = sd_round_box(input.v_cut_local, input.v_cut_half, input.v_cut_radius, input.v_shape);
+        float inside = clamp((AA - edge) * input.v_scale, 0.0, 1.0);
         a *= input.v_inset > 0.5 ? inside : 1.0 - inside;
     }
     a *= clip_coverage(input.v_device);

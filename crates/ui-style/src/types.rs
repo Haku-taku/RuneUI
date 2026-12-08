@@ -1,7 +1,7 @@
 //! Text and metric tokens: what size a title is, what padding a card carries.
 
 use ui_core::Weight;
-use ui_core::geom::{CornerShape, Insets};
+use ui_core::foundation::geom::{CornerShape, Insets};
 
 /// The named text styles widgets may ask for. Fluent ships eight of these
 /// (`typography.dart:42-78`); five covers what the built-in widgets need today.

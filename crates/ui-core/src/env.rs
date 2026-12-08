@@ -7,13 +7,13 @@
 use std::any::{Any, TypeId};
 use std::sync::{Arc, OnceLock};
 
-use crate::collections::FastMap;
+use crate::foundation::collections::FastMap;
 
 /// A set of typed context properties one layer sets.
 ///
 /// The map is allocated on first use, so a layer that sets nothing pays nothing.
 /// Values are shared behind `Arc`, which lets a resolved snapshot reuse them.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Props {
     values: FastMap<TypeId, Arc<dyn Any>>,
 }
@@ -48,7 +48,11 @@ impl Props {
         out
     }
 
-    fn absorb(&mut self, other: &Self) {
+    pub(crate) fn contains_type(&self, key: TypeId) -> bool {
+        self.values.contains_key(&key)
+    }
+
+    pub(crate) fn absorb(&mut self, other: &Self) {
         for (id, value) in &other.values {
             self.values.insert(*id, Arc::clone(value));
         }

@@ -9,19 +9,26 @@ description = "The window backend an app runs on, chosen by the target and named
 [dependencies]
 # A window shows text the app did not bundle, so the OS face stack is on everywhere.
 ui-core = { workspace = true }
+ui-css = { workspace = true }
+ui-css-macro = { path = "../ui-css-macro" }
 ui-i18n = { workspace = true }
 ui-platform = { workspace = true, features = ["system-fonts"] }
+ui-webview = { workspace = true }
 
 # One backend per target, never both: a backend that names another OS's APIs does not compile
 # there, and an empty library is still a library to link. This is where an app's choice
 # between them is made, so that its own manifests and source make none.
 [target.'cfg(unix)'.dependencies]
+# Linux WebViews default to WPE, including when an app only names the host facade.
 ui-platform-wayland = { workspace = true, features = ["gpu"] }
 
 [target.'cfg(windows)'.dependencies]
 ui-platform-win32 = { workspace = true }
 
 [features]
+webview-cef = ["ui-platform-wayland/webview-cef"]
+webview-wpe = ["ui-platform-wayland/webview-wpe"]
+icu-segmentation = ["ui-core/icu-segmentation"]
 # The desktop's file-type icons, read from its icon theme. Off unless the app has a picker:
 # the reader brings an SVG renderer, and an app that draws no file icons needs none of it.
 file-icons = ["ui-platform-wayland/file-icons"]

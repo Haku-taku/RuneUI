@@ -1,7 +1,8 @@
 //! Clipboard requests, in the portable half: the engine says what it wants, the platform
 //! does it.
 
-pub use ui_core::clipboard::ClipboardContent;
+pub use ui_core::input::clipboard::ClipboardContent;
+pub use ui_core::input::clipboard::{ClipboardReadError, ClipboardRequestId};
 
 /// Which selection a request targets.
 ///
@@ -17,7 +18,7 @@ pub enum ClipboardKind {
 /// One thing the engine asks the platform to do after a dispatch.
 ///
 /// The engine never reads the clipboard itself: a read is a round trip, and `dispatch`
-/// must not block. A read therefore comes back as [`ui_core::Event::Paste`].
+/// must not block. A text read returns a correlated [`ui_core::Event::ClipboardRead`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClipboardCommand {
     /// Put `content` on the clipboard.
@@ -27,6 +28,8 @@ pub enum ClipboardCommand {
     },
     /// Ask for the clipboard's text; the answer is an `Event::Paste`.
     RequestPaste { kind: ClipboardKind },
+    /// Read plain text, returning the same request identity in `Event::ClipboardRead`.
+    ReadText { request: ClipboardRequestId },
 }
 
 impl ClipboardCommand {
@@ -34,6 +37,7 @@ impl ClipboardCommand {
     pub fn kind(&self) -> ClipboardKind {
         match self {
             Self::Copy { kind, .. } | Self::RequestPaste { kind } => *kind,
+            Self::ReadText { .. } => ClipboardKind::Selection,
         }
     }
 }

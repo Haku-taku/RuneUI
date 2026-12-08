@@ -16,7 +16,7 @@ nothing is silently lost. TonalSpot takes neither branch.
 """
 import json, pathlib, re
 
-ROOT = pathlib.Path('/home/ollie/git/crabsnap-ng')
+ROOT = pathlib.Path(__file__).resolve().parents[3].parent
 SRC = pathlib.Path(
     '/home/ollie/git/noctalia/third_party/material_color_utilities/cpp'
     '/dynamiccolor/material_dynamic_colors.cc')

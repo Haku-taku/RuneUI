@@ -1,6 +1,6 @@
 //! Motion tokens: named durations and curves that widgets reference instead of literals.
 
-use ui_core::anim::{AnimSpec, Easing, PieceCubic};
+use ui_core::reactive::anim::{AnimSpec, Easing, PieceCubic};
 
 /// A slot every widget resolves its animation through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,4 +147,3 @@ pub const CSS_EASE_OUT: Easing = Easing::Cubic(0.0, 0.0, 0.58, 1.0);
 /// Flutter's `Curves.easeOutBack`, MD3's overshoot for a thumb or sheet that springs past
 /// its stop; also the `easeOutBack` row of the dimensions table.
 pub const EASE_OUT_BACK: Easing = Easing::Cubic(0.175, 0.885, 0.32, 1.275);
-

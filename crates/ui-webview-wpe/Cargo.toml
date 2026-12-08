@@ -1,0 +1,27 @@
+[package]
+name = "ui-webview-wpe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "WPE WebKit off-screen browser producer for the Wayland host."
+readme = "README.md"
+build = "build.rs"
+
+[lib]
+path = "src/webview.rs"
+
+[features]
+default = ["runtime"]
+runtime = ["dep:log", "dep:serde_json", "dep:ui-core", "dep:ui-webview", "dep:ui-gpu-egl"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ui-core = { workspace = true, optional = true }
+ui-webview = { workspace = true, optional = true }
+ui-gpu-egl = { path = "../ui-gpu-egl", optional = true }
+log = { version = "0.4", optional = true }
+serde_json = { workspace = true, optional = true }
+
+[[example]]
+name = "wpe_probe"
+required-features = ["runtime"]

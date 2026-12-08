@@ -1,0 +1,17 @@
+[package]
+name = "ui-webview"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Portable WebView contracts, input vocabulary and the retained browser element."
+
+[lib]
+path = "src/webview.rs"
+
+[dependencies]
+log = "0.4"
+ui-core = { workspace = true }
+
+[dev-dependencies]
+ui-platform = { workspace = true }

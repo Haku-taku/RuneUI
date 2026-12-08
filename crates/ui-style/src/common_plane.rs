@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use ui_core::geom::{Color, lerp};
+use ui_core::foundation::geom::{Color, lerp};
 use ui_design::{
     CommonColor, CommonMetric, Context, Resolution, Resolved, Rgba, StyleCaps, StyleSystem,
     SystemId,

@@ -5,7 +5,7 @@
 //!
 //! Run: `cargo run -p ui-platform --example text_wrap --features system-fonts`
 
-use ui_core::geom::{Color, Corners, Insets, Rect};
+use ui_core::foundation::geom::{Color, Corners, Insets, Rect};
 use ui_core::layout::{AxisSize, Grow, SizeClass};
 use ui_core::{Decl, Id, NodeData, NodeKind};
 use ui_platform::present::OffscreenTarget;
@@ -34,6 +34,7 @@ fn text(
         data: NodeData::Text {
             ink: color,
             block: std::sync::Arc::new(ui_core::TextBlock {
+                base_style: None,
                 runs: vec![ui_core::TextRun::new(body, ui_core::TextStyle::new(size))],
                 align: ui_core::TextAlign::Start,
                 max_lines,
@@ -44,6 +45,7 @@ fn text(
                 input_base: None,
                 line_numbers: None,
                 structures: Vec::new(),
+                ..Default::default()
             }),
             caret: None,
             selection: None,
@@ -61,7 +63,7 @@ fn text(
         },
         ink_margin: Insets::ZERO,
         box_model: Default::default(),
-        offset: ui_core::geom::Point::new(0.0, 0.0),
+        offset: ui_core::foundation::geom::Point::new(0.0, 0.0),
         paint: ui_core::tree::PaintDecl::NONE,
         transitions: ui_core::tree::PaintTransitions::NONE,
         cursor: None,

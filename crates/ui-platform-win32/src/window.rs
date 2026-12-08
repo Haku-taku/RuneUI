@@ -1,12 +1,13 @@
 //! A Win32 window: class registration, creation, the message pump, input and the extent.
 
 use std::cell::RefCell;
+use std::ffi::c_void;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use ui_core::clipboard::ClipboardContent;
-use ui_core::geom::{Point, Rect};
-use ui_core::{CursorShape, Event};
+use ui_core::foundation::geom::{Point, Rect};
+use ui_core::input::clipboard::ClipboardContent;
+use ui_core::{CursorIcon, CursorShape, Event};
 use ui_platform::ThemeWatcher as _;
 use ui_platform::driver::FrameHost;
 use ui_platform::present::ImeState;
@@ -21,7 +22,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CombineRgn, CreateRectRgn, DEVMODEW, DeleteObject, ENUM_CURRENT_SETTINGS,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CombineRgn, CreateBitmap,
+    CreateDIBSection, CreateRectRgn, DEVMODEW, DIB_RGB_COLORS, DeleteObject, ENUM_CURRENT_SETTINGS,
     EnumDisplaySettingsW, GetMonitorInfoW, HBRUSH, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST,
     MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromPoint,
     MonitorFromRect, MonitorFromWindow, PAINTSTRUCT, RGN_OR, ScreenToClient, SetWindowRgn,
@@ -42,28 +44,28 @@ use windows::Win32::UI::Shell::{
     APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO,
-    IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsWindow, KillTimer,
-    LoadCursorW, MA_ACTIVATE, MA_NOACTIVATE, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE,
-    MsgWaitForMultipleObjectsEx, PM_NOREMOVE, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
-    RegisterClassExW, SM_CXMINTRACK, SM_CYMINTRACK, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOZORDER, SetCursor, SetCursorPos, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION,
-    WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST,
-    WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WINDOWPOSCHANGED,
-    WNDCLASSEXW, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
+    CREATESTRUCTW, CW_USEDEFAULT, CreateIconIndirect, CreateWindowExW, DefWindowProcW,
+    DestroyCursor, DestroyWindow, DispatchMessageW, GWL_EXSTYLE, GWL_STYLE, GWLP_USERDATA,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, HCURSOR,
+    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+    ICONINFO, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
+    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsWindow, KillTimer, LoadCursorW, MA_ACTIVATE,
+    MA_NOACTIVATE, MINMAXINFO, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_NOREMOVE,
+    PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassExW, SM_CXMINTRACK, SM_CYMINTRACK, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetCursor, SetCursorPos,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE,
+    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CAPTION,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
 };
-use windows::core::PCWSTR;
+use windows::core::{BOOL, PCWSTR};
 
 use crate::{WindowError, input};
 
@@ -107,8 +109,9 @@ struct WindowState {
     events: Vec<Event>,
     pointer: Option<Point>,
     modifiers: ui_core::Modifiers,
-    close_requested: bool,
-    cursor: Option<CursorShape>,
+    close_requested: Option<ui_platform::app::CloseReason>,
+    cursor: Option<CursorIcon>,
+    custom_cursor: Option<OwnedCursor>,
     /// Focus, extent or scale changed without an `Event`; a frame is still owed.
     silent_change: bool,
     /// The display mode or topology changed: what the output presents has to be re-read.
@@ -131,6 +134,10 @@ struct WindowState {
     ime_open: bool,
     /// The buffer is secret: the input method's own candidate list is hidden too.
     ime_hidden: bool,
+    ime_cancelling: bool,
+    imm_composition_session: Option<ui_core::input::ime::TextSessionId>,
+    ime_reset_generation: u64,
+    ime_reset_session: Option<ui_core::input::ime::TextSessionId>,
     /// The TSF document this window hands an input method, once a text field has asked.
     tsf: Option<Rc<RefCell<crate::tsf::Session>>>,
     /// TSF could not be brought up: the window keeps IMM32 for the rest of its life.
@@ -150,6 +157,32 @@ struct WindowState {
     /// A popup holds the mouse for as long as it is open, which is how an outside press
     /// reaches the engine at all.
     grab: bool,
+}
+
+/// A cursor image created from page pixels and owned for as long as it is current.
+struct OwnedCursor {
+    handle: HCURSOR,
+}
+
+impl OwnedCursor {
+    fn handle(&self) -> HCURSOR {
+        self.handle
+    }
+}
+
+impl Drop for OwnedCursor {
+    fn drop(&mut self) {
+        let _ = unsafe { DestroyCursor(self.handle) };
+    }
+}
+
+impl WindowState {
+    fn native_cursor(&self) -> Option<HCURSOR> {
+        if let Some(custom) = &self.custom_cursor {
+            return Some(custom.handle());
+        }
+        self.cursor.as_ref().and_then(load_cursor)
+    }
 }
 
 /// A popup window one surface opened, and the request that decides where it goes.
@@ -173,6 +206,7 @@ struct Sizing {
 ///
 /// Dropping it destroys the window, so a presenter that draws into it must be dropped first.
 pub struct Win32Window {
+    frame_gate: ui_platform::present::FrameGate,
     /// The window that takes messages: focus, the input shape, the IME and the clipboard.
     hwnd: HWND,
     /// The window the swap chain presents through. A layer draws in a second window, held
@@ -197,6 +231,8 @@ pub struct Win32Window {
     /// The window this dialog is modal over, disabled while the dialog is up and enabled
     /// again when it goes. `None` for every other kind, and for a non-modal dialog.
     dialog_parent: Option<HWND>,
+    copies: Vec<ui_platform::clipboard::ClipboardCopy>,
+    text_reads: Vec<ui_platform::clipboard::ClipboardRequestId>,
 }
 
 /// The surface a popup hangs off: the window that places and carries it.
@@ -264,8 +300,8 @@ impl Win32Window {
             modal.then_some(parent.hwnd),
         )?;
         if modal {
-            // The platform half of modality; the host also filters the parent's events,
-            // because a client that trusts only this would still see them on Wayland.
+            // The platform owns modality. The host filters any parent events another
+            // backend's platform still delivers, as Wayland requires.
             let _ = unsafe { EnableWindow(parent.hwnd, false) };
         }
         Ok(window)
@@ -297,7 +333,14 @@ impl Win32Window {
             height: rect.bottom - rect.top,
             style: WS_POPUP,
             // Alpha is composed, so the panel's rounded corners and shadow reach the desktop.
-            ex_style: WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+            ex_style: WS_EX_TOOLWINDOW
+                | WS_EX_NOACTIVATE
+                | WS_EX_NOREDIRECTIONBITMAP
+                | if popup.interactive {
+                    WINDOW_EX_STYLE(0)
+                } else {
+                    WS_EX_TRANSPARENT
+                },
             dpi: unsafe { GetDpiForWindow(owner.hwnd) }.max(96),
             kind: Kind::Popup,
             keyboard: None,
@@ -306,8 +349,10 @@ impl Win32Window {
         let window = Self::build(spec, opening, Some((owner, popup)), Some(parent.hwnd), None)?;
         // The grab outlives the press that opened the panel: it is released on close, or when
         // the panel's own child takes it.
-        let _ = unsafe { SetCapture(window.hwnd) };
-        window.state.borrow_mut().grab = true;
+        if popup.interactive {
+            let _ = unsafe { SetCapture(window.hwnd) };
+            window.state.borrow_mut().grab = true;
+        }
         Ok(window)
     }
 
@@ -354,7 +399,7 @@ impl Win32Window {
         dialog_parent: Option<HWND>,
     ) -> Result<Self, WindowError> {
         let app_id = if surface.app_id.is_empty() {
-            "crabsnap"
+            "ui"
         } else {
             surface.app_id.as_str()
         };
@@ -365,6 +410,7 @@ impl Win32Window {
         register_class(&class, instance)?;
         let title = wide(&surface.name);
         let state = Rc::new(RefCell::new(WindowState {
+            events: vec![Event::Focused(false)],
             kind: opening.kind,
             dpi: opening.dpi,
             keyboard: opening.keyboard,
@@ -471,6 +517,7 @@ impl Win32Window {
             crate::dnd::register(hwnd, Rc::clone(&drag))
         };
         Ok(Self {
+            frame_gate: ui_platform::present::FrameGate::default(),
             hwnd,
             visual,
             state,
@@ -481,12 +528,20 @@ impl Win32Window {
             pace: None,
             owner,
             dialog_parent,
+            copies: Vec::new(),
+            text_reads: Vec::new(),
         })
     }
 
     /// The window handle a swap chain presents through.
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    pub(crate) fn acquire_frame(&self) -> Option<ui_platform::present::FramePermit> {
+        let (width, height) = self.client_size();
+        self.frame_gate
+            .acquire(self.can_draw() && !self.should_close() && width > 0 && height > 0)
     }
 
     /// What OLE's drop target queues while a drag is over this window.
@@ -637,12 +692,22 @@ impl Win32Window {
 
     /// Whether the user or the app asked to close; the loop is what ends.
     pub fn should_close(&self) -> bool {
-        self.state.borrow().close_requested || !self.alive()
+        self.state.borrow().close_requested.is_some() || !self.alive()
+    }
+
+    /// Whether the window is already gone, with no negotiation left to run.
+    pub fn is_closed(&self) -> bool {
+        !self.alive()
+    }
+
+    /// The pending normal close request, once.
+    pub fn take_close_request(&mut self) -> Option<ui_platform::app::CloseReason> {
+        self.state.borrow_mut().close_requested.take()
     }
 
     /// Close the window the way its title-bar button does, for scripted exit tests.
     pub fn request_close(&mut self) {
-        self.state.borrow_mut().close_requested = true;
+        self.state.borrow_mut().close_requested = Some(ui_platform::app::CloseReason::Programmatic);
     }
 
     /// Change the smallest client area a user may size the window to; `None` restores the
@@ -671,6 +736,15 @@ impl Win32Window {
 
     /// Events since the last call, in arrival order.
     pub fn take_events(&mut self) -> Vec<Event> {
+        if self.copies.is_empty() {
+            for request in self.text_reads.drain(..) {
+                let result = crate::clipboard::read_text(Some(self.hwnd));
+                self.state
+                    .borrow_mut()
+                    .events
+                    .push(Event::ClipboardRead { request, result });
+            }
+        }
         self.pump();
         self.drain_tsf();
         let mut events = std::mem::take(&mut self.state.borrow_mut().events);
@@ -678,6 +752,10 @@ impl Win32Window {
         // pointer events of the turn ahead of the drag state they produced.
         events.extend(self.drag.take());
         events
+    }
+
+    pub(crate) fn clipboard_deadline(&self) -> Option<Instant> {
+        (!self.text_reads.is_empty()).then(Instant::now)
     }
 
     /// The wheel steps queued since the last call, in arrival order.
@@ -707,7 +785,7 @@ impl Win32Window {
     ///
     /// The session's own form arms a frame pump; this one, for callers holding only a
     /// window, lets the surface hold still for the gesture.
-    pub fn begin_drag(&mut self, drag: ui_platform::view::NativeDrag) -> bool {
+    pub fn begin_drag(&mut self, drag: ui_platform::session::NativeDrag) -> bool {
         crate::dnd::begin(self.hwnd, drag, &self.drag, None)
     }
 
@@ -790,18 +868,30 @@ impl Win32Window {
         }
     }
 
-    /// Apply the pointer shape this frame resolved; false when it was already that shape.
-    pub fn set_cursor(&mut self, shape: CursorShape) -> bool {
+    /// Apply the cursor this frame resolved; false when it was already current.
+    pub fn set_cursor(&mut self, cursor: CursorIcon) -> bool {
         let mut state = self.state.borrow_mut();
-        if state.cursor == Some(shape) {
+        if state.cursor.as_ref() == Some(&cursor) {
             return false;
         }
-        state.cursor = Some(shape);
+        let custom_cursor = match &cursor {
+            CursorIcon::Custom(image) => match create_custom_cursor(image) {
+                Ok(cursor) => Some(cursor),
+                Err(error) => {
+                    log::warn!("win32: custom cursor could not be created: {error}");
+                    None
+                }
+            },
+            _ => None,
+        };
+        state.cursor = Some(cursor.clone());
+        state.custom_cursor = custom_cursor;
+        let native = state.native_cursor();
         drop(state);
         // Applied here as well as in `WM_SETCURSOR`: a still pointer produces no message,
-        // so the shape would otherwise arrive one movement late.
+        // so the cursor would otherwise arrive one movement late.
         unsafe {
-            SetCursor(Some(load_cursor(shape)));
+            SetCursor(native);
         }
         true
     }
@@ -836,18 +926,45 @@ impl Win32Window {
         if self.state.borrow().kind == Kind::Popup {
             return;
         }
-        let (open, dpi) = {
+        let (open, dpi, reset) = {
             let mut window = self.state.borrow_mut();
-            if window.ime.as_ref() == Some(&state) {
+            if window.ime.as_ref() == Some(&state)
+                && window.ime_reset_generation == state.reset_generation
+                && window.ime_reset_session == state.session
+            {
                 return;
             }
+            let reset = window.ime_reset_generation != state.reset_generation
+                || window.ime_reset_session != state.session;
             window.ime = Some(state.clone());
-            window.ime_hidden = state.hidden;
-            (window.ime_open, window.dpi)
+            window.ime_hidden = state.hidden || state.sensitive || state.purpose.sensitive();
+            (window.ime_open, window.dpi, reset)
         };
-        let wants_tsf = state.enabled && !state.hidden;
+        let wants_tsf =
+            state.enabled && !state.hidden && !state.sensitive && !state.purpose.sensitive();
+        let imm_cancelled = if reset {
+            self.state.borrow_mut().ime_cancelling = true;
+            let cancelled = crate::ime::cancel(self.hwnd);
+            self.state.borrow_mut().ime_cancelling = false;
+            if !cancelled {
+                log::warn!("ime: composition cancellation was refused");
+            }
+            cancelled
+        } else {
+            true
+        };
         let mut attached = false;
+        let mut tsf_reset = true;
         if let Some(session) = self.tsf(wants_tsf) {
+            if reset {
+                tsf_reset = match crate::tsf::Session::reset(&session, &state) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        log::warn!("tsf: composition reset failed: {error}");
+                        false
+                    }
+                };
+            }
             attached = {
                 let mut session = session.borrow_mut();
                 if !wants_tsf {
@@ -870,6 +987,11 @@ impl Win32Window {
         // IMM32 serves every state TSF does not. A window with no field keeps no context at
         // all: an associated one lets the user's own switch open a composition nothing takes.
         associate_ime(&self.state, self.hwnd, state.enabled && !attached);
+        if reset && imm_cancelled && tsf_reset {
+            let mut window = self.state.borrow_mut();
+            window.ime_reset_generation = state.reset_generation;
+            window.ime_reset_session = state.session;
+        }
         if attached {
             return;
         }
@@ -954,6 +1076,10 @@ impl Win32Window {
         };
         self.state.borrow_mut().events.push(Event::Paste(content));
         true
+    }
+
+    pub(crate) fn take_copies(&mut self) -> Vec<ui_platform::clipboard::ClipboardCopy> {
+        std::mem::take(&mut self.copies)
     }
 }
 
@@ -1301,7 +1427,14 @@ impl FrameHost for Win32Window {
     fn can_draw(&self) -> bool {
         // The compositor's frame window, when the chain has one; otherwise every turn may
         // present and `DwmFlush` does the pacing.
-        self.pace.as_ref().is_none_or(|pace| pace.can_draw())
+        let (width, height) = self.client_size();
+        !self.should_close()
+            && width > 0
+            && height > 0
+            && self.pace.as_ref().is_none_or(|pace| pace.can_draw())
+    }
+    fn set_ime(&mut self, state: ui_platform::present::ImeState) {
+        Win32Window::set_ime(self, state);
     }
     fn wait_until(&mut self, timeout: Option<Duration>) -> bool {
         Win32Window::wait_until(self, timeout)
@@ -1317,6 +1450,44 @@ impl FrameHost for Win32Window {
     }
     fn take_silent_change(&mut self) -> bool {
         Win32Window::take_silent_change(self)
+    }
+    fn set_cursor(&mut self, shape: CursorShape) {
+        Win32Window::set_cursor(self, CursorIcon::Shape(shape));
+    }
+    fn set_cursor_icon(&mut self, cursor: CursorIcon) {
+        Win32Window::set_cursor(self, cursor);
+    }
+    fn clipboard(&mut self, command: ui_platform::clipboard::ClipboardCommand) {
+        use ui_platform::clipboard::{ClipboardCommand, ClipboardCopy};
+        match command {
+            ClipboardCommand::Copy { content, kind } => self.copies.push(ClipboardCopy {
+                content,
+                kind,
+                serial: 0,
+            }),
+            ClipboardCommand::RequestPaste { .. } => {
+                self.request_paste();
+            }
+            ClipboardCommand::ReadText { request } => {
+                self.text_reads.push(request);
+                if let Err(error) = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(self.hwnd),
+                        windows::Win32::UI::WindowsAndMessaging::WM_NULL,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                } {
+                    log::warn!("win32: clipboard read wake failed: {error}");
+                }
+            }
+        }
+    }
+    fn nudge_pointer(&mut self, dx: f32, dy: f32) -> bool {
+        Win32Window::nudge_pointer(self, dx, dy)
+    }
+    fn request_close(&mut self) {
+        Win32Window::request_close(self);
     }
 }
 
@@ -1366,7 +1537,7 @@ unsafe fn handle(
             None
         }
         WM_CLOSE => {
-            state.borrow_mut().close_requested = true;
+            state.borrow_mut().close_requested = Some(ui_platform::app::CloseReason::Platform);
             Some(LRESULT(0))
         }
         WAKE_MESSAGE => {
@@ -1376,7 +1547,7 @@ unsafe fn handle(
             Some(LRESULT(0))
         }
         WM_DESTROY => {
-            state.borrow_mut().close_requested = true;
+            state.borrow_mut().close_requested = Some(ui_platform::app::CloseReason::Platform);
             None
         }
         WM_SIZE => {
@@ -1415,7 +1586,18 @@ unsafe fn handle(
         }
         WM_SETFOCUS | WM_KILLFOCUS => {
             let enabled = state.borrow().ime.as_ref().is_some_and(|ime| ime.enabled);
-            state.borrow_mut().silent_change = true;
+            {
+                let mut window = state.borrow_mut();
+                window.events.push(Event::Focused(message == WM_SETFOCUS));
+                window.modifiers = if message == WM_SETFOCUS {
+                    input::modifiers()
+                } else {
+                    ui_core::Modifiers::NONE
+                };
+                let modifiers = window.modifiers;
+                window.events.push(Event::Modifiers(modifiers));
+                window.silent_change = true;
+            }
             // An activated window can come back with an association the input method made
             // for it; a window with no field takes none, whatever the method did meanwhile.
             if message == WM_SETFOCUS && !enabled {
@@ -1628,11 +1810,33 @@ unsafe fn handle(
                 // Positive is a notch away from the user, which scrolls content up.
                 Point::new(0.0, -notches * input::WHEEL_NOTCH)
             };
-            state.borrow_mut().events.push(Event::Scroll { pos, delta });
+            state.borrow_mut().events.push(Event::Scroll {
+                pos,
+                delta,
+                input: ui_core::input::scroll::ScrollInput {
+                    source: if message == WM_MOUSEHWHEEL {
+                        ui_core::input::scroll::ScrollSource::WheelTilt
+                    } else {
+                        ui_core::input::scroll::ScrollSource::Wheel
+                    },
+                    precision: ui_core::input::scroll::ScrollPrecision::Discrete,
+                    time: Some(unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::GetMessageTime() as u32
+                    }),
+                    ..Default::default()
+                },
+            });
             Some(LRESULT(0))
+        }
+        WM_CANCELMODE => {
+            state.borrow_mut().events.push(Event::PointerCancelled);
+            None
         }
         WM_CAPTURECHANGED => {
             let mut window = state.borrow_mut();
+            if HWND(lparam.0 as *mut core::ffi::c_void) != hwnd {
+                window.events.push(Event::PointerCancelled);
+            }
             // Another window took the mouse: the drag ends where the edges already are.
             window.sizing = None;
             // A panel whose grab a foreign window took cannot hear a dismissal any more, so
@@ -1654,7 +1858,7 @@ unsafe fn handle(
                         .iter()
                         .any(|owned| owned.hwnd == gained);
                 if !kept {
-                    window.close_requested = true;
+                    window.close_requested = Some(ui_platform::app::CloseReason::Platform);
                 }
             }
             None
@@ -1666,14 +1870,19 @@ unsafe fn handle(
             if tsf_key(state, true, wparam, lparam) {
                 return Some(LRESULT(0));
             }
-            key(state, (wparam.0 & 0xFFFF) as u16, true);
+            key(
+                state,
+                (wparam.0 & 0xFFFF) as u16,
+                true,
+                lparam.0 & (1 << 30) != 0,
+            );
             Some(LRESULT(0))
         }
         WM_KEYUP | WM_SYSKEYUP => {
             if tsf_key(state, false, wparam, lparam) {
                 return Some(LRESULT(0));
             }
-            key(state, (wparam.0 & 0xFFFF) as u16, false);
+            key(state, (wparam.0 & 0xFFFF) as u16, false, false);
             Some(LRESULT(0))
         }
         WM_CHAR => {
@@ -1710,7 +1919,8 @@ unsafe fn handle(
                 return Some(LRESULT(0));
             }
             let (caret, dpi) = {
-                let window = state.borrow();
+                let mut window = state.borrow_mut();
+                window.imm_composition_session = window.ime.as_ref().and_then(|ime| ime.session);
                 (window.ime.as_ref().and_then(|ime| ime.cursor), window.dpi)
             };
             if let Some(caret) = caret {
@@ -1719,18 +1929,37 @@ unsafe fn handle(
             Some(LRESULT(0))
         }
         WM_IME_COMPOSITION => {
+            if state.borrow().ime_cancelling {
+                return Some(LRESULT(0));
+            }
             if tsf_attached(state) {
                 return Some(LRESULT(0));
             }
-            let events = crate::ime::composition(hwnd, lparam.0 as u32);
+            let session = {
+                let window = state.borrow();
+                window
+                    .imm_composition_session
+                    .or_else(|| window.ime.as_ref().and_then(|ime| ime.session))
+            };
+            let events = crate::ime::composition(hwnd, lparam.0 as u32, session);
             state.borrow_mut().events.extend(events);
             Some(LRESULT(0))
         }
         WM_IME_ENDCOMPOSITION => {
+            if state.borrow().ime_cancelling {
+                return Some(LRESULT(0));
+            }
             if tsf_attached(state) {
                 return Some(LRESULT(0));
             }
-            state.borrow_mut().events.push(Event::Preedit(None));
+            let mut window = state.borrow_mut();
+            let session = window
+                .imm_composition_session
+                .take()
+                .or_else(|| window.ime.as_ref().and_then(|ime| ime.session));
+            window
+                .events
+                .push(ui_core::input::ime::TextInput::Ime(Default::default()).event(session));
             Some(LRESULT(0))
         }
         WM_SETCURSOR => {
@@ -1738,16 +1967,16 @@ unsafe fn handle(
             // edge's own cursor is what the drag shows until the button comes up.
             if let Some(edge) = state.borrow().sizing.map(|sizing| sizing.edge) {
                 unsafe {
-                    SetCursor(Some(load_cursor(sizing_cursor(edge))));
+                    SetCursor(Some(load_named_cursor(sizing_cursor(edge))));
                 }
                 return Some(LRESULT(1));
             }
             if (lparam.0 as u32) & 0xFFFF != HTCLIENT {
                 return None;
             }
-            let shape = state.borrow().cursor.unwrap_or_default();
+            let native = state.borrow().native_cursor();
             unsafe {
-                SetCursor(Some(load_cursor(shape)));
+                SetCursor(native);
             }
             Some(LRESULT(1))
         }
@@ -1876,36 +2105,21 @@ fn tsf_swallows_char(state: &RefCell<WindowState>) -> bool {
 }
 
 /// Turn one key message into modifiers and, when it names one, a key event.
-fn key(state: &RefCell<WindowState>, vk: u16, down: bool) {
+fn key(state: &RefCell<WindowState>, vk: u16, down: bool, repeat: bool) {
     let held = input::modifiers();
     let mut state = state.borrow_mut();
     if held != state.modifiers {
         state.modifiers = held;
         state.events.push(Event::Modifiers(held));
     }
-    if input::menu(vk, held.shift) {
-        state.events.push(if down {
-            Event::KeyPressed {
-                key: ui_core::Key::Menu,
-            }
+    if let Some(key) = input::key(vk, held) {
+        state.events.push(if !down {
+            Event::KeyReleased { key }
+        } else if repeat {
+            Event::KeyRepeated { key }
         } else {
-            Event::KeyReleased {
-                key: ui_core::Key::Menu,
-            }
+            Event::KeyPressed { key }
         });
-    } else if let Some(named) = input::named(vk) {
-        state.events.push(if down {
-            Event::KeyPressed { key: named }
-        } else {
-            Event::KeyReleased { key: named }
-        });
-    } else if down && (held.ctrl || held.alt || held.logo) {
-        // The text path never carries a chord: Ctrl+A must not insert an `a`.
-        if let Some(character) = input::command_char(vk) {
-            state.events.push(Event::KeyPressed {
-                key: ui_core::Key::Char(character),
-            });
-        }
     }
 }
 
@@ -2143,7 +2357,112 @@ fn button(message: u32) -> ui_core::PointerButton {
     }
 }
 
-fn load_cursor(shape: CursorShape) -> windows::Win32::UI::WindowsAndMessaging::HCURSOR {
+fn load_cursor(cursor: &CursorIcon) -> Option<windows::Win32::UI::WindowsAndMessaging::HCURSOR> {
+    match cursor {
+        CursorIcon::Shape(shape) => Some(load_named_cursor(*shape)),
+        // A null handle is the platform's hidden pointer. The WebView2 provider reports an
+        // invalid native handle for CSS `cursor: none`.
+        CursorIcon::Hidden => None,
+        // A malformed custom image falls back visibly; otherwise its owned HICON is current.
+        CursorIcon::Custom(_) => Some(load_named_cursor(CursorShape::Arrow)),
+        _ => Some(load_named_cursor(CursorShape::Arrow)),
+    }
+}
+
+fn create_custom_cursor(image: &ui_core::CursorImage) -> Result<OwnedCursor, String> {
+    if image.width == 0 || image.height == 0 {
+        return Err("cursor dimensions must be nonzero".into());
+    }
+    if image.hotspot_x >= image.width || image.hotspot_y >= image.height {
+        return Err("cursor hotspot lies outside the image".into());
+    }
+    let expected = (image.width as usize)
+        .checked_mul(image.height as usize)
+        .and_then(|pixels| pixels.checked_mul(4));
+    if expected != Some(image.rgba.len()) {
+        return Err(format!(
+            "cursor image has {} bytes; expected {}",
+            image.rgba.len(),
+            expected.map_or_else(
+                || String::from("an unrepresentable size"),
+                |n| n.to_string()
+            )
+        ));
+    }
+    let width = i32::try_from(image.width)
+        .map_err(|_| "cursor width is larger than Win32 allows".to_string())?;
+    let height = i32::try_from(image.height)
+        .map_err(|_| "cursor height is larger than Win32 allows".to_string())?;
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            // A negative height is top-down, which is the order cursor pixels use.
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    let colour = unsafe { CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0) }
+        .map_err(|error| format!("CreateDIBSection: {error}"))?;
+    if bits.is_null() {
+        let _ = unsafe { DeleteObject(HGDIOBJ(colour.0)) };
+        return Err("the cursor pixels could not be allocated".into());
+    }
+    // The DIB is BGRA; the source image is straight-alpha RGBA.
+    let pixels = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), image.rgba.len()) };
+    for (source, target) in image
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(pixels.as_chunks_mut::<4>().0)
+    {
+        target[0] = source[2];
+        target[1] = source[1];
+        target[2] = source[0];
+        target[3] = source[3];
+    }
+    let stride = (image.width as usize).div_ceil(16) * 2;
+    let mask_length = stride
+        .checked_mul(image.height as usize)
+        .ok_or_else(|| String::from("cursor mask size is unrepresentable"))?;
+    let mut mask = vec![0u8; mask_length];
+    for row in 0..image.height as usize {
+        for column in 0..image.width as usize {
+            let alpha = image.rgba[(row * image.width as usize + column) * 4 + 3];
+            if alpha == 0 {
+                mask[row * stride + column / 8] |= 0x80 >> (column % 8);
+            }
+        }
+    }
+    let mask_bitmap =
+        unsafe { CreateBitmap(width, height, 1, 1, Some(mask.as_ptr().cast::<c_void>())) };
+    if mask_bitmap.is_invalid() {
+        let _ = unsafe { DeleteObject(HGDIOBJ(colour.0)) };
+        return Err("the cursor mask could not be created".into());
+    }
+    let descriptor = ICONINFO {
+        fIcon: BOOL(0),
+        xHotspot: image.hotspot_x,
+        yHotspot: image.hotspot_y,
+        hbmMask: mask_bitmap,
+        hbmColor: colour,
+    };
+    let picture = unsafe { CreateIconIndirect(&descriptor) };
+    let _ = unsafe { DeleteObject(HGDIOBJ(mask_bitmap.0)) };
+    let _ = unsafe { DeleteObject(HGDIOBJ(colour.0)) };
+    let picture = picture.map_err(|error| format!("CreateIconIndirect: {error}"))?;
+    Ok(OwnedCursor {
+        handle: HCURSOR(picture.0),
+    })
+}
+
+fn load_named_cursor(shape: CursorShape) -> windows::Win32::UI::WindowsAndMessaging::HCURSOR {
     let name = match shape {
         CursorShape::Arrow | CursorShape::Copy | CursorShape::Alias => IDC_ARROW,
         CursorShape::Text => IDC_IBEAM,

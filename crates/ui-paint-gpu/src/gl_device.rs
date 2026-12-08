@@ -8,7 +8,7 @@ use std::num::NonZeroU32;
 use std::rc::Rc;
 
 use glow::HasContext;
-use ui_core::draw::Sampling;
+use ui_core::render::draw::Sampling;
 use ui_gpu_scene::{
     Device, GpuError, ProgramId, ProgramKey, TargetFormat, TargetId, TextureFormat, TextureId,
     UNIT_QUAD, UniformSlot, Wrap,
@@ -88,6 +88,17 @@ struct GlProgram {
     locations: Vec<glow::UniformLocation>,
 }
 
+/// EGL and other platform integrations import while this device's context is current.
+pub trait GlImageImporter {
+    /// The returned texture belongs to the device; backing is dropped after its deletion.
+    fn import(
+        &self,
+        image: &dyn ui_core::render::draw::ExternalImage,
+        width: u32,
+        height: u32,
+    ) -> Result<(TextureId, Box<dyn std::any::Any>), GpuError>;
+}
+
 /// GL objects the painter allocated through this device.
 pub struct GlDevice {
     gl: Rc<glow::Context>,
@@ -97,6 +108,8 @@ pub struct GlDevice {
     textures: HashSet<u64>,
     current: Option<usize>,
     bound_target: Option<TargetId>,
+    image_importer: Option<Rc<dyn GlImageImporter>>,
+    imported_images: HashMap<u64, Box<dyn std::any::Any>>,
 }
 
 impl GlDevice {
@@ -109,7 +122,13 @@ impl GlDevice {
             textures: HashSet::new(),
             current: None,
             bound_target: None,
+            image_importer: None,
+            imported_images: HashMap::new(),
         }
+    }
+
+    pub fn set_image_importer(&mut self, importer: Rc<dyn GlImageImporter>) {
+        self.image_importer = Some(importer);
     }
 
     fn location(&self, slot: UniformSlot) -> Option<glow::UniformLocation> {
@@ -271,6 +290,21 @@ fn sources(key: ProgramKey) -> (String, String) {
 }
 
 impl Device for GlDevice {
+    fn import_image(
+        &mut self,
+        image: &dyn ui_core::render::draw::ExternalImage,
+        width: u32,
+        height: u32,
+    ) -> Result<TextureId, GpuError> {
+        let importer = self
+            .image_importer
+            .as_ref()
+            .ok_or_else(|| GpuError::Device("no native GL image importer".into()))?;
+        let (texture, backing) = importer.import(image, width, height)?;
+        self.textures.insert(texture.0);
+        self.imported_images.insert(texture.0, backing);
+        Ok(texture)
+    }
     fn create_program(&mut self, key: ProgramKey) -> Result<ProgramId, GpuError> {
         let spec = key.spec();
         let (vertex, fragment) = sources(key);
@@ -547,10 +581,15 @@ impl Device for GlDevice {
     }
 
     fn destroy_texture(&mut self, texture: TextureId) {
+        if self.imported_images.contains_key(&texture.0) {
+            // SAFETY: the renderer owns the current context; backing must outlive queued reads.
+            unsafe { self.gl.finish() };
+        }
         if let Some(tex) = texture_of(texture) {
             unsafe { self.gl.delete_texture(tex) };
         }
         self.textures.remove(&texture.0);
+        self.imported_images.remove(&texture.0);
     }
 
     fn texture_wrap(&self, texture: TextureId) -> (Wrap, Wrap) {
@@ -766,6 +805,10 @@ impl GlDevice {
     /// Idempotent, so a caller that has to release before the context dies can call it and
     /// let `Drop` find nothing left.
     pub fn release(&mut self) {
+        if !self.imported_images.is_empty() {
+            // SAFETY: release requires this device's context to be current.
+            unsafe { self.gl.finish() };
+        }
         unsafe {
             for program in self.programs.drain(..) {
                 self.gl.delete_program(program.program);
@@ -788,6 +831,7 @@ impl GlDevice {
             }
         }
         self.current = None;
+        self.imported_images.clear();
     }
 
     /// Give up the objects without deleting them.
@@ -799,6 +843,7 @@ impl GlDevice {
         self.targets.clear();
         self.textures.clear();
         self.current = None;
+        self.imported_images.clear();
     }
 }
 

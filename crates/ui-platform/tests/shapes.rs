@@ -1,8 +1,8 @@
 //! Paint-only shapes: one node, several painted things, no layout slots.
 
-use ui_core::draw::Shape;
-use ui_core::geom::{Color, Corners, Insets};
+use ui_core::foundation::geom::{Color, Corners, Insets};
 use ui_core::layout::{AxisSize, Grow, SizeClass};
+use ui_core::render::draw::Shape;
 use ui_core::{Decl, Id, NodeKind};
 use ui_platform::present::OffscreenTarget;
 use ui_platform::{App, AppLoop};
@@ -11,7 +11,7 @@ fn fixed(id: &'static str, w: f32, h: f32, colour: Color) -> Decl {
     Decl {
         id: Id::str(id),
         kind: NodeKind::Box,
-        shapes: vec![ui_core::draw::Shape::Box {
+        shapes: vec![ui_core::render::draw::Shape::Box {
             corners: Corners::ZERO,
             fill: colour,
             gradient: None,
@@ -28,7 +28,7 @@ fn fixed(id: &'static str, w: f32, h: f32, colour: Color) -> Decl {
         },
         ink_margin: Insets::ZERO,
         box_model: Default::default(),
-        offset: ui_core::geom::Point::new(0.0, 0.0),
+        offset: ui_core::foundation::geom::Point::new(0.0, 0.0),
         paint: ui_core::tree::PaintDecl::NONE,
         transitions: ui_core::tree::PaintTransitions::NONE,
         cursor: None,
@@ -57,7 +57,7 @@ impl App for Painted {
             .size(SizeClass::fixed(40.0, 40.0))
             // A circle, in the node's own space.
             .shapes(vec![Shape::Rect {
-                rect: ui_core::geom::Rect::new(2.0, 2.0, 10.0, 10.0),
+                rect: ui_core::foundation::geom::Rect::new(2.0, 2.0, 10.0, 10.0),
                 corners: Corners::all(5.0),
                 fill: GREEN,
                 gradient: None,

@@ -7,8 +7,8 @@
 use core::hash::Hasher;
 
 use ui_core::Id;
-use ui_core::collections::FastHasher;
-use ui_core::geom::Color;
+use ui_core::foundation::collections::FastHasher;
+use ui_core::foundation::geom::Color;
 use ui_core::text::{Family, GenericFamily, Weight};
 
 /// An input a control can fingerprint.
@@ -197,7 +197,7 @@ macro_rules! fingerprint {
     ($($e:expr),* $(,)?) => {{
         use $crate::fingerprint::Fingerprint as _;
         use core::hash::Hasher as _;
-        let mut h = ui_core::collections::FastHasher::default();
+        let mut h = ui_core::foundation::collections::FastHasher::default();
         $( $e.fingerprint(&mut h); )*
         h.finish()
     }};

@@ -7,9 +7,9 @@
 //! Run: `cargo run -p ui-paint-gpu --example gpu_hdr_scene`
 
 use ui_core::NodeId;
-use ui_core::colour::{TransferFunction, encode_for_pq_output};
-use ui_core::draw::{DrawList, RectPrim};
-use ui_core::geom::{Color, Rect};
+use ui_core::foundation::colour::{TransferFunction, encode_for_pq_output};
+use ui_core::foundation::geom::{Color, Rect};
+use ui_core::render::draw::{DrawList, RectPrim};
 use ui_gpu_egl::{EglContext, output_render_node};
 use ui_paint_gpu::{GlDevice, GpuRenderer, OffscreenFbo};
 
@@ -27,7 +27,7 @@ fn block(rect: Rect, code: u8) -> RectPrim {
     let v = code as f32 / 255.0;
     RectPrim {
         rect,
-        radius: ui_core::geom::Corners::all(0.0),
+        radius: ui_core::foundation::geom::Corners::all(0.0),
         fill: Color::rgba(v, v, v, 1.0),
         border: None,
         border_gradient: None,
@@ -71,14 +71,14 @@ fn main() {
     let target = OffscreenFbo::new(ctx.gl(), WIDTH, HEIGHT).expect("target");
     let mut device = GlDevice::new(ctx.gl_handle(), ctx.is_gles());
     let mut gpu = GpuRenderer::new(&mut device).expect("renderer");
-    gpu.set_destination(ui_core::colour::Destination {
-        domain: ui_core::colour::Domain::Extended {
+    gpu.set_destination(ui_core::foundation::colour::Destination {
+        domain: ui_core::foundation::colour::Domain::Extended {
             reference_nits: REFERENCE_NITS,
             min_nits: MIN_NITS,
             peak_nits: PEAK_NITS,
-            encoding: ui_core::colour::OutputEncoding::Pq,
+            encoding: ui_core::foundation::colour::OutputEncoding::Pq,
         },
-        tone: ui_core::colour::ToneMapping::Bt2390,
+        tone: ui_core::foundation::colour::ToneMapping::Bt2390,
     });
 
     let mut failures = 0;

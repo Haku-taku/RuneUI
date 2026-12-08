@@ -4,9 +4,11 @@
 //! share one blending definition.
 
 use ui_core::Damage;
-use ui_core::draw::{Batch, DrawList, GlyphKind, PrimKind, RectPrim, TextPrim};
-use ui_core::effect::{ColorMatrix, Effect, Kernel};
-use ui_core::geom::{Color, Corners, Rect};
+use ui_core::foundation::geom::{Color, Corners, Point, Rect};
+use ui_core::render::draw::{
+    Batch, DrawList, GlyphKind, PrimKind, PrimRef, RectPrim, TextPrim, Transform,
+};
+use ui_core::render::effect::{ColorMatrix, Effect, Kernel};
 
 /// A CPU pixel buffer, straight (non-premultiplied) sRGB8 in BGRA byte order.
 #[derive(Clone, Debug)]
@@ -334,7 +336,7 @@ impl CpuRenderer {
         &mut self,
         stack: &[u32],
         target: &mut Pixels,
-        entry: ui_core::draw::BackdropEntry,
+        entry: ui_core::render::draw::BackdropEntry,
     ) {
         let sigma = entry.sigma * self.scale;
         self.frost_backdrop(
@@ -354,7 +356,7 @@ impl CpuRenderer {
         target: &mut Pixels,
         sigma: f32,
         rect: Rect,
-        corners: ui_core::geom::Corners,
+        corners: ui_core::foundation::geom::Corners,
     ) {
         if rect.size.w <= 0.0 || rect.size.h <= 0.0 {
             return;
@@ -402,7 +404,7 @@ impl CpuRenderer {
         depth: usize,
         effects: &[Effect],
         bounds: Rect,
-        radius: ui_core::geom::Corners,
+        radius: ui_core::foundation::geom::Corners,
         target: &mut Pixels,
         region: Rect,
     ) {
@@ -417,7 +419,7 @@ impl CpuRenderer {
         let scaled: Vec<Effect> = effects
             .iter()
             .cloned()
-            .map(|e| ui_core::effect::on_grid(e, self.scale))
+            .map(|e| ui_core::render::effect::on_grid(e, self.scale))
             .collect();
         let opacity = self.layer_effects(depth, &mut src, &scaled, effect_region);
         // Corner rounding is a device-space property; the layer's bounds are logical.
@@ -453,7 +455,7 @@ impl CpuRenderer {
         // that is the work worth keeping.
         let keep = x1 > x0 && y1 > y0 && effects.iter().any(|e| !e.kernel.is_identity());
         if keep {
-            let chain = ui_core::effect::chain_fingerprint(effects);
+            let chain = ui_core::render::effect::chain_fingerprint(effects);
             let source = hash_region(src, x0, y0, x1, y1);
             if self.effect_cache.len() <= depth {
                 self.effect_cache.resize_with(depth + 1, || None);
@@ -523,6 +525,7 @@ impl CpuRenderer {
             return;
         }
         let clip = ClipRegion { extent, rounded };
+        let placed = |kind, index| list.places.get(kind, index);
 
         match batch.kind {
             PrimKind::Image => {
@@ -534,14 +537,34 @@ impl CpuRenderer {
                     let Some(entry) = list.images.get(prim.texture as usize) else {
                         continue;
                     };
-                    self.draw_image(prim, entry, target, &clip);
+                    match placed(PrimKind::Image, i as usize) {
+                        Some(place) => self.draw_placed(
+                            list,
+                            PrimKind::Image,
+                            i as usize,
+                            place,
+                            target,
+                            &clip,
+                        ),
+                        None => self.draw_image(prim, entry, target, &clip),
+                    }
                     self.stats.images += 1;
                 }
             }
             PrimKind::Shadow => {
                 for i in batch.range.clone() {
                     if let Some(prim) = list.prims.shadows.get(i as usize) {
-                        self.draw_shadow(prim, target, &clip);
+                        match placed(PrimKind::Shadow, i as usize) {
+                            Some(place) => self.draw_placed(
+                                list,
+                                PrimKind::Shadow,
+                                i as usize,
+                                place,
+                                target,
+                                &clip,
+                            ),
+                            None => self.draw_shadow(prim, target, &clip),
+                        }
                         self.stats.shadows += 1;
                     }
                 }
@@ -549,28 +572,68 @@ impl CpuRenderer {
             PrimKind::Sector => {
                 for i in batch.range.clone() {
                     if let Some(prim) = list.prims.sectors.get(i as usize).copied() {
-                        self.draw_sector(&prim, target, &clip);
+                        match placed(PrimKind::Sector, i as usize) {
+                            Some(place) => self.draw_placed(
+                                list,
+                                PrimKind::Sector,
+                                i as usize,
+                                place,
+                                target,
+                                &clip,
+                            ),
+                            None => self.draw_sector(&prim, target, &clip),
+                        }
                     }
                 }
             }
             PrimKind::Ellipse => {
                 for i in batch.range.clone() {
                     if let Some(prim) = list.prims.ellipses.get(i as usize).copied() {
-                        self.draw_ellipse(&prim, target, &clip);
+                        match placed(PrimKind::Ellipse, i as usize) {
+                            Some(place) => self.draw_placed(
+                                list,
+                                PrimKind::Ellipse,
+                                i as usize,
+                                place,
+                                target,
+                                &clip,
+                            ),
+                            None => self.draw_ellipse(&prim, target, &clip),
+                        }
                     }
                 }
             }
             PrimKind::Line => {
                 for i in batch.range.clone() {
                     if let Some(prim) = list.prims.lines.get(i as usize).copied() {
-                        self.draw_line(&prim, target, &clip);
+                        match placed(PrimKind::Line, i as usize) {
+                            Some(place) => self.draw_placed(
+                                list,
+                                PrimKind::Line,
+                                i as usize,
+                                place,
+                                target,
+                                &clip,
+                            ),
+                            None => self.draw_line(&prim, target, &clip),
+                        }
                     }
                 }
             }
             PrimKind::Rect => {
                 for i in batch.range.clone() {
                     if let Some(prim) = list.prims.rects.get(i as usize).copied() {
-                        self.draw_rect(&prim, target, &clip);
+                        match placed(PrimKind::Rect, i as usize) {
+                            Some(place) => self.draw_placed(
+                                list,
+                                PrimKind::Rect,
+                                i as usize,
+                                place,
+                                target,
+                                &clip,
+                            ),
+                            None => self.draw_rect(&prim, target, &clip),
+                        }
                         self.stats.rects += 1;
                     }
                 }
@@ -589,7 +652,17 @@ impl CpuRenderer {
             PrimKind::Glyph => {
                 for i in batch.range.clone() {
                     if let Some(prim) = list.prims.glyphs.get(i as usize).copied() {
-                        self.draw_glyph(&prim, target, &clip);
+                        match placed(PrimKind::Glyph, i as usize) {
+                            Some(place) => self.draw_placed(
+                                list,
+                                PrimKind::Glyph,
+                                i as usize,
+                                place,
+                                target,
+                                &clip,
+                            ),
+                            None => self.draw_glyph(&prim, target, &clip),
+                        }
                         self.stats.glyphs += 1;
                     }
                 }
@@ -597,10 +670,145 @@ impl CpuRenderer {
         }
     }
 
+    /// Rasterise one affine primitive by drawing it in its own space, then resampling.
+    ///
+    /// The CPU path runs the same analytic shape code either way; an affine that
+    /// cannot be baked is rendered into a local buffer and mapped into place, so
+    /// rounded corners and glyphs keep the resolution their local raster has.
+    fn draw_placed(
+        &mut self,
+        list: &DrawList,
+        kind: PrimKind,
+        index: usize,
+        place: Transform,
+        target: &mut Pixels,
+        clip: &ClipRegion,
+    ) {
+        let reference = PrimRef {
+            kind,
+            index: index as u32,
+        };
+        let local = list.prim_bounds_local(reference);
+        if local.is_empty() {
+            return;
+        }
+        let scale = self.scale;
+        let pad = 2.0 / scale;
+        let origin = Point::new(local.origin.x - pad, local.origin.y - pad);
+        let width = (((local.size.w + 2.0 * pad) * scale).ceil() as u32).max(1);
+        let height = (((local.size.h + 2.0 * pad) * scale).ceil() as u32).max(1);
+        let mut scratch = Pixels::new(width, height);
+        let full = ClipRegion {
+            extent: (0, 0, width, height),
+            rounded: None,
+        };
+        let shift = |rect: &mut Rect| {
+            rect.origin.x -= origin.x;
+            rect.origin.y -= origin.y;
+        };
+        match kind {
+            PrimKind::Rect => {
+                let mut prim = list.prims.rects[index].clone();
+                shift(&mut prim.rect);
+                self.draw_rect(&prim, &mut scratch, &full);
+            }
+            PrimKind::Image => {
+                let mut prim = list.prims.images[index].clone();
+                shift(&mut prim.rect);
+                if let Some(entry) = list.images.get(prim.texture as usize) {
+                    self.draw_image(&prim, entry, &mut scratch, &full);
+                }
+            }
+            PrimKind::Shadow => {
+                let mut prim = list.prims.shadows[index].clone();
+                shift(&mut prim.rect);
+                if let Some(bound) = prim.bound.as_mut() {
+                    shift(&mut bound.rect);
+                }
+                self.draw_shadow(&prim, &mut scratch, &full);
+            }
+            PrimKind::Sector => {
+                let mut prim = list.prims.sectors[index];
+                prim.sector.centre.x -= origin.x;
+                prim.sector.centre.y -= origin.y;
+                self.draw_sector(&prim, &mut scratch, &full);
+            }
+            PrimKind::Ellipse => {
+                let mut prim = list.prims.ellipses[index];
+                prim.centre.x -= origin.x;
+                prim.centre.y -= origin.y;
+                self.draw_ellipse(&prim, &mut scratch, &full);
+            }
+            PrimKind::Line => {
+                let mut prim = list.prims.lines[index];
+                prim.from.x -= origin.x;
+                prim.from.y -= origin.y;
+                prim.to.x -= origin.x;
+                prim.to.y -= origin.y;
+                self.draw_line(&prim, &mut scratch, &full);
+            }
+            PrimKind::Glyph => {
+                let mut prim = list.prims.glyphs[index];
+                shift(&mut prim.rect);
+                self.draw_glyph(&prim, &mut scratch, &full);
+            }
+            PrimKind::Text | PrimKind::Math => return,
+        }
+        self.blit_placed(&scratch, origin, local, place, target, clip);
+    }
+
+    /// Map a locally rasterised primitive into its affine's place on the frame.
+    fn blit_placed(
+        &mut self,
+        source: &Pixels,
+        origin: Point,
+        local: Rect,
+        place: Transform,
+        target: &mut Pixels,
+        clip: &ClipRegion,
+    ) {
+        let Some(inverse) = place.inverse() else {
+            return;
+        };
+        let scale = self.scale;
+        let device = place.apply_rect(local);
+        let (cx0, cy0, cx1, cy1) = clip.extent;
+        let x0 = (device.min_x() * scale - 1.0).floor().max(cx0 as f32) as u32;
+        let y0 = (device.min_y() * scale - 1.0).floor().max(cy0 as f32) as u32;
+        let x1 = (device.max_x() * scale + 1.0).ceil().min(cx1 as f32) as u32;
+        let y1 = (device.max_y() * scale + 1.0).ceil().min(cy1 as f32) as u32;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let stride = target.width as usize * 4;
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let cc = clip.coverage(px, py);
+                if cc <= 0.0 {
+                    continue;
+                }
+                let logical = inverse.apply_point(Point::new(px / scale, py / scale));
+                let (r, g, b, a) = sample_premul(
+                    source,
+                    (logical.x - origin.x) * scale - 0.5,
+                    (logical.y - origin.y) * scale - 0.5,
+                );
+                if a == 0 {
+                    continue;
+                }
+                let idx = y as usize * stride + x as usize * 4;
+                blend_premul_pixel(&mut target.data[idx..idx + 4], r, g, b, a, cc);
+                self.stats.pixels_written += 1;
+            }
+        }
+    }
+
     /// One stroked segment: signed distance to the segment, feathered over a pixel.
     fn draw_line(
         &mut self,
-        prim: &ui_core::draw::LinePrim,
+        prim: &ui_core::render::draw::LinePrim,
         target: &mut Pixels,
         clip: &ClipRegion,
     ) {
@@ -654,7 +862,7 @@ impl CpuRenderer {
     /// One ellipse: fill inside the curve, stroke centred on it, feathered over a pixel.
     fn draw_ellipse(
         &mut self,
-        prim: &ui_core::draw::EllipsePrim,
+        prim: &ui_core::render::draw::EllipsePrim,
         target: &mut Pixels,
         clip: &ClipRegion,
     ) {
@@ -768,15 +976,7 @@ impl CpuRenderer {
                 let fill = match &prim.gradient {
                     Some(g) => {
                         let (px_l, py_l) = (px / s, py / s);
-                        let (pos, extent) = match g.axis {
-                            ui_core::draw::GradientAxis::Vertical => {
-                                (py_l - r.origin.y / s, r.size.h / s)
-                            }
-                            ui_core::draw::GradientAxis::Horizontal => {
-                                (px_l - r.origin.x / s, r.size.w / s)
-                            }
-                        };
-                        g.sample(pos, extent)
+                        g.sample_in(prim.rect, Point::new(px_l, py_l))
                     }
                     None => prim.fill,
                 };
@@ -788,15 +988,7 @@ impl CpuRenderer {
                         let bc = match &prim.border_gradient {
                             Some(g) => {
                                 let (px_l, py_l) = (px / s, py / s);
-                                let (pos, extent) = match g.axis {
-                                    ui_core::draw::GradientAxis::Vertical => {
-                                        (py_l - r.origin.y / s, r.size.h / s)
-                                    }
-                                    ui_core::draw::GradientAxis::Horizontal => {
-                                        (px_l - r.origin.x / s, r.size.w / s)
-                                    }
-                                };
-                                g.sample(pos, extent)
+                                g.sample_in(prim.rect, Point::new(px_l, py_l))
                             }
                             None => prim.border.map(|(c, _)| c).unwrap_or(Color::TRANSPARENT),
                         };
@@ -826,8 +1018,8 @@ impl CpuRenderer {
     /// sampler does it.
     fn draw_image(
         &mut self,
-        prim: &ui_core::draw::ImagePrim,
-        entry: &ui_core::draw::ImageEntry,
+        prim: &ui_core::render::draw::ImagePrim,
+        entry: &ui_core::render::draw::ImageEntry,
         target: &mut Pixels,
         clip: &ClipRegion,
     ) {
@@ -840,7 +1032,9 @@ impl CpuRenderer {
         let stride_w = target.width as usize * 4;
         // The CPU painter is always an SDR destination, so a picture keeps its own domain
         // here only until the sample; the texture itself is never rewritten.
-        let placement = entry.colour.placement(ui_core::colour::Destination::SDR);
+        let placement = entry
+            .colour
+            .placement(ui_core::foundation::colour::Destination::SDR);
 
         let x0 = r.min_x().floor().max(cx0 as f32) as u32;
         let y0 = r.min_y().floor().max(cy0 as f32) as u32;
@@ -882,7 +1076,7 @@ impl CpuRenderer {
     /// normal CDF as the shader does it, so neither path needs a blur pass or a target.
     fn draw_shadow(
         &mut self,
-        prim: &ui_core::draw::ShadowPrim,
+        prim: &ui_core::render::draw::ShadowPrim,
         target: &mut Pixels,
         clip: &ClipRegion,
     ) {
@@ -895,13 +1089,18 @@ impl CpuRenderer {
         let radius = scale_corners(prim.corners, s).clamp_to(r.size);
         // `blur` is the gaussian's radius, which CSS and Skia define as two sigma.
         let sigma = (prim.blur * s * 0.5).max(1e-4);
+        let dx = prim.dx * s;
         let dy = prim.dy * s;
         let band = prim.ring * s * 0.5;
-        // The caster moved by `dy` is the shape whose distance the falloff reads.
-        let caster = Rect::new(r.origin.x, r.origin.y + dy, r.size.w, r.size.h);
+        // The caster moved by `(dx, dy)` is the shape whose distance the falloff reads.
+        let caster = Rect::new(r.origin.x + dx, r.origin.y + dy, r.size.w, r.size.h);
         let bound = prim.bound.map(|bound| {
             let rect = self.to_device(bound.rect);
-            (rect, radius.clamp_to(rect.size), bound.side)
+            (
+                rect,
+                scale_corners(bound.corners, s).clamp_to(rect.size),
+                bound.side,
+            )
         });
         // An inset cast runs from the caster boundary out to the surface edge, so the scan
         // must cover both boxes.
@@ -910,7 +1109,7 @@ impl CpuRenderer {
             None => r,
         };
         // The gradient fits in three sigma plus the offset; the ring's half-band adds its own.
-        let pad = prim.blur * s * 1.5 + dy.abs() + band;
+        let pad = prim.blur * s * 1.5 + dx.abs().max(dy.abs()) + band;
         let x0 = (area.min_x() - pad).floor().max(cx0 as f32) as u32;
         let y0 = (area.min_y() - pad).floor().max(cy0 as f32) as u32;
         let x1 = (area.max_x() + pad).ceil().min(cx1 as f32) as u32;
@@ -934,7 +1133,7 @@ impl CpuRenderer {
                 // An inset cast is the same falloff mirrored: the wall outside the edge throws
                 // inward, so the surface edge is the shoulder on both sides.
                 let hist = match bound {
-                    Some((_, _, ui_core::draw::ShadowSide::Inset)) => normal_cdf(d / sigma),
+                    Some((_, _, ui_core::render::draw::ShadowSide::Inset)) => normal_cdf(d / sigma),
                     _ if band > 0.0 => {
                         normal_cdf((d + band) / sigma) - normal_cdf((d - band) / sigma)
                     }
@@ -946,8 +1145,8 @@ impl CpuRenderer {
                     // shows no seam where its edge meets the cast.
                     let inside = coverage_rounded_rect(edge, cut_radius, px, py);
                     alpha *= match side {
-                        ui_core::draw::ShadowSide::Inset => inside,
-                        ui_core::draw::ShadowSide::Outer => 1.0 - inside,
+                        ui_core::render::draw::ShadowSide::Inset => inside,
+                        ui_core::render::draw::ShadowSide::Outer => 1.0 - inside,
                     };
                 }
                 if alpha <= 0.0 {
@@ -964,7 +1163,7 @@ impl CpuRenderer {
     /// One stroked arc: an annulus clipped to a sweep, with optional round caps.
     fn draw_sector(
         &mut self,
-        prim: &ui_core::draw::SectorPrim,
+        prim: &ui_core::render::draw::SectorPrim,
         target: &mut Pixels,
         clip: &ClipRegion,
     ) {
@@ -1024,7 +1223,7 @@ impl CpuRenderer {
     /// Blit one glyph: coverage is tinted by `color`, colour pixels are used as-is.
     fn draw_glyph(
         &mut self,
-        prim: &ui_core::draw::GlyphPrim,
+        prim: &ui_core::render::draw::GlyphPrim,
         target: &mut Pixels,
         clip: &ClipRegion,
     ) {
@@ -1147,7 +1346,7 @@ impl CpuRenderer {
             .block
             .runs
             .first()
-            .map_or_else(Default::default, |r| r.style);
+            .map_or_else(Default::default, |r| r.style.clone());
         let _ = spans;
         let char_w = (style.size * 0.6).max(1.0);
         let line_h = style.size * 1.3;
@@ -1180,8 +1379,8 @@ impl CpuRenderer {
 /// must not drag its colour into the edge, which is what straight-alpha lerp does. A
 /// pixelated drawing takes the nearest texel instead, the way `GL_NEAREST` does.
 fn sample_texture(
-    entry: &ui_core::draw::ImageEntry,
-    placement: &ui_core::colour::Placement,
+    entry: &ui_core::render::draw::ImageEntry,
+    placement: &ui_core::foundation::colour::Placement,
     x: f32,
     y: f32,
 ) -> Color {
@@ -1206,7 +1405,7 @@ fn sample_texture(
         [r * a, g * a, b * a, a]
     };
     let mut out = [0.0f32; 4];
-    if entry.sampling == ui_core::draw::Sampling::Pixelated {
+    if entry.sampling == ui_core::render::draw::Sampling::Pixelated {
         out = texel(x.round() as i32, y.round() as i32);
     } else {
         let (x0, y0) = (x.floor() as i32, y.floor() as i32);
@@ -1295,6 +1494,46 @@ fn blend_premul_pixel(dst: &mut [u8], r: u8, g: u8, b: u8, a: u8, scale: f32) {
     dst[1] = channel(g, dst[1]);
     dst[2] = channel(r, dst[2]);
     dst[3] = a_out.min(255) as u8;
+}
+
+/// Bilinear sample of straight BGRA, returned as premultiplied RGBA.
+fn sample_premul(pixels: &Pixels, x: f32, y: f32) -> (u8, u8, u8, u8) {
+    if pixels.width == 0 || pixels.height == 0 {
+        return (0, 0, 0, 0);
+    }
+    let max_x = pixels.width as f32 - 1.0;
+    let max_y = pixels.height as f32 - 1.0;
+    let x = x.clamp(0.0, max_x);
+    let y = y.clamp(0.0, max_y);
+    let x0 = x.floor() as u32;
+    let y0 = y.floor() as u32;
+    let x1 = (x0 + 1).min(pixels.width - 1);
+    let y1 = (y0 + 1).min(pixels.height - 1);
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let texel = |tx: u32, ty: u32| -> [f32; 4] {
+        let i = (ty as usize * pixels.width as usize + tx as usize) * 4;
+        let a = pixels.data[i + 3] as f32;
+        let premul = a / 255.0;
+        [
+            pixels.data[i + 2] as f32 * premul,
+            pixels.data[i + 1] as f32 * premul,
+            pixels.data[i] as f32 * premul,
+            a,
+        ]
+    };
+    let a = texel(x0, y0);
+    let b = texel(x1, y0);
+    let c = texel(x0, y1);
+    let d = texel(x1, y1);
+    let mix = |p: f32, q: f32, t: f32| p + (q - p) * t;
+    let mut out = [0u8; 4];
+    for (channel, value) in out.iter_mut().enumerate() {
+        let top = mix(a[channel], b[channel], fx);
+        let bottom = mix(c[channel], d[channel], fx);
+        *value = mix(top, bottom, fy).round().clamp(0.0, 255.0) as u8;
+    }
+    (out[0], out[1], out[2], out[3])
 }
 
 /// Analytic coverage of a rounded rect at a sample point (0..=1).
@@ -1455,10 +1694,13 @@ pub fn encode_rgba_straight(pixels: &Pixels) -> Vec<u8> {
 mod tests;
 
 /// Effects and bounds recorded for a layer index; empty when absent.
-fn layer_plan(list: &DrawList, index: u32) -> (&[Effect], Rect, ui_core::geom::Corners) {
+fn layer_plan(
+    list: &DrawList,
+    index: u32,
+) -> (&[Effect], Rect, ui_core::foundation::geom::Corners) {
     match list.layers.get(index as usize) {
         Some(layer) => (layer.effects.as_slice(), layer.bounds, layer.radius),
-        None => (&[], Rect::ZERO, ui_core::geom::Corners::ZERO),
+        None => (&[], Rect::ZERO, ui_core::foundation::geom::Corners::ZERO),
     }
 }
 
@@ -1501,13 +1743,13 @@ struct Band {
 impl Band {
     /// Blur `rect` of `src` into a band, or `None` when it falls outside the surface.
     fn take(src: &Pixels, sigma: f32, rect: Rect) -> Option<Band> {
-        let radius = ui_core::boxblur::radius_for_sigma(sigma);
+        let radius = ui_core::render::boxblur::radius_for_sigma(sigma);
         if radius == 0 {
             return None;
         }
         // The chain reads one radius per pass, so the neighbourhood must reach the whole band.
-        let band = radius * ui_core::boxblur::BOX_PASSES;
-        let padded = ui_core::geom::Insets::all(band as f32).expand(rect);
+        let band = radius * ui_core::render::boxblur::BOX_PASSES;
+        let padded = ui_core::foundation::geom::Insets::all(band as f32).expand(rect);
         let (px0, py0, px1, py1) = clip_to(padded, src.width, src.height);
         if px1 <= px0 || py1 <= py0 {
             return None;
@@ -1533,14 +1775,19 @@ impl Band {
     /// `corners` feathers the write to the box's own shape: the blur must not show square
     /// corners around a rounded panel. Anything outside the shape keeps the pixels the blur
     /// was about to replace, which is what an unwritten pixel means here.
-    fn write_into(&self, dst: &mut Pixels, rect: Rect, corners: ui_core::geom::Corners) {
+    fn write_into(
+        &self,
+        dst: &mut Pixels,
+        rect: Rect,
+        corners: ui_core::foundation::geom::Corners,
+    ) {
         let (rx0, ry0, rx1, ry1) = clip_to(rect, dst.width, dst.height);
         if rx1 <= rx0 || ry1 <= ry0 {
             return;
         }
         let w = self.w as usize;
         let stride = dst.width as usize * 4;
-        let shaped = corners != ui_core::geom::Corners::ZERO;
+        let shaped = corners != ui_core::foundation::geom::Corners::ZERO;
         for y in ry0..ry1 {
             let from = ((y - self.y0) as usize * w + (rx0 - self.x0) as usize) * 4;
             let to = y as usize * stride + rx0 as usize * 4;
@@ -1576,8 +1823,8 @@ fn box_blur(pixels: &mut Pixels, radius: u32, region: Rect) {
     let (bx, by) = (x0 as usize, y0 as usize);
     let (bw, bh) = ((x1 - x0) as usize, (y1 - y0) as usize);
     for _ in 0..3 {
-        ui_core::boxblur::box_h(&mut pixels.data, stride, bx, by, bw, bh, radius);
-        ui_core::boxblur::box_v(&mut pixels.data, stride, bx, by, bw, bh, radius);
+        ui_core::render::boxblur::box_h(&mut pixels.data, stride, bx, by, bw, bh, radius);
+        ui_core::render::boxblur::box_v(&mut pixels.data, stride, bx, by, bw, bh, radius);
     }
 }
 
@@ -1650,7 +1897,7 @@ fn transform(pixels: &mut Pixels, matrix: &ColorMatrix, region: Rect) {
 }
 
 /// The pixels a frost may touch: its box cut by the clip, as its own fill would be.
-fn frost_area(entry: ui_core::draw::BackdropEntry) -> Rect {
+fn frost_area(entry: ui_core::render::draw::BackdropEntry) -> Rect {
     entry.rect.intersection(entry.clip).unwrap_or(Rect::ZERO)
 }
 
@@ -1672,21 +1919,24 @@ fn composite_over_rounded(
     opacity: f32,
     region: Rect,
     bounds: Rect,
-    radius: ui_core::geom::Corners,
+    radius: ui_core::foundation::geom::Corners,
 ) {
     composite_over_in(
         dst,
         src,
         opacity,
         region,
-        ui_core::colour::Encoding::SDR_PREMULTIPLIED,
+        ui_core::foundation::colour::Encoding::SDR_PREMULTIPLIED,
         bounds,
         radius,
     );
 }
 
-fn scale_corners(c: ui_core::geom::Corners, scale: f32) -> ui_core::geom::Corners {
-    ui_core::geom::Corners {
+fn scale_corners(
+    c: ui_core::foundation::geom::Corners,
+    scale: f32,
+) -> ui_core::foundation::geom::Corners {
+    ui_core::foundation::geom::Corners {
         tl: c.tl * scale,
         tr: c.tr * scale,
         br: c.br * scale,
@@ -1704,9 +1954,9 @@ fn composite_over_in(
     src: &Pixels,
     opacity: f32,
     region: Rect,
-    encoding: ui_core::colour::Encoding,
+    encoding: ui_core::foundation::colour::Encoding,
     bounds: Rect,
-    radius: ui_core::geom::Corners,
+    radius: ui_core::foundation::geom::Corners,
 ) {
     if opacity <= 0.0 {
         return;
@@ -1743,7 +1993,7 @@ fn composite_linear(
     src: &Pixels,
     opacity: f32,
     region: Rect,
-    tf: ui_core::colour::TransferFunction,
+    tf: ui_core::foundation::colour::TransferFunction,
 ) {
     let width = dst.width as usize;
     let (x0, y0, x1, y1) = clip_to(region, dst.width, dst.height);

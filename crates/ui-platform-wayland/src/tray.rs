@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use ui_core::Id;
-use ui_core::event::PointerButton;
-use ui_core::geom::Point;
+use ui_core::foundation::geom::Point;
+use ui_core::input::event::PointerButton;
 use ui_core::menu::MenuItem;
 use ui_platform::tray::{Icon, Menu, MenuEntry, TrayEvent, TrayHandle, TrayId};
 use zbus::blocking::Connection;
@@ -111,7 +111,7 @@ impl SniTrayIcon {
                 .map_err(|error| format!("dbusmenu object: {error}"))?;
         }
 
-        let bus_name = format!("org.crabsnap.TrayIcon{number}");
+        let bus_name = format!("org.ui.TrayIcon{number}");
         connection
             .request_name(bus_name.as_str())
             .map_err(|error| format!("D-Bus name {bus_name}: {error}"))?;
@@ -226,7 +226,7 @@ impl TrayHandle for SniTrayIcon {
             if self.state.bus_name.is_some() {
                 return;
             }
-            let name = format!("org.crabsnap.TrayIcon{}", self.state.shared.number);
+            let name = format!("org.ui.TrayIcon{}", self.state.shared.number);
             if self.state.connection.request_name(name.as_str()).is_ok() {
                 self.state.bus_name = Some(name);
                 let _ = register(&self.state);
@@ -276,7 +276,7 @@ impl StatusItem {
 impl StatusItem {
     #[zbus(property)]
     fn id(&self) -> String {
-        format!("crabsnap-{}", self.shared.number)
+        format!("ui-{}", self.shared.number)
     }
 
     #[zbus(property)]
@@ -678,7 +678,7 @@ mod tests {
         let queue: TrayQueue = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut tray = SniTrayIcon::create(TrayId::from_u64(7), icon, Arc::clone(&queue), None)
             .expect("a session bus with a watcher");
-        tray.set_tooltip("Crabsnap");
+        tray.set_tooltip("UI");
         let connection = Connection::session().expect("a session bus");
         let watcher =
             zbus::blocking::Proxy::new(&connection, WATCHER_BUS, WATCHER_PATH, WATCHER_INTERFACE)
@@ -697,7 +697,7 @@ mod tests {
         let pixmaps: Vec<Pixmap> = proxy.get_property("IconPixmap").expect("an icon pixmap");
         assert_eq!(pixmaps, vec![(1, 1, vec![0, 0, 255, 128])], "ARGB32 bytes");
         let tooltip: Tooltip = proxy.get_property("ToolTip").expect("a tooltip");
-        assert_eq!(tooltip.2, "Crabsnap");
+        assert_eq!(tooltip.2, "UI");
         proxy
             .call_method("Activate", &(10i32, 20i32))
             .expect("an activation");

@@ -4,13 +4,13 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ui_core::geom::Point;
+use ui_core::foundation::geom::Point;
+#[cfg(feature = "gpu")]
+use ui_core::timed;
 use ui_platform::chooser::{
     ChooserAnswer, ChooserCapabilities, ChooserError, ChooserId, ChooserRequest,
 };
-#[cfg(feature = "gpu")]
-use ui_core::timed;
-use ui_platform::clipboard::{ClipboardCommand, ClipboardCopy, ClipboardKind};
+use ui_platform::clipboard::ClipboardCopy;
 use ui_platform::driver::{Driver, Turn};
 use ui_platform::host::{Engine, PresentationOptions, SurfaceHandle, SurfaceStep};
 #[cfg(feature = "gpu")]
@@ -36,6 +36,9 @@ struct GpuTarget<'a> {
 
 #[cfg(feature = "gpu")]
 impl SceneTarget for GpuTarget<'_> {
+    fn acquire_frame(&mut self) -> Option<ui_platform::present::FramePermit> {
+        self.win.acquire_frame()
+    }
     fn size(&self) -> (u32, u32) {
         let (w, h) = self.win.logical_size();
         let s = self.win.scale().max(f32::EPSILON);
@@ -44,7 +47,7 @@ impl SceneTarget for GpuTarget<'_> {
 
     fn present_scene(
         &mut self,
-        scene: &ui_core::draw::DrawList,
+        scene: &ui_core::render::draw::DrawList,
         text: &TextPass,
         damage: &ui_core::Damage,
         canvases: &[ui_platform::present::CanvasFrame],
@@ -77,10 +80,13 @@ impl SceneTarget for GpuTarget<'_> {
     }
 
     fn set_cursor(&mut self, shape: ui_core::CursorShape) {
-        self.win.set_cursor(shape);
+        self.win.set_cursor(ui_core::CursorIcon::Shape(shape));
+    }
+    fn set_cursor_icon(&mut self, cursor: ui_core::CursorIcon) {
+        self.win.set_cursor(cursor);
     }
 
-    fn set_input_region(&mut self, areas: &[ui_core::geom::Rect]) {
+    fn set_input_region(&mut self, areas: &[ui_core::foundation::geom::Rect]) {
         self.win.set_input_areas(areas);
     }
 
@@ -111,13 +117,17 @@ pub struct Presenter {
     win: WaylandWindow,
     /// Scripted pointer for the next frame; see `set_pointer`.
     pointer: Option<Point>,
-    /// The app asked for this surface to close; the host decides what that means.
-    closed: bool,
     /// The backend's eventfd: a portal answer arrives on a D-Bus reader thread, which the
     /// compositor connection knows nothing about, so the thread bumps this to end the wait.
     wake: Option<Arc<OwnedFd>>,
     /// This surface's portal file chooser, connected on first use.
     chooser: std::cell::RefCell<crate::chooser::PortalChooser>,
+}
+
+impl Drop for Presenter {
+    fn drop(&mut self) {
+        self.win.release_dialog();
+    }
 }
 
 /// An app and the one surface it drives, for code that runs a single window itself.
@@ -196,7 +206,6 @@ impl Presenter {
             spec,
             win,
             pointer: None,
-            closed: false,
             wake: None,
             chooser: std::cell::RefCell::new(crate::chooser::PortalChooser::default()),
         })
@@ -204,6 +213,7 @@ impl Presenter {
 
     /// Give this surface the backend's wake counter, so a portal answer can end the wait.
     pub(crate) fn set_wake(&mut self, wake: Option<Arc<OwnedFd>>) {
+        self.win.set_event_wake(wake.clone());
         self.wake = wake;
     }
 
@@ -273,7 +283,8 @@ impl Presenter {
             .pump_checked()
             .map_err(|error| format!("wayland: {error}"))?;
         self.win.service_paste();
-        if self.take_close(lp) {
+        Driver::flush_output(lp, &mut self.win);
+        if self.finished() {
             return Ok(Tick::default());
         }
         let pointer = match self.driver.decide(lp, &mut self.win) {
@@ -287,7 +298,8 @@ impl Presenter {
     ///
     /// The single-surface form: scripted probes and tests drive one session themselves.
     pub fn tick_with<A: App>(&mut self, lp: &mut AppLoop<A>) -> Result<Tick, String> {
-        if self.take_close(lp) {
+        Driver::flush_output(lp, &mut self.win);
+        if self.finished() {
             return Ok(Tick::default());
         }
         let pointer = match self.driver.step(lp, &mut self.win) {
@@ -299,13 +311,11 @@ impl Presenter {
         Ok(tick)
     }
 
-    /// A close the app asked for, recorded once so a later turn stays closed.
-    fn take_close<A: App>(&mut self, lp: &mut AppLoop<A>) -> bool {
-        self.closed |= lp.take_close();
-        self.closed
-    }
-
-    fn draw<A: App>(&mut self, lp: &mut AppLoop<A>, pointer: Option<Point>) -> Result<Tick, String> {
+    fn draw<A: App>(
+        &mut self,
+        lp: &mut AppLoop<A>,
+        pointer: Option<Point>,
+    ) -> Result<Tick, String> {
         // A scripted pointer wins over the seat's, which the driver just read.
         let pointer = self.pointer.take().or(pointer);
         #[cfg(feature = "gpu")]
@@ -333,17 +343,14 @@ impl Presenter {
                 presented: None,
             })
         }?;
-        // A close the build asked for takes effect in this turn, not the next one.
-        self.closed |= lp.take_close();
-        // A build may ask to move the pointer, which only this surface's window can do. A
-        // refused step moves nothing; the app keeps the position it had, as documented.
-        let steps = lp.take_pointer_steps();
-        for (dx, dy) in &steps {
-            self.win.nudge_pointer(*dx, *dy);
-        }
-        // The frame just built read the pointer's old place, so one more shows the new one.
-        if !steps.is_empty() {
-            lp.request_frame();
+        Driver::flush_output(lp, &mut self.win);
+        if self.finished() {
+            return Ok(Tick {
+                drew: true,
+                outcome: Some(framed.outcome),
+                presented: framed.presented,
+                pointer,
+            });
         }
         // A platform menu is the Windows shell's; this backend answers no shell host, so no
         // build here asks for one. The slot is emptied so a request cannot outlive its turn.
@@ -382,6 +389,8 @@ pub struct PopupPresenter {
     node: ui_core::NodeId,
     /// The tree origin of the surface this popup hangs from.
     parent_origin: Point,
+    request: PopupSpec,
+    configured: Option<ui_core::Rect>,
     /// Where the panel's subtree stands in the parent tree's coordinates.
     origin: Point,
     /// The build whose panel list this surface last showed.
@@ -391,6 +400,13 @@ pub struct PopupPresenter {
     /// Whether this surface is a window rather than a popup: the compositor owns its size,
     /// so a changed panel asks for a new surface instead of a resize.
     window: bool,
+}
+
+#[cfg(feature = "gpu")]
+impl Drop for PopupPresenter {
+    fn drop(&mut self) {
+        self.win.release_dialog();
+    }
 }
 
 /// The surface spec a panel's window is opened with.
@@ -425,20 +441,23 @@ fn open_panel(
     grab_serial: u32,
 ) -> Result<PopupPresenter, String> {
     let surface = popup_surface_spec(parent_spec, spec);
+    let grab_serial = if spec.interactive { grab_serial } else { 0 };
     let mut win = WaylandWindow::create_popup(parent_window, surface.clone(), spec, grab_serial)
         .map_err(|e| format!("cannot open a popup surface: {e}"))?;
     let config = GpuWindowConfig {
         colour: surface.colour,
         ..GpuWindowConfig::default()
     };
-    let gpu = GpuWindow::open(&mut win, config)
-        .map_err(|e| format!("GPU presenter unavailable: {e}"))?;
+    let gpu =
+        GpuWindow::open(&mut win, config).map_err(|e| format!("GPU presenter unavailable: {e}"))?;
     Ok(PopupPresenter {
         gpu,
         win,
         spec: surface,
         node,
         parent_origin,
+        request: spec,
+        configured: None,
         origin: parent_origin + spec.rect.origin,
         presented: None,
         closed: false,
@@ -455,13 +474,14 @@ fn open_panel_window(
     node: ui_core::NodeId,
     spec: PopupSpec,
     title: &str,
+    modal: bool,
 ) -> Result<PopupPresenter, String> {
     let size = (
         spec.rect.size.w.round().max(1.0) as u32,
         spec.rect.size.h.round().max(1.0) as u32,
     );
     let surface = SurfaceSpec::dialog(parent_spec.app_id.clone(), title, size)
-        .with_modal(false)
+        .with_modal(modal)
         .with_colour(parent_spec.colour);
     let mut win = WaylandWindow::create_dialog(parent_window, surface.clone())
         .map_err(|e| format!("cannot open the panel's window: {e}"))?;
@@ -472,14 +492,16 @@ fn open_panel_window(
         colour: surface.colour,
         ..GpuWindowConfig::default()
     };
-    let gpu = GpuWindow::open(&mut win, config)
-        .map_err(|e| format!("GPU presenter unavailable: {e}"))?;
+    let gpu =
+        GpuWindow::open(&mut win, config).map_err(|e| format!("GPU presenter unavailable: {e}"))?;
     Ok(PopupPresenter {
         gpu,
         win,
         spec: surface,
         node,
         parent_origin,
+        request: spec,
+        configured: None,
         origin: parent_origin + spec.rect.origin,
         presented: None,
         closed: false,
@@ -493,9 +515,19 @@ fn shift(event: ui_core::Event, by: Point) -> ui_core::Event {
     use ui_core::Event;
     match event {
         Event::PointerMoved { pos } => Event::PointerMoved { pos: pos + by },
-        Event::PointerPressed { pos, button } => Event::PointerPressed { pos: pos + by, button },
-        Event::PointerReleased { pos, button } => Event::PointerReleased { pos: pos + by, button },
-        Event::Scroll { pos, delta } => Event::Scroll { pos: pos + by, delta },
+        Event::PointerPressed { pos, button } => Event::PointerPressed {
+            pos: pos + by,
+            button,
+        },
+        Event::PointerReleased { pos, button } => Event::PointerReleased {
+            pos: pos + by,
+            button,
+        },
+        Event::Scroll { pos, delta, input } => Event::Scroll {
+            pos: pos + by,
+            delta,
+            input,
+        },
         // DnD positions are surface-local too. Without the same shift a drop on a panel
         // resolves against the parent tree's origin and hits no drop target, leaving the
         // foreign drag session open until Escape closes the surface.
@@ -535,14 +567,14 @@ impl PopupPresenter {
     fn route_input(&mut self, engine: &mut Engine) {
         let origin = self.origin;
         for event in self.win.take_events() {
-            engine.dispatch(shift(event, origin));
+            engine.dispatch_panel(self.node, shift(event, origin));
         }
     }
 
     /// Show the shape the tree gives the pointer's place on the panel.
     fn follow_cursor(&mut self, engine: &Engine) {
         if let Some(at) = self.win.pointer() {
-            self.win.set_cursor(engine.cursor_shape_at(at + self.origin));
+            self.win.set_cursor(engine.cursor_icon_at(at + self.origin));
         }
     }
 
@@ -561,10 +593,30 @@ impl PopupPresenter {
 
 #[cfg(feature = "gpu")]
 impl SurfaceHandle for PopupPresenter {
+    fn open_panel_window(
+        &mut self,
+        node: ui_core::NodeId,
+        spec: PopupSpec,
+        title: &str,
+        modal: bool,
+    ) -> Result<Box<dyn SurfaceHandle>, String> {
+        open_panel_window(&self.win, &self.spec, self.origin, node, spec, title, modal)
+            .map(|presenter| Box::new(presenter) as Box<dyn SurfaceHandle>)
+    }
+
     fn intake(&mut self, engine: &mut Engine) -> Result<(), String> {
         self.win
             .pump_checked()
             .map_err(|error| format!("wayland: {error}"))?;
+        if !self.window
+            && let Some(rectangle) = self.win.take_popup_geometry()
+        {
+            self.configured = Some(rectangle);
+            if self.request.resize {
+                self.origin = self.parent_origin + rectangle.origin;
+                engine.configure_popup(self.node, rectangle.translate(self.parent_origin));
+            }
+        }
         // A drop on this surface sends its offer to this window's data device. Without
         // servicing those pipes the engine never receives Dropped and the panel keeps
         // waiting for a drag that the compositor has already ended.
@@ -592,6 +644,7 @@ impl SurfaceHandle for PopupPresenter {
         if self.presented == Some(frame)
             || !self.win.can_draw()
             || !engine.panel_painted(self.node)
+            || (self.request.resize && engine.popup_update_pending())
         {
             return Ok(SurfaceStep::default());
         }
@@ -640,11 +693,28 @@ impl SurfaceHandle for PopupPresenter {
                 spec.rect.size.w.round().max(1.0) as u32,
                 spec.rect.size.h.round().max(1.0) as u32,
             );
+            let modal = self.spec.dialog_modal().unwrap_or(false);
             self.win.set_content_size(size)?;
-            self.spec.role = SurfaceRole::Dialog {
-                size,
-                modal: false,
-            };
+            self.spec.role = SurfaceRole::Dialog { size, modal };
+            self.request = spec;
+            self.origin = self.parent_origin + spec.rect.origin;
+            return Ok(());
+        }
+        let unchanged_anchor = self.request.anchor == spec.anchor
+            && self.request.side == spec.side
+            && self.request.align == spec.align
+            && self.request.offset == spec.offset
+            && self.request.resize == spec.resize
+            && self.request.constraint == spec.constraint;
+        self.request = spec;
+        if unchanged_anchor
+            && self.configured.is_some_and(|geometry| {
+                geometry.origin.x == spec.rect.origin.x.round()
+                    && geometry.origin.y == spec.rect.origin.y.round()
+                    && geometry.size.w == spec.rect.size.w.round()
+                    && geometry.size.h == spec.rect.size.h.round()
+            })
+        {
             return Ok(());
         }
         self.win.reposition_popup(spec)?;
@@ -742,14 +812,28 @@ impl<A: App> Session<A> {
     /// The loop's form. It never waits — polling the connection is the loop's job — so it
     /// can be called for every surface of a process in turn.
     pub fn step(&mut self) -> Result<Tick, String> {
-        self.presenter.step_with(&mut self.lp)
+        let result = self.presenter.step_with(&mut self.lp);
+        self.publish_copies();
+        result
     }
 
     /// Intake, decide, draw and pace — everything a frame needs, waiting included.
     ///
     /// The single-surface form: scripted probes and tests drive one session themselves.
     pub fn tick(&mut self) -> Result<Tick, String> {
-        self.presenter.tick_with(&mut self.lp)
+        let result = self.presenter.tick_with(&mut self.lp);
+        self.publish_copies();
+        result
+    }
+
+    fn publish_copies(&mut self) {
+        for copy in self.presenter.win.take_copies() {
+            if copy.kind != ui_platform::clipboard::ClipboardKind::Selection
+                || !self.presenter.win.write_clipboard(copy.content)
+            {
+                log::warn!("wayland: standalone session clipboard copy was refused");
+            }
+        }
     }
 }
 
@@ -817,7 +901,7 @@ impl<A: App> HostSession<A> for Session<A> {
         self.presenter.win.request_close();
     }
 
-    fn write_clipboard(&mut self, content: ui_core::clipboard::ClipboardContent) -> bool {
+    fn write_clipboard(&mut self, content: ui_core::input::clipboard::ClipboardContent) -> bool {
         self.presenter.win.write_clipboard(content)
     }
 
@@ -825,7 +909,7 @@ impl<A: App> HostSession<A> for Session<A> {
         self.presenter.win.request_paste()
     }
 
-    fn begin_drag(&mut self, drag: ui_platform::view::NativeDrag) -> bool {
+    fn begin_drag(&mut self, drag: ui_platform::session::NativeDrag) -> bool {
         self.presenter.win.begin_drag(drag)
     }
 
@@ -878,7 +962,9 @@ impl<A: App> HostSession<A> for Session<A> {
             // The layer dump goes beside the frame: one path names both pictures.
             let layer = path.with_file_name(format!("{}_layer.ppm", stem(path)));
             let Some(gpu) = self.presenter.gpu.as_mut() else {
-                return Err(String::from("this session presents through the CPU rasterizer"));
+                return Err(String::from(
+                    "this session presents through the CPU rasterizer",
+                ));
             };
             gpu.dump_ppm(path, &layer)
                 .map(|_| ())
@@ -901,8 +987,49 @@ impl<A: App> HostSession<A> for Session<A> {
 
 impl SurfaceHandle for Presenter {
     fn step(&mut self, engine: &mut Engine) -> Result<SurfaceStep, String> {
-        self.step_with(engine)
-            .map(|tick| SurfaceStep { drew: tick.drew })
+        if let Some(runtime) = engine.legacy_mut() {
+            return self
+                .step_with(runtime)
+                .map(|tick| SurfaceStep { drew: tick.drew });
+        }
+        self.win
+            .pump_checked()
+            .map_err(|error| format!("wayland: {error}"))?;
+        self.win.service_paste();
+        engine.flush_output(&mut self.win);
+        if self.finished() {
+            return Ok(SurfaceStep::default());
+        }
+        let pointer = match engine.decide(&mut self.driver, &mut self.win) {
+            Turn::Draw { pointer } => self.pointer.take().or(pointer),
+            Turn::Idle | Turn::Waiting => return Ok(SurfaceStep::default()),
+        };
+        #[cfg(feature = "gpu")]
+        let result = match self.gpu.as_mut() {
+            Some(gpu) => engine
+                .frame_scene(
+                    &mut GpuTarget {
+                        win: &mut self.win,
+                        gpu,
+                    },
+                    pointer,
+                )
+                .map(|_| ()),
+            None => engine.frame(&mut self.win, pointer).map(|_| ()),
+        };
+        #[cfg(not(feature = "gpu"))]
+        let result = engine.frame(&mut self.win, pointer).map(|_| ());
+        engine.flush_output(&mut self.win);
+        result?;
+        if let Some(drag) = engine.take_native_drag()
+            && !self.win.begin_drag(drag)
+        {
+            engine.dispatch(ui_core::Event::Dnd(ui_core::DndEvent::Finished {
+                outcome: None,
+            }));
+            engine.request_frame();
+        }
+        Ok(SurfaceStep { drew: true })
     }
 
     fn pointer(&self) -> Option<Point> {
@@ -921,11 +1048,15 @@ impl SurfaceHandle for Presenter {
     }
 
     fn is_closed(&self) -> bool {
-        self.closed || self.win.should_close()
+        self.win.is_closed()
     }
 
     fn request_close(&mut self) {
         self.win.request_close();
+    }
+
+    fn take_close_request(&mut self) -> Option<ui_platform::app::CloseReason> {
+        self.win.take_close_request()
     }
 
     fn set_min_size(&mut self, size: Option<(u32, u32)>) {
@@ -1003,12 +1134,13 @@ impl SurfaceHandle for Presenter {
         node: ui_core::NodeId,
         spec: PopupSpec,
         title: &str,
+        modal: bool,
     ) -> Result<Box<dyn SurfaceHandle>, String> {
         if self.gpu.is_none() {
             return Err("the CPU presenter cannot show a panel in a window of its own".into());
         }
         let root = Point::new(0.0, 0.0);
-        let presenter = open_panel_window(&self.win, &self.spec, root, node, spec, title)?;
+        let presenter = open_panel_window(&self.win, &self.spec, root, node, spec, title, modal)?;
         Ok(Box::new(presenter))
     }
 
@@ -1037,11 +1169,7 @@ impl SurfaceHandle for Presenter {
         self.chooser.borrow_mut().capabilities()
     }
 
-    fn choose(
-        &mut self,
-        id: ChooserId,
-        request: ChooserRequest,
-    ) -> Result<(), ChooserError> {
+    fn choose(&mut self, id: ChooserId, request: ChooserRequest) -> Result<(), ChooserError> {
         self.chooser
             .borrow_mut()
             .choose(id, request, self.wake.clone())
@@ -1054,23 +1182,7 @@ impl SurfaceHandle for Presenter {
     /// Copies go to the process's clipboard host, not to this window's own source: a window
     /// that copied and closed would take the selection with it.
     fn take_copies(&mut self, engine: &mut Engine) -> Vec<ClipboardCopy> {
-        let serial = self.win.input_serial();
-        let mut copies = Vec::new();
-        for command in engine.take_clipboard_commands() {
-            match command {
-                ClipboardCommand::Copy { content, kind } => copies.push(ClipboardCopy {
-                    content,
-                    kind,
-                    serial,
-                }),
-                // A paste is this window's own round trip: the answer comes back as an event.
-                ClipboardCommand::RequestPaste { kind } => {
-                    if kind == ClipboardKind::Selection {
-                        self.win.request_paste();
-                    }
-                }
-            }
-        }
-        copies
+        engine.flush_output(&mut self.win);
+        self.win.take_copies()
     }
 }

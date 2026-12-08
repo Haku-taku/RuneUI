@@ -9,19 +9,17 @@
 //! The choice is made per call, from the provider's own [`ChooserCapabilities`]: a native
 //! dialog is used only when it can honour the whole request, because a switch that
 //! silently drops a filter or a second path is worse than a dialog that looks different.
-//! `CRABSNAP_FILE_CHOOSER=native|drawn` overrides the policy for diagnostics and reviews.
+//! `UI_FILE_CHOOSER=native|drawn` overrides the policy for diagnostics and reviews.
 
-use std::cell::RefCell;
 use std::path::Path;
-use std::rc::Rc;
 
+use ui_platform::app::{WindowId, WindowOptions};
+use ui_platform::application::AppCx;
 use ui_platform::chooser::{
-    ChooserAnswer, ChooserCapabilities, ChooserError, ChooserId, ChooserMode, ChooserPreference,
+    ChooserAnswer, ChooserCapabilities, ChooserError, ChooserMode, ChooserPreference,
     ChooserRequest, OverwritePolicy, StartAt,
 };
-use ui_platform::host::{MessageCtx, OpenOptions};
-use ui_platform::window::SurfaceSpec;
-use ui_platform::SurfaceId;
+use ui_platform::window::SurfaceRole;
 
 use crate::{Picker, PickerOptions, PickerOutcome};
 
@@ -29,9 +27,9 @@ use crate::{Picker, PickerOptions, PickerOutcome};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChooserOpened {
     /// The platform's own dialog is running; its answer reaches the callback later.
-    Native(ChooserId),
+    Native,
     /// The drawn picker is running in a dialog surface of its own.
-    Drawn(SurfaceId),
+    Drawn(WindowId),
 }
 
 /// What the drawn picker can honour, in the contract's terms.
@@ -89,56 +87,42 @@ impl Chooser {
 
     /// Show the chooser over `parent`, answering `done` once on the loop's thread.
     ///
-    /// The `spec` is a dialog surface's; its title and modality are replaced by the
-    /// request's when those ask for something. A drawn dialog opens with the shortcuts
-    /// this crate binds appended to `options`; a caller should not add them itself.
+    /// The `window` supplies the dialog's app id and opening size; its title and modality
+    /// are replaced by the request's. A drawn dialog installs the shortcuts this crate
+    /// binds itself.
     ///
-    /// An `Err` means nothing opened and `done` was never called: the caller may show the
-    /// same picker in a window of its own through [`PickerState`](crate::PickerState), which
-    /// is the fallback a host without dialog surfaces needs.
+    /// The drawn picker is preferred whenever the caller supplied [`PickerOptions`] in
+    /// automatic mode, because a native provider that refuses asynchronously cannot be
+    /// swapped for a drawn dialog once the loop has taken the answer. A caller that wants
+    /// the platform dialog passes no drawn options or asks for `NativeOnly`.
+    ///
+    /// An `Err` means nothing opened and `done` was never called: the caller may open an
+    /// ordinary window of its own and draw [`Picker`](crate::Picker) there, which is the
+    /// fallback a host without dialog surfaces needs.
     pub fn open(
         self,
-        ctx: &mut MessageCtx<'_>,
-        parent: SurfaceId,
-        spec: SurfaceSpec,
-        mut options: OpenOptions,
+        ctx: &mut AppCx<'_>,
+        parent: WindowId,
+        mut window: WindowOptions,
         done: impl FnOnce(ChooserAnswer) + 'static,
     ) -> Result<ChooserOpened, ChooserError> {
         self.request.validate().map_err(ChooserError::Failed)?;
         let preference = environment_preference(self.preference);
-        // The callback lives behind an `Rc` only so a native provider that fails to start
-        // does not swallow it: the drawn implementation must still be able to answer.
-        let done = Rc::new(RefCell::new(Some(done)));
-
-        if preference != ChooserPreference::DrawnOnly {
-            let slot = Rc::clone(&done);
-            let result = ctx.choose_native(parent, self.request.clone(), move |answer| {
-                if let Some(done) = slot.borrow_mut().take() {
-                    done(answer);
-                }
-            });
-            match result {
-                Ok(id) => return Ok(ChooserOpened::Native(id)),
-                Err(error) if preference == ChooserPreference::NativeOnly => {
-                    return Err(error);
-                }
-                Err(error) if !error.offers_fallback() => return Err(error),
-                // The native provider could not take the request; the drawn one is next.
-                Err(_) => {}
-            }
+        let native = match preference {
+            ChooserPreference::NativeOnly => true,
+            ChooserPreference::DrawnOnly => false,
+            ChooserPreference::Auto => self.drawn.is_none(),
+        };
+        if native {
+            ctx.choose_native(parent, self.request, done);
+            return Ok(ChooserOpened::Native);
         }
 
-        let Some(done) = done.borrow_mut().take() else {
-            return Err(ChooserError::Failed(
-                "the chooser was answered while opening".to_string(),
-            ));
-        };
         let drawn_options = match self.drawn {
             Some(options) => options,
             None => {
                 return Err(ChooserError::Unavailable(
-                    "no native chooser can take this request and no drawn picker was supplied"
-                        .to_string(),
+                    "no drawn picker was supplied for this request".to_string(),
                 ));
             }
         };
@@ -148,14 +132,19 @@ impl Chooser {
         let mut drawn = drawn_options.for_request(&self.request);
         drawn.accept_label = self.request.accept_label.clone();
         drawn.cancel_label = self.request.cancel_label.clone();
-        let mut spec = spec;
-        spec = spec
-            .with_modal(self.request.modal)
-            .with_min_size(crate::MIN_SIZE);
+        let size = match &window.spec.role {
+            SurfaceRole::Window { size } | SurfaceRole::Dialog { size, .. } => *size,
+            _ => (900, 600),
+        };
+        window.parent = Some(parent);
+        window.spec.role = SurfaceRole::Dialog {
+            size,
+            modal: self.request.modal,
+        };
+        window.spec = window.spec.with_min_size(crate::MIN_SIZE);
         if let Some(title) = &self.request.title {
-            spec.name = title.clone();
+            window.spec.name = title.clone();
         }
-        options.shortcuts.extend(Picker::shortcuts());
         let picker = Picker::new(drawn, move |outcome| {
             let result = match outcome {
                 PickerOutcome::Selected(selection) => Ok(selection),
@@ -163,16 +152,14 @@ impl Chooser {
             };
             done(ChooserAnswer::drawn(result));
         });
-        let id = ctx
-            .open_dialog(parent, spec, Box::new(picker), options)
-            .map_err(ChooserError::Failed)?;
-        Ok(ChooserOpened::Drawn(id))
+        let opening = ctx.open_window(window.template(), move |_| picker);
+        Ok(ChooserOpened::Drawn(opening.id()))
     }
 }
 
 /// The caller's preference unless the environment overrides it for a run.
 fn environment_preference(chosen: ChooserPreference) -> ChooserPreference {
-    match std::env::var("CRABSNAP_FILE_CHOOSER").as_deref() {
+    match std::env::var("UI_FILE_CHOOSER").as_deref() {
         Ok("native") => ChooserPreference::NativeOnly,
         Ok("drawn") => ChooserPreference::DrawnOnly,
         _ => chosen,
@@ -215,9 +202,11 @@ impl PickerOptions {
         self.filters = request.filters.clone();
         // The contract opens on the named filter, else the first one; `None` only means
         // "no filter" when the request carries none.
-        self.default_filter = request
-            .default_filter
-            .or(if request.filters.is_empty() { None } else { Some(0) });
+        self.default_filter = request.default_filter.or(if request.filters.is_empty() {
+            None
+        } else {
+            Some(0)
+        });
         self.extra_places = request.extra_places.clone();
         self.choices = request.choices.clone();
         self.save_name = save_name;

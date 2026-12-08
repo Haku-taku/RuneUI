@@ -10,8 +10,8 @@ float sd_ellipse(float2 p, float2 radii) {
 }
 
 float4 main(PsIn input) : SV_Target {
-    float d = sd_ellipse(input.v_device - input.v_centre, input.v_radii);
-    float half_w = input.v_width * 0.5;
+    float d = sd_ellipse(input.v_local, input.v_radii) * input.v_scale;
+    float half_w = input.v_width * 0.5 * input.v_scale;
     float fill_cov = clamp(AA - d, 0.0, 1.0);
     float stroke_cov = half_w > 0.0 ? clamp(AA - (abs(d) - half_w), 0.0, 1.0) : 0.0;
     float cov = max(fill_cov, stroke_cov);

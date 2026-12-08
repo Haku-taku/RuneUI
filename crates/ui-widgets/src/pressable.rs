@@ -1,6 +1,6 @@
 //! A caller-drawn node offered to the engine as one control.
 
-use ui_core::geom::Rect;
+use ui_core::foundation::geom::Rect;
 use ui_core::{Change, Decl};
 
 use crate::cx::Cx;
@@ -55,9 +55,7 @@ mod tests {
     use ui_core::{Id, NodeKind};
 
     fn pressable() -> Pressable {
-        Pressable::new(
-            Decl::container(Id::str("row"), NodeKind::Row).sense(ui_core::Sense::CLICK),
-        )
+        Pressable::new(Decl::container(Id::str("row"), NodeKind::Row).sense(ui_core::Sense::CLICK))
     }
 
     #[test]

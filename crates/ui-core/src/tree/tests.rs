@@ -1,7 +1,7 @@
 //! Tests for this module, split from the source file; one module per contract area.
 
 mod image_fit_tests {
-    use crate::geom::Rect;
+    use crate::foundation::geom::Rect;
     use crate::tree::*;
 
     const TEX: (u32, u32) = (400, 300);
@@ -42,11 +42,11 @@ mod contracts {
             box_model: BoxModel::default(),
             size_class: SizeClass::fixed(w, h),
             ink_margin: Insets::ZERO,
-            offset: crate::geom::Point::new(0.0, 0.0),
+            offset: crate::foundation::geom::Point::new(0.0, 0.0),
             paint: PaintDecl::NONE,
             transitions: PaintTransitions::NONE,
             cursor: None,
-            sense: crate::sense::Sense::NONE,
+            sense: crate::input::sense::Sense::NONE,
             disabled: false,
             grid: GridItem::default(),
             placement: crate::layout::Placement::default(),
@@ -103,8 +103,8 @@ mod contracts {
         assert_eq!(tree.find_by_id(Id::str("a")), child_before);
     }
 
-    fn linear(duration: f32) -> crate::anim::AnimSpec {
-        crate::anim::AnimSpec::new(duration, crate::anim::Easing::Linear)
+    fn linear(duration: f32) -> crate::reactive::anim::AnimSpec {
+        crate::reactive::anim::AnimSpec::new(duration, crate::reactive::anim::Easing::Linear)
     }
 
     #[test]
@@ -130,13 +130,16 @@ mod contracts {
     fn a_changed_value_with_a_transition_keeps_the_current_value() {
         let mut tree = Tree::new();
         let id = Id::str("root");
-        let red = crate::geom::Color::from_rgba8(255, 0, 0, 255);
-        let blue = crate::geom::Color::from_rgba8(0, 0, 255, 255);
-        tree.apply(&Decl::container(id, NodeKind::Box).background(red, crate::geom::Corners::ZERO));
+        let red = crate::foundation::geom::Color::from_rgba8(255, 0, 0, 255);
+        let blue = crate::foundation::geom::Color::from_rgba8(0, 0, 255, 255);
         tree.apply(
             &Decl::container(id, NodeKind::Box)
-                .background(blue, crate::geom::Corners::ZERO)
-                .transition(crate::paint::PaintProperty::Fill, linear(0.2)),
+                .background(red, crate::foundation::geom::Corners::ZERO),
+        );
+        tree.apply(
+            &Decl::container(id, NodeKind::Box)
+                .background(blue, crate::foundation::geom::Corners::ZERO)
+                .transition(crate::render::paint::PaintProperty::Fill, linear(0.2)),
         );
         let nid = tree.find_by_id(id).expect("the root");
         let node = tree.get(nid).expect("the root");
@@ -145,7 +148,11 @@ mod contracts {
             "apply states the target; only the resolve step moves the value"
         );
         assert_eq!(node.paint.target.fill, blue);
-        assert!(node.paint.spec(crate::paint::PaintProperty::Fill).is_some());
+        assert!(
+            node.paint
+                .spec(crate::render::paint::PaintProperty::Fill)
+                .is_some()
+        );
         assert_eq!(tree.paint_nodes(), &[nid]);
     }
 
@@ -153,11 +160,15 @@ mod contracts {
     fn a_changed_value_without_a_transition_lands_at_once() {
         let mut tree = Tree::new();
         let id = Id::str("root");
-        let red = crate::geom::Color::from_rgba8(255, 0, 0, 255);
-        let blue = crate::geom::Color::from_rgba8(0, 0, 255, 255);
-        tree.apply(&Decl::container(id, NodeKind::Box).background(red, crate::geom::Corners::ZERO));
+        let red = crate::foundation::geom::Color::from_rgba8(255, 0, 0, 255);
+        let blue = crate::foundation::geom::Color::from_rgba8(0, 0, 255, 255);
         tree.apply(
-            &Decl::container(id, NodeKind::Box).background(blue, crate::geom::Corners::ZERO),
+            &Decl::container(id, NodeKind::Box)
+                .background(red, crate::foundation::geom::Corners::ZERO),
+        );
+        tree.apply(
+            &Decl::container(id, NodeKind::Box)
+                .background(blue, crate::foundation::geom::Corners::ZERO),
         );
         let node = tree
             .get(tree.find_by_id(id).expect("the root"))
@@ -170,7 +181,7 @@ mod contracts {
     #[test]
     fn a_travelling_translate_is_folded_as_the_owed_delta() {
         let mut tree = Tree::new();
-        let target = crate::geom::Point::new(10.0, 4.0);
+        let target = crate::foundation::geom::Point::new(10.0, 4.0);
         tree.apply(
             &Decl::container(Id::str("root"), NodeKind::Box).child(box_node("child", 10.0, 10.0)),
         );
@@ -187,8 +198,11 @@ mod contracts {
         let child = tree
             .get(tree.find_by_id(Id::str("child")).expect("child"))
             .expect("child");
-        assert_eq!(root.paint.current.translate, crate::geom::Point::ZERO);
-        let owed = crate::geom::Point::new(-target.x, -target.y);
+        assert_eq!(
+            root.paint.current.translate,
+            crate::foundation::geom::Point::ZERO
+        );
+        let owed = crate::foundation::geom::Point::new(-target.x, -target.y);
         assert_eq!(root.paint_shift, owed);
         assert_eq!(
             child.paint_shift, owed,

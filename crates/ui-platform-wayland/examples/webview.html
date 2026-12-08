@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+html, body { margin: 0; background: #182030; }
+body { min-height: 2000px; }
+#scroll-result { position: absolute; left: 16px; top: 450px; width: 120px;
+                 height: 80px; background: #a0b0c0; }
+button { position: absolute; left: 16px; top: 16px; width: 120px; height: 48px;
+         border: 0; background: #2040c0; }
+input { position: absolute; left: 16px; top: 80px; width: 200px; height: 32px; }
+#result { position: absolute; left: 16px; top: 144px; width: 120px; height: 48px;
+          background: #182030; }
+</style>
+<button onclick="this.style.background='#20c040'"></button>
+<input oninput="document.getElementById('result').style.background = this.value === 'ui' ? '#c04020' : this.value === 'crabsna' ? '#40c0c0' : '#182030'">
+<div id="result"></div>
+<div id="scroll-result"></div>

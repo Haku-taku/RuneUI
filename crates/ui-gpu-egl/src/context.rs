@@ -39,6 +39,29 @@ pub struct EglContext {
 }
 
 impl EglContext {
+    /// Restore the caller's EGL binding even when an off-screen operation fails.
+    pub fn preserve_current<T>(
+        action: impl FnOnce() -> Result<T, GpuError>,
+    ) -> Result<T, GpuError> {
+        // SAFETY: only documented EGL entry points are loaded; no current context is required.
+        let egl = unsafe { egl::DynamicInstance::<egl::EGL1_5>::load_required() }
+            .map_err(|error| GpuError::Egl(format!("load EGL binding: {error:?}")))?;
+        let display = egl.get_current_display();
+        let context = egl.get_current_context();
+        let draw = egl.get_current_surface(egl::DRAW);
+        let read = egl.get_current_surface(egl::READ);
+        let result = action();
+        let restore = if let Some(display) = display {
+            egl.make_current(display, draw, read, context)
+        } else if let Some(display) = egl.get_current_display() {
+            egl.make_current(display, None, None, None)
+        } else {
+            Ok(())
+        };
+        restore.map_err(|error| GpuError::Egl(format!("restore EGL binding: {error:?}")))?;
+        result
+    }
+
     /// Create a context on `node`, e.g. `/dev/dri/renderD128`.
     pub fn new(node: &CStr) -> Result<Self, GpuError> {
         let egl = unsafe { egl::DynamicInstance::<egl::EGL1_5>::load_required() }
@@ -343,8 +366,8 @@ impl Drop for EglContext {
 impl EglContext {
     /// Turn a dma-buf into a renderable texture + framebuffer.
     ///
-    /// The EGLImage must outlive the texture, so it is returned too; the caller destroys
-    /// it after deleting the texture.
+    /// The caller releases the EGLImage reference separately; the texture keeps its
+    /// attached storage alive until deletion.
     #[allow(clippy::type_complexity)]
     pub fn create_dmabuf_texture(
         &self,
@@ -352,47 +375,77 @@ impl EglContext {
     ) -> Result<(glow::Texture, glow::Framebuffer, *mut std::ffi::c_void), crate::GpuError> {
         let image = self.import_dmabuf(desc)?;
         let gl = self.gl();
-        let texture = unsafe {
-            let tex = gl.create_texture()?;
-            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-            self.bind_image_texture(image);
-            let err = gl.get_error();
-            if err != 0 {
+        // SAFETY: the caller holds this context current; queried names belong to it.
+        let (read, draw, binding) = unsafe {
+            (
+                gl.get_parameter_i32(glow::READ_FRAMEBUFFER_BINDING),
+                gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING),
+                gl.get_parameter_i32(glow::TEXTURE_BINDING_2D),
+            )
+        };
+        let mut texture = None;
+        let mut framebuffer = None;
+        let result = (|| {
+            // SAFETY: all names are created in the current context and deleted on error below.
+            unsafe {
+                let name = gl.create_texture()?;
+                texture = Some(name);
+                gl.bind_texture(glow::TEXTURE_2D, texture);
+                self.bind_image_texture(image);
+                let error = gl.get_error();
+                if error != glow::NO_ERROR {
+                    return Err(GpuError::Gl(format!(
+                        "glEGLImageTargetTexture2DOES: {error:#x}"
+                    )));
+                }
+                for axis in [glow::TEXTURE_MIN_FILTER, glow::TEXTURE_MAG_FILTER] {
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, axis, glow::NEAREST as i32);
+                }
+                for axis in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T] {
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, axis, glow::CLAMP_TO_EDGE as i32);
+                }
+                let target = gl.create_framebuffer()?;
+                framebuffer = Some(target);
+                gl.bind_framebuffer(glow::FRAMEBUFFER, framebuffer);
+                gl.framebuffer_texture_2d(
+                    glow::FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    texture,
+                    0,
+                );
+                let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+                if status != glow::FRAMEBUFFER_COMPLETE {
+                    return Err(GpuError::Gl(format!("FBO incomplete: {status:#x}")));
+                }
+                Ok((name, target, image))
+            }
+        })();
+        // SAFETY: restore the caller's bindings before its renderer continues drawing.
+        unsafe {
+            gl.bind_framebuffer(
+                glow::READ_FRAMEBUFFER,
+                std::num::NonZeroU32::new(read as u32).map(glow::NativeFramebuffer),
+            );
+            gl.bind_framebuffer(
+                glow::DRAW_FRAMEBUFFER,
+                std::num::NonZeroU32::new(draw as u32).map(glow::NativeFramebuffer),
+            );
+            gl.bind_texture(
+                glow::TEXTURE_2D,
+                std::num::NonZeroU32::new(binding as u32).map(glow::NativeTexture),
+            );
+            if result.is_err() {
+                if let Some(framebuffer) = framebuffer {
+                    gl.delete_framebuffer(framebuffer);
+                }
+                if let Some(texture) = texture {
+                    gl.delete_texture(texture);
+                }
                 self.destroy_image(image);
-                return Err(crate::GpuError::Gl(format!(
-                    "glEGLImageTargetTexture2DOES: {err:#x}"
-                )));
             }
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::NEAREST as i32,
-            );
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::NEAREST as i32,
-            );
-            tex
-        };
-        let fbo = unsafe {
-            let fbo = gl.create_framebuffer()?;
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-            gl.framebuffer_texture_2d(
-                glow::FRAMEBUFFER,
-                glow::COLOR_ATTACHMENT0,
-                glow::TEXTURE_2D,
-                Some(texture),
-                0,
-            );
-            let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
-            if status != glow::FRAMEBUFFER_COMPLETE {
-                return Err(crate::GpuError::Gl(format!("FBO incomplete: {status:#x}")));
-            }
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            fbo
-        };
-        Ok((texture, fbo, image))
+        }
+        result
     }
 }
 

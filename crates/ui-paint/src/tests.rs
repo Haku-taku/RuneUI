@@ -2,7 +2,7 @@
 
 mod contracts {
     use crate::*;
-    use ui_core::id::NodeId;
+    use ui_core::foundation::id::NodeId;
 
     fn nid(i: u32) -> NodeId {
         NodeId::from_raw(i, 0)
@@ -20,6 +20,48 @@ mod contracts {
         }
     }
 
+    #[test]
+    fn a_radial_brush_samples_distance_in_primitive_space_on_both_raster_paths() {
+        use ui_core::render::draw::{Gradient, GradientAxis};
+
+        for transform in [
+            None,
+            Some(Transform {
+                m11: 0.0,
+                m12: 1.0,
+                m21: -1.0,
+                m22: 0.0,
+                tx: 61.0,
+                ty: 0.0,
+            }),
+        ] {
+            let mut list = DrawList::new(Rect::new(0.0, 0.0, 64.0, 64.0));
+            list.transform = transform;
+            let mut disc = prim(10.0, 10.0, 41.0, 41.0, Color::WHITE);
+            disc.gradient = Some(
+                Gradient::new(
+                    Color::WHITE,
+                    Color {
+                        a: 0.0,
+                        ..Color::WHITE
+                    },
+                    GradientAxis::Radial,
+                )
+                .with_stops(0.5, 1.0),
+            );
+            list.push_rect(nid(0), disc);
+            let mut target = Pixels::new(64, 64);
+            CpuRenderer::new().render(&list, &mut target, &Damage::Full);
+            assert_eq!(target.get(30, 30)[3], 255);
+            assert_eq!(target.get(36, 38)[3], 255);
+            let axis = target.get(45, 30)[3];
+            let diagonal = target.get(39, 42)[3];
+            assert!((136..=138).contains(&axis), "{transform:?}: {axis}");
+            assert_eq!(axis, diagonal);
+            assert_eq!(target.get(49, 49)[3], 0);
+        }
+    }
+
     /// A backdrop must soften what is already painted under it, on the CPU path too.
     /// Every effect's visible influence stops inside the reach it reports: one lit pixel
     /// spreads no further than `guaranteed_reach`, and it does spread. The declaration is
@@ -30,12 +72,12 @@ mod contracts {
         let side = 101u32;
         let centre = side / 2;
         let effects = [
-            ui_core::effect::Effect::blur(4, 1.5),
-            ui_core::effect::Effect::blur(16, 1.5),
-            ui_core::effect::Effect::blur(2, 3.0),
-            ui_core::effect::Effect::box_blur(0.6),
-            ui_core::effect::Effect::box_blur(2.5),
-            ui_core::effect::Effect::box_blur(6.0),
+            ui_core::render::effect::Effect::blur(4, 1.5),
+            ui_core::render::effect::Effect::blur(16, 1.5),
+            ui_core::render::effect::Effect::blur(2, 3.0),
+            ui_core::render::effect::Effect::box_blur(0.6),
+            ui_core::render::effect::Effect::box_blur(2.5),
+            ui_core::render::effect::Effect::box_blur(6.0),
         ];
         // A solid block, not one pixel: a wide box pass averaging a single lit pixel
         // rounds its own tail to nothing, and then the test measures no spread at all.
@@ -69,7 +111,7 @@ mod contracts {
                 }
             }
             let claimed =
-                ui_core::effect::EffectReach::of(std::slice::from_ref(&effect)).guaranteed;
+                ui_core::render::effect::EffectReach::of(std::slice::from_ref(&effect)).guaranteed;
             assert!(
                 furthest > 0,
                 "{effect:?} must spread past the block it was given"
@@ -93,14 +135,14 @@ mod contracts {
             nid(0),
             prim(40.0, 0.0, 20.0, 60.0, Color::from_rgba8(255, 255, 255, 255)),
         );
-        list.push_backdrop(ui_core::draw::BackdropEntry {
+        list.push_backdrop(ui_core::render::draw::BackdropEntry {
             owner: nid(2),
             rect: Rect::new(10.0, 10.0, 100.0, 40.0),
             clip: Rect::new(10.0, 10.0, 100.0, 40.0),
             corners: Corners::ZERO,
             radius: 12,
             sigma: 6.0,
-            material: ui_core::draw::BackdropMaterial::PLAIN,
+            material: ui_core::render::draw::BackdropMaterial::PLAIN,
         });
         // A full-frame black rect supplies the dark surround the blur mixes in.
         list.push_rect(
@@ -141,14 +183,14 @@ mod contracts {
                 nid(1),
                 prim(6.0, 0.0, 54.0, 60.0, Color::from_rgba8(255, 255, 255, 255)),
             );
-            list.push_backdrop(ui_core::draw::BackdropEntry {
+            list.push_backdrop(ui_core::render::draw::BackdropEntry {
                 owner: nid(2),
                 rect: Rect::new(0.0, 0.0, 40.0, 40.0),
                 clip: Rect::new(0.0, 0.0, 40.0, 40.0),
                 corners,
                 radius: 9,
                 sigma: 3.0,
-                material: ui_core::draw::BackdropMaterial::PLAIN,
+                material: ui_core::render::draw::BackdropMaterial::PLAIN,
             });
             let mut target = Pixels::new(60, 60);
             CpuRenderer::new().render(&list, &mut target, &Damage::Full);
@@ -190,14 +232,14 @@ mod contracts {
             prim(10.0, 0.0, 10.0, 60.0, Color::from_rgba8(255, 255, 255, 255)),
         );
         // Logical (0, 0, 30, 30) is device (0, 0, 60, 60) at scale 2.
-        list.push_backdrop(ui_core::draw::BackdropEntry {
+        list.push_backdrop(ui_core::render::draw::BackdropEntry {
             owner: nid(2),
             rect: Rect::new(0.0, 0.0, 30.0, 30.0),
             clip: Rect::new(0.0, 0.0, 30.0, 30.0),
             corners: Corners::ZERO,
             radius: 9,
             sigma: 3.0,
-            material: ui_core::draw::BackdropMaterial::PLAIN,
+            material: ui_core::render::draw::BackdropMaterial::PLAIN,
         });
         let mut target = Pixels::new(120, 120);
         let mut renderer = CpuRenderer::new();
@@ -229,14 +271,14 @@ mod contracts {
             vec![ui_core::Effect::opacity(0.5)],
             Corners::ZERO,
         );
-        list.push_backdrop(ui_core::draw::BackdropEntry {
+        list.push_backdrop(ui_core::render::draw::BackdropEntry {
             owner: nid(2),
             rect: Rect::new(60.0, 10.0, 50.0, 40.0),
             clip: Rect::new(60.0, 10.0, 50.0, 40.0),
             corners: Corners::ZERO,
             radius: 12,
             sigma: 6.0,
-            material: ui_core::draw::BackdropMaterial::PLAIN,
+            material: ui_core::render::draw::BackdropMaterial::PLAIN,
         });
         // The frosted surface's own clear box keeps the layer open past the backdrop.
         list.push_rect(nid(2), prim(60.0, 10.0, 50.0, 40.0, Color::TRANSPARENT));
@@ -296,7 +338,7 @@ mod contracts {
         CpuRenderer::new().render(
             &list,
             &mut px,
-            &ui_core::damage::Damage::Rects(vec![Rect::new(0.0, 0.0, 4.0, 4.0)]),
+            &ui_core::render::damage::Damage::Rects(vec![Rect::new(0.0, 0.0, 4.0, 4.0)]),
         );
         let got = px.get(2, 2);
         assert!(
@@ -327,13 +369,35 @@ mod contracts {
     }
 
     #[test]
+    fn an_affine_primitive_keeps_its_rotated_shape() {
+        let mut list = DrawList::new(Rect::new(0.0, 0.0, 40.0, 40.0));
+        let centre = ui_core::foundation::geom::Point::new(20.0, 20.0);
+        list.transform = Some(ui_core::render::draw::Transform::about_point(
+            centre,
+            ui_core::render::draw::Transform::rotate(std::f32::consts::FRAC_PI_4),
+        ));
+        list.push_rect(nid(0), prim(10.0, 10.0, 20.0, 20.0, Color::WHITE));
+
+        let mut target = Pixels::new(40, 40);
+        CpuRenderer::new().render(&list, &mut target, &Damage::Full);
+
+        assert_eq!(target.get(20, 20)[3], 255, "the centre is painted");
+        assert_eq!(
+            target.get(20, 11)[3],
+            255,
+            "the diamond reaches past the unrotated box"
+        );
+        assert_eq!(target.get(12, 12)[3], 0, "the unrotated corner is cut away");
+    }
+
+    #[test]
     fn a_stroked_line_covers_its_segment_only() {
         let mut list = DrawList::new(Rect::new(0.0, 0.0, 20.0, 20.0));
         list.push_line(
             nid(0),
-            ui_core::draw::LinePrim {
-                from: ui_core::geom::Point::new(2.0, 2.0),
-                to: ui_core::geom::Point::new(18.0, 18.0),
+            ui_core::render::draw::LinePrim {
+                from: ui_core::foundation::geom::Point::new(2.0, 2.0),
+                to: ui_core::foundation::geom::Point::new(18.0, 18.0),
                 thickness: 2.0,
                 colour: Color::WHITE,
             },
@@ -373,19 +437,19 @@ mod contracts {
         let mut list = DrawList::new(Rect::new(0.0, 0.0, 20.0, 20.0));
         // Left texel is transparent *red*, right is opaque blue: straight-alpha
         // interpolation would tint the mix red.
-        let texture = list.push_image(ui_core::draw::ImageEntry {
+        let texture = list.push_image(ui_core::render::draw::ImageEntry {
             id: 7,
             width: 2,
             height: 1,
-            source: ui_core::draw::ImageSource::Pixels(std::sync::Arc::new(vec![
+            source: ui_core::render::draw::ImageSource::Pixels(std::sync::Arc::new(vec![
                 255, 0, 0, 0, 0, 0, 255, 255,
             ])),
-            colour: ui_core::colour::ContentColour::SDR,
-            sampling: ui_core::draw::Sampling::Smooth,
+            colour: ui_core::foundation::colour::ContentColour::SDR,
+            sampling: ui_core::render::draw::Sampling::Smooth,
         });
         list.push_image_prim(
             nid(0),
-            ui_core::draw::ImagePrim {
+            ui_core::render::draw::ImagePrim {
                 rect: Rect::new(0.0, 0.0, 20.0, 20.0),
                 corners: Corners::all(8.0),
                 texture,
@@ -432,11 +496,12 @@ mod contracts {
             let mut list = DrawList::new(Rect::new(0.0, 0.0, 80.0, 80.0));
             list.push_shadow(
                 nid(0),
-                ui_core::draw::ShadowPrim {
+                ui_core::render::draw::ShadowPrim {
                     rect: Rect::new(20.0, 20.0, 40.0, 40.0),
                     corners: Corners::ZERO,
                     colour: Color::from_rgba8(0, 0, 0, 255),
                     blur: 4.0,
+                    dx: 0.0,
                     dy: 0.0,
                     ring,
                     bound: None,
@@ -475,11 +540,12 @@ mod contracts {
         let mut list = DrawList::new(Rect::new(0.0, 0.0, 80.0, 80.0));
         list.push_shadow(
             nid(0),
-            ui_core::draw::ShadowPrim {
+            ui_core::render::draw::ShadowPrim {
                 rect: Rect::new(20.0, 20.0, 40.0, 40.0),
                 corners: Corners::ZERO,
                 colour: Color::from_rgba8(0, 0, 0, 255),
                 blur: 4.0,
+                dx: 0.0,
                 dy: 6.0,
                 ring: 0.0,
                 bound: None,
@@ -493,25 +559,53 @@ mod contracts {
         );
     }
 
+    #[test]
+    fn a_horizontal_shadow_offset_moves_the_cast_and_damage_bounds() {
+        let mut list = DrawList::new(Rect::new(0.0, 0.0, 120.0, 80.0));
+        let shadow = ui_core::render::draw::ShadowPrim {
+            rect: Rect::new(20.0, 20.0, 40.0, 40.0),
+            corners: Corners::ZERO,
+            colour: Color::BLACK,
+            blur: 4.0,
+            dx: 30.0,
+            dy: 0.0,
+            ring: 0.0,
+            bound: None,
+        };
+        list.push_shadow(nid(0), shadow);
+        let mut target = Pixels::new(120, 80);
+        CpuRenderer::new().render(&list, &mut target, &Damage::Full);
+        assert!(
+            target.get(88, 40)[3] > target.get(22, 40)[3],
+            "dx must move the caster, not only enlarge its quad"
+        );
+        assert!(
+            shadow.painted().max_x() >= 96.0,
+            "damage must contain three sigma past the shifted caster"
+        );
+    }
+
     /// A shadow stops at the edge of the surface it belongs to, as CSS clips a box-shadow at
     /// the border box: an outer cast paints only beyond that edge, an inset one only within
     /// it, so neither can show through a translucent fill.
     #[test]
     fn a_shadow_stops_at_its_surfaces_edge() {
-        let scene = |side: ui_core::draw::ShadowSide| {
+        let scene = |side: ui_core::render::draw::ShadowSide| {
             let surface = Rect::new(20.0, 20.0, 40.0, 40.0);
             let mut list = DrawList::new(Rect::new(0.0, 0.0, 80.0, 80.0));
             list.push_shadow(
                 nid(0),
-                ui_core::draw::ShadowPrim {
+                ui_core::render::draw::ShadowPrim {
                     rect: surface,
                     corners: Corners::ZERO,
                     colour: Color::from_rgba8(0, 0, 0, 255),
                     blur: 4.0,
+                    dx: 0.0,
                     dy: 0.0,
                     ring: 0.0,
-                    bound: Some(ui_core::draw::ShadowBound {
+                    bound: Some(ui_core::render::draw::ShadowBound {
                         rect: surface,
+                        corners: Corners::ZERO,
                         side,
                     }),
                 },
@@ -520,7 +614,7 @@ mod contracts {
             CpuRenderer::new().render(&list, &mut target, &Damage::Full);
             target
         };
-        let outer = scene(ui_core::draw::ShadowSide::Outer);
+        let outer = scene(ui_core::render::draw::ShadowSide::Outer);
         assert_eq!(
             (outer.get(20, 40)[3], outer.get(40, 40)[3]),
             (0, 0),
@@ -532,7 +626,7 @@ mod contracts {
             outer.get(19, 40)[3]
         );
 
-        let inset = scene(ui_core::draw::ShadowSide::Inset);
+        let inset = scene(ui_core::render::draw::ShadowSide::Inset);
         assert_eq!(
             inset.get(19, 40)[3],
             0,
@@ -557,11 +651,12 @@ mod contracts {
         let mut list = DrawList::new(Rect::new(0.0, 0.0, 80.0, 80.0));
         list.push_shadow(
             nid(0),
-            ui_core::draw::ShadowPrim {
+            ui_core::render::draw::ShadowPrim {
                 rect: Rect::new(20.0, 20.0, 40.0, 40.0),
                 corners: Corners::ZERO,
                 colour: Color::from_rgba8(0, 0, 0, 255),
                 blur: 4.0,
+                dx: 0.0,
                 dy: 0.0,
                 ring: 0.0,
                 bound: None,
@@ -585,8 +680,8 @@ mod contracts {
 
 mod blend_domain_tests {
     use crate::*;
-    use ui_core::colour::TransferFunction;
-    use ui_core::geom::Rect;
+    use ui_core::foundation::colour::TransferFunction;
+    use ui_core::foundation::geom::Rect;
 
     /// Half-transparent white over opaque black, in one 1x1 pixel.
     fn white_half_over_black(decode_first: bool) -> u8 {
@@ -605,7 +700,7 @@ mod blend_domain_tests {
                 1.0,
                 region,
                 region,
-                ui_core::geom::Corners::all(0.0),
+                ui_core::foundation::geom::Corners::all(0.0),
             );
         }
         dst.data[0]
@@ -629,8 +724,8 @@ mod blend_domain_tests {
 mod layer_tests {
     use crate::*;
     use ui_core::NodeId;
-    use ui_core::draw::{DrawList, RectPrim};
-    use ui_core::geom::{Color, Corners};
+    use ui_core::foundation::geom::{Color, Corners};
+    use ui_core::render::draw::{DrawList, RectPrim};
 
     fn opaque_white(x: f32, y: f32) -> RectPrim {
         RectPrim {
@@ -716,8 +811,8 @@ mod layer_tests {
 mod effect_tests {
     use crate::*;
     use ui_core::NodeId;
-    use ui_core::effect::Effect;
-    use ui_core::geom::{Color, Rect};
+    use ui_core::foundation::geom::{Color, Rect};
+    use ui_core::render::effect::Effect;
 
     const SIZE: u32 = 96;
 

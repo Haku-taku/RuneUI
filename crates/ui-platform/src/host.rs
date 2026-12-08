@@ -3,15 +3,16 @@
 //! A `Host` owns the loop and the surfaces; the platform `Backend` owns the connection and the
 //! native objects behind it. Nothing here names a protocol, a file descriptor or a platform.
 
+use std::any::{Any, TypeId};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use std::time::{Duration, Instant};
-use ui_core::collections::FastSet;
+use ui_core::foundation::collections::{FastMap, FastSet};
 
-use ui_core::draw::ImageEntry;
-use ui_core::shortcut::{KeyChord, ShortcutId};
+use ui_core::input::shortcut::{KeyChord, ShortcutId};
+use ui_core::render::draw::ImageEntry;
 
 use crate::app::Capabilities;
 use crate::chooser::{ChooserAnswer, ChooserCapabilities, ChooserError, ChooserId, ChooserRequest};
@@ -30,17 +31,17 @@ use crate::shell_menu::ShellMenuHost;
 use crate::thumbnails::{Thumbnailer, Thumbnails};
 use crate::transfer::{Selection, SelectionReader};
 use crate::tray::{Icon, Tray, TrayEvent, TrayHandle, TrayId};
-use crate::view::{App, AppLoop};
+use crate::view::App;
 use crate::volumes::Volumes;
 use crate::watch::{DirectoryWatcher, Watches};
 use crate::window::{PopupSpec, SurfaceSpec};
 use ui_core::layout::PlatformPanel;
 
-/// The engine behind a group: the app, its declaration tree, its clock and its focus.
-///
-/// Boxed so a surface the host owns never names the application's type. A group may present
-/// through more than one `SurfaceHandle`; the engine is what they share.
-pub type Engine = AppLoop<Box<dyn App>>;
+mod engine;
+#[cfg(test)]
+mod tasks;
+pub use engine::Engine;
+pub(crate) use engine::WindowContent;
 
 /// How often the loop turns to poll the desktop's colour scheme. The portal's own thread
 /// samples at this cadence, and a registry read is cheaper still, so this is the floor.
@@ -100,7 +101,7 @@ pub trait SurfaceHandle {
     ///
     /// A surface has a pointer only while the pointer is over it; the host asks every
     /// surface of a group so the frame they share is built with the one pointer they share.
-    fn pointer(&self) -> Option<ui_core::geom::Point> {
+    fn pointer(&self) -> Option<ui_core::foundation::geom::Point> {
         None
     }
 
@@ -125,13 +126,13 @@ pub trait SurfaceHandle {
     ///
     /// Registration is the engine's, so the default is to do nothing; a presenter that
     /// caches textures may use this to know one is coming.
-    fn add_image(&mut self, image: &ui_core::draw::ImageEntry) -> Result<(), String> {
+    fn add_image(&mut self, image: &ui_core::render::draw::ImageEntry) -> Result<(), String> {
         let _ = image;
         Ok(())
     }
 
-    /// When this surface must be woken with no input arriving (a caret blink, a snapping
-    /// scroller). `None` means it only moves when something happens.
+    /// The next turn needed after stepping, including engine timers and presentation pacing.
+    /// `None` leaves engine demand to the host; input can always wake the wait earlier.
     fn next_deadline(&self, engine: &Engine) -> Option<Instant>;
 
     /// The host asked the engine for a frame; a presenter that paces its own chain may act.
@@ -148,7 +149,7 @@ pub trait SurfaceHandle {
     /// Open a surface of this one's own for the panel `node`, hung off it per `spec`.
     ///
     /// The panel's subtree is painted by the engine, and `node` is what the new surface
-    /// hands back to [`AppLoop::present_panel`] each frame. The default is a presentation
+    /// hands back to [`Engine::present_panel`] each frame. The default is a presentation
     /// with no popups, and the host then paints the panel in this surface: a panel must
     /// never disappear because a surface could not be opened.
     fn open_popup(
@@ -160,7 +161,7 @@ pub trait SurfaceHandle {
         Err("this presentation has no popup surfaces".into())
     }
 
-    /// Open a window of this one's own for the panel `node`.
+    /// Open a window of this one's own for the panel `node`, modal when asked.
     ///
     /// Unlike a popup it carries the platform's frame and takes the keyboard like any
     /// window, and it stays until the app stops declaring the panel. `title` is the app's
@@ -171,8 +172,9 @@ pub trait SurfaceHandle {
         node: ui_core::NodeId,
         spec: PopupSpec,
         title: &str,
+        modal: bool,
     ) -> Result<Box<dyn SurfaceHandle>, String> {
-        let _ = (node, spec, title);
+        let _ = (node, spec, title, modal);
         Err("this presentation has no window surfaces".into())
     }
 
@@ -188,9 +190,9 @@ pub trait SurfaceHandle {
     /// Open a dialog window belonging to this surface, per `spec`.
     ///
     /// The dialog is a surface of its own with an engine of its own; the platform stacks it
-    /// above this one, and closes it when this one goes. A modal dialog's input filtering is
-    /// enforced by the host, not only asked of the platform: Wayland's `xdg-dialog` is a
-    /// hint and tells the client to filter the parent's events itself.
+    /// above this one, and closes it when this one goes. The platform owns modality,
+    /// activation and stacking policy. The host consumes any parent input the platform
+    /// still delivers while that modal dialog is open.
     ///
     /// The default is a presentation with no dialog windows. The host then reports the
     /// refusal to the caller, which can present the same content in its own window.
@@ -234,6 +236,15 @@ pub trait SurfaceHandle {
     /// Ask the platform to close this surface, as the user's own close button would.
     fn request_close(&mut self) {}
 
+    /// The close request the platform or a programmatic request queued, once.
+    ///
+    /// The host negotiates it with the retained author before the surface goes away. A
+    /// backend that has no separate request state leaves this empty and reports closure
+    /// through [`is_closed`](Self::is_closed).
+    fn take_close_request(&mut self) -> Option<crate::app::CloseReason> {
+        None
+    }
+
     /// Set the smallest client area the user may size this window to.
     fn set_min_size(&mut self, _size: Option<(u32, u32)>) {}
 
@@ -241,7 +252,7 @@ pub trait SurfaceHandle {
 
     /// Build the next frame with `pointer` instead of where the platform says it is.
     /// Scripted input uses it; a platform with no pointer override ignores it.
-    fn set_pointer_override(&mut self, _pointer: Option<ui_core::geom::Point>) {}
+    fn set_pointer_override(&mut self, _pointer: Option<ui_core::foundation::geom::Point>) {}
 
     /// Render at `factor` device pixels per logical pixel, where a GPU presenter exists.
     fn set_supersample(&mut self, _factor: u32) {}
@@ -291,6 +302,8 @@ pub struct OpenOptions {
     pub template: bool,
     /// The process's signal store; a template window builds its components against it.
     pub signals: Option<ui_core::SharedSignals>,
+    #[doc(hidden)]
+    pub tasks: ui_core::TaskScope,
     /// The application API's style pass, installed on a template lane.
     pub style_resolver: Option<Rc<crate::style_pass::CssStyleResolver>>,
     /// The application API's root style environment, for the frame and style pass.
@@ -311,6 +324,7 @@ impl Default for OpenOptions {
             text_menu_labels: None,
             template: false,
             signals: None,
+            tasks: ui_core::TaskScope::default(),
             style_resolver: None,
             style_env: None,
         }
@@ -356,11 +370,13 @@ impl LoopCtx<'_> {
 pub struct SurfaceId(u64);
 
 impl SurfaceId {
-    pub(crate) const fn value(self) -> u64 {
+    /// The stable numeric identity used when a surface crosses an extension boundary.
+    pub const fn value(self) -> u64 {
         self.0
     }
 
-    pub(crate) const fn from_window(id: crate::app::WindowId) -> Self {
+    /// The host identity behind a window handle.
+    pub const fn from_window(id: crate::app::WindowId) -> Self {
         Self(id.value())
     }
 }
@@ -441,7 +457,7 @@ struct LiveSurface {
     root: Box<dyn SurfaceHandle>,
     /// The surface this one is a dialog of, when it is one.
     dialog: Option<DialogLink>,
-    /// A modal dialog of this surface is open: it paints, but takes no input.
+    /// A modal child is open: this surface paints, but takes no delivered input.
     blocked: bool,
     /// A native chooser owned by this surface is running. It is not a dialog surface the
     /// host steps, so its input hold is remembered here and folded into `blocked` each turn.
@@ -453,16 +469,41 @@ struct LiveSurface {
     /// Panels the platform refused a surface for. They are painted by their parent, and
     /// asking again every frame would only fail every frame.
     refused: FastSet<ui_core::NodeId>,
+    /// A normal close request the author accepted; the surface leaves this turn.
+    accepted_close: Option<crate::app::CloseReason>,
     engine: Engine,
 }
 
 /// One panel of a group that the platform shows in a surface of its own.
 struct PanelBinding {
     node: ui_core::NodeId,
+    parent: Option<ui_core::NodeId>,
+    window: bool,
     /// What the platform was last told: a different request means the panel moved or
     /// resized, and the surface must follow.
     spec: PopupSpec,
     handle: Box<dyn SurfaceHandle>,
+}
+
+fn retain_panels(panels: &mut Vec<PanelBinding>, mut keep: impl FnMut(&PanelBinding) -> bool) {
+    let previous = std::mem::take(panels);
+    let mut removed = FastSet::default();
+    for binding in &previous {
+        if binding
+            .parent
+            .is_some_and(|parent| removed.contains(&parent))
+            || !keep(binding)
+        {
+            removed.insert(binding.node);
+        }
+    }
+    // Wayland requires child popups to be destroyed before the parent they attach to.
+    for binding in previous.into_iter().rev() {
+        if !removed.contains(&binding.node) {
+            panels.push(binding);
+        }
+    }
+    panels.reverse();
 }
 
 /// What the platform is asked to show for a laid-out panel.
@@ -473,28 +514,37 @@ fn popup_spec(panel: &PlatformPanel, grid: f32) -> PopupSpec {
         side: panel.side,
         align: panel.align,
         offset: panel.offset,
-        constraint: crate::window::Constraint::default(),
+        constraint: if panel.constrain_to_bounds {
+            let vertical = matches!(
+                panel.side,
+                ui_core::layout::Side::Below | ui_core::layout::Side::Above
+            );
+            crate::window::Constraint {
+                slide_x: vertical,
+                slide_y: !vertical,
+                ..crate::window::Constraint::default()
+            }
+        } else {
+            crate::window::Constraint::default()
+        },
+        resize: panel.constrain_to_bounds,
+        interactive: panel.interactive,
     }
 }
 
 /// The anchor moved onto the whole pixels its surface is rasterized on, keeping its extent.
-fn snap_panel(rect: ui_core::geom::Rect, grid: f32) -> ui_core::geom::Rect {
+fn snap_panel(rect: ui_core::foundation::geom::Rect, grid: f32) -> ui_core::foundation::geom::Rect {
     let origin = crate::window::snap_surface_origin(rect.origin, grid);
-    ui_core::geom::Rect::new(origin.x, origin.y, rect.size.w, rect.size.h)
+    ui_core::foundation::geom::Rect::new(origin.x, origin.y, rect.size.w, rect.size.h)
 }
 
 /// The nearest panel an inner one hangs off, so a nested panel parents the outer one.
 ///
-/// A window panel holds nothing: it is a top-level of its own, and a panel declared inside
-/// one still belongs to the surface behind it.
+/// A framed panel is also a presentation parent for its nested popups.
 fn panel_parent(tree: &ui_core::tree::Tree, node: ui_core::NodeId) -> Option<ui_core::NodeId> {
     let mut cursor = tree.get(node)?.parent;
     while let Some(nid) = cursor {
-        if tree
-            .platform_panels()
-            .iter()
-            .any(|panel| panel.node == nid && !panel.window)
-        {
+        if tree.platform_panels().iter().any(|panel| panel.node == nid) {
             return Some(nid);
         }
         cursor = tree.get(nid)?.parent;
@@ -502,16 +552,46 @@ fn panel_parent(tree: &ui_core::tree::Tree, node: ui_core::NodeId) -> Option<ui_
     None
 }
 
+fn window_content(app: Box<dyn App>, retained: bool) -> WindowContent {
+    if retained {
+        WindowContent::retained_compatibility(app)
+    } else {
+        WindowContent::Legacy(app)
+    }
+}
+
 /// Build the engine a surface presents for: the app plus everything the open declared
 /// before its first frame.
 fn engine_for(
-    app: Box<dyn App>,
+    content: WindowContent,
     options: &mut OpenOptions,
     timing: PointerTiming,
 ) -> Result<Engine, String> {
     let stack: Vec<&str> = options.stack.iter().map(String::as_str).collect();
-    let mut engine = AppLoop::with_stack(app, &stack);
-    engine.set_pointer_timing(timing);
+    let mut engine = match content {
+        WindowContent::Retained(build) => {
+            let signals = options
+                .signals
+                .take()
+                .ok_or("a retained window needs the process signal store")?;
+            let mut engine = Engine::retained(build, &stack, signals);
+            if let Some(frame) = engine.template_mut() {
+                frame.set_panel_surfaces(true);
+                frame.set_pointer_timing(timing);
+                frame.set_style_pass(options.style_resolver.take(), options.style_env.take());
+            }
+            engine
+        }
+        WindowContent::Legacy(app) => {
+            let mut engine = Engine::legacy(app, &stack);
+            if let Some(runtime) = engine.legacy_mut() {
+                runtime.set_pointer_timing(timing);
+                runtime.set_panel_surfaces(true);
+            }
+            engine
+        }
+    };
+    engine.attach_tasks(options.tasks.clone());
     for image in options.images.drain(..) {
         engine.register_image(image);
     }
@@ -521,30 +601,20 @@ fn engine_for(
         }
     }
     for (chord, id) in options.shortcuts.drain(..) {
-        engine.bind_shortcut(chord, id);
-    }
-    if let Some(style) = options.menu_style.take() {
-        engine.set_menu_style(style);
-    }
-    if let Some(labels) = options.text_menu_labels.take() {
-        engine.set_text_menu_labels(Some(labels));
-    }
-    if options.template {
-        // A template component that asks for instance state builds against this store;
-        // without one its build would panic rather than paint.
-        let signals = options
-            .signals
-            .take()
-            .ok_or("a template window needs the process signal store")?;
-        engine.enable_template(signals);
-        if let Some(lane) = engine.template_mut() {
-            lane.set_style_pass(options.style_resolver.take(), options.style_env.take());
+        if let Some(runtime) = engine.legacy_mut() {
+            runtime.bind_shortcut(chord, id);
         }
     }
-    // The loop reconciles a panel binding for every frame it presents, so its windows can
-    // show a panel on a surface of their own; an engine built without it keeps panels inside
-    // the window, where nobody would otherwise paint them.
-    engine.set_panel_surfaces(true);
+    if let Some(style) = options.menu_style.take() {
+        if let Some(runtime) = engine.legacy_mut() {
+            runtime.set_menu_style(style);
+        }
+    }
+    if let Some(labels) = options.text_menu_labels.take() {
+        if let Some(runtime) = engine.legacy_mut() {
+            runtime.set_text_menu_labels(Some(labels));
+        }
+    }
     Ok(engine)
 }
 
@@ -566,11 +636,12 @@ impl MessageCtx<'_> {
             cpu_presenter: options.cpu_presenter,
         };
         let timing = self.backend.pointer_timing();
-        let engine = engine_for(app, &mut options, timing)?;
-        let mut handle = self.backend.open(spec, presentation)?;
-        handle.set_supersample(options.supersample);
+        let content = window_content(app, options.template);
+        let engine = engine_for(content, &mut options, timing)?;
         let id = SurfaceId(self.next_surface.get());
         self.next_surface.set(id.0 + 1);
+        let mut handle = self.backend.open_for_surface(id, spec, presentation)?;
+        handle.set_supersample(options.supersample);
         // The surface has not been stepped: the turn that opened it is already past the
         // surfaces, so without this the loop would sleep on a surface nobody drew.
         *self.pending_draw = true;
@@ -583,6 +654,7 @@ impl MessageCtx<'_> {
             panels: Vec::new(),
             dismissed: FastSet::default(),
             refused: FastSet::default(),
+            accepted_close: None,
             engine,
         });
         Ok(id)
@@ -591,8 +663,8 @@ impl MessageCtx<'_> {
     /// Open a dialog window belonging to `parent`; the loop ticks it from then on.
     ///
     /// The dialog's engine is its own, like every surface's. The parent stays on screen and
-    /// keeps painting; while a modal dialog is open the host drops the parent's input, and
-    /// the platform is asked for the same where it can express it.
+    /// keeps painting. The backend asks the platform for modal treatment; while a modal
+    /// dialog is open the host filters parent input that the platform still delivers.
     pub fn open_dialog(
         &mut self,
         parent: SurfaceId,
@@ -613,7 +685,8 @@ impl MessageCtx<'_> {
             cpu_presenter: options.cpu_presenter,
         };
         let timing = self.backend.pointer_timing();
-        let engine = engine_for(app, &mut options, timing)?;
+        let content = window_content(app, options.template);
+        let engine = engine_for(content, &mut options, timing)?;
         let mut handle = self.surfaces[index].root.open_dialog(spec, presentation)?;
         handle.set_supersample(options.supersample);
         let id = SurfaceId(self.next_surface.get());
@@ -629,6 +702,7 @@ impl MessageCtx<'_> {
             panels: Vec::new(),
             dismissed: FastSet::default(),
             refused: FastSet::default(),
+            accepted_close: None,
             engine,
         });
         Ok(id)
@@ -714,7 +788,7 @@ impl MessageCtx<'_> {
     pub fn add_image(
         &mut self,
         id: SurfaceId,
-        image: ui_core::draw::ImageEntry,
+        image: ui_core::render::draw::ImageEntry,
     ) -> Result<(), String> {
         let group = self
             .surfaces
@@ -726,7 +800,7 @@ impl MessageCtx<'_> {
         // Registering a texture changes what a running surface shows only when it builds
         // again: the app put the node that draws it into its own state, and nothing else
         // will make the surface draw.
-        group.engine.request_frame();
+        group.engine.invalidate_build();
         group.root.frame_requested();
         *self.pending_draw = true;
         Ok(())
@@ -736,6 +810,19 @@ impl MessageCtx<'_> {
     ///
     /// A request that changed what a running surface draws reaches the app only through
     /// its next build; without this the old frame stays on screen until input arrives.
+    pub fn invalidate_build(&mut self, id: SurfaceId) -> Result<(), String> {
+        let group = self
+            .surfaces
+            .iter_mut()
+            .find(|group| group.id == id)
+            .ok_or("no such surface")?;
+        group.engine.invalidate_build();
+        group.root.frame_requested();
+        *self.pending_draw = true;
+        Ok(())
+    }
+
+    /// Schedule a frame without invalidating clean component output.
     pub fn request_frame(&mut self, id: SurfaceId) -> Result<(), String> {
         let group = self
             .surfaces
@@ -830,26 +917,107 @@ fn release_hotkey(backend: &mut dyn Backend, id: ShortcutId) {
     }
 }
 
-/// How a desktop decides that two presses are one multi-click.
+pub use ui_core::input::PointerTiming;
+
+/// A process-scoped service that participates in the host loop.
 ///
-/// Both rules must hold: a press inside the window is still a new click when it lands away
-/// from the last one. The engine reports the burst length (1, 2, 3, …) with the click, and
-/// every pointer button is counted on its own.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PointerTiming {
-    /// The longest gap between two presses of one button that still joins them.
-    pub multi_click: Duration,
-    /// How far apart two presses may land, in logical points.
-    pub multi_click_slop: f32,
+/// Extensions are created by the platform backend and live beside it. The host pumps
+/// them, wakes for their deadlines and closes them before the native connection falls.
+pub trait HostExtension: 'static {
+    fn pump(&self) {}
+
+    fn next_deadline(&self) -> Option<Instant> {
+        None
+    }
+
+    fn close_all(&self) {}
+
+    fn is_idle(&self) -> bool {
+        true
+    }
 }
 
-impl Default for PointerTiming {
-    fn default() -> Self {
-        // The desktop convention: Windows' default 500 ms and a four-point rectangle.
+/// One extension plus the typed value applications may discover.
+pub struct HostExtensionEntry {
+    service: Option<Rc<dyn Any>>,
+    lifecycle: Rc<dyn HostExtension>,
+}
+
+impl HostExtensionEntry {
+    pub fn new(lifecycle: Rc<dyn HostExtension>) -> Self {
         Self {
-            multi_click: Duration::from_millis(500),
-            multi_click_slop: 4.0,
+            service: None,
+            lifecycle,
         }
+    }
+
+    pub fn with_service<Service: 'static>(
+        service: Rc<Service>,
+        lifecycle: Rc<dyn HostExtension>,
+    ) -> Self {
+        Self {
+            service: Some(service),
+            lifecycle,
+        }
+    }
+}
+
+/// The extension services installed by one backend.
+#[derive(Clone, Default)]
+pub struct HostExtensions {
+    lifecycle: Vec<Rc<dyn HostExtension>>,
+    services: FastMap<TypeId, Rc<dyn Any>>,
+}
+
+impl HostExtensions {
+    /// Build one registry from a backend's entries.
+    ///
+    /// A backend registers at most one provider per service type; if it repeats a type,
+    /// the later registration wins.
+    pub fn new(entries: Vec<HostExtensionEntry>) -> Self {
+        let mut lifecycle = Vec::with_capacity(entries.len());
+        let mut services = FastMap::default();
+        for entry in entries {
+            if let Some(service) = entry.service {
+                services.insert(Any::type_id(service.as_ref()), service);
+            }
+            lifecycle.push(entry.lifecycle);
+        }
+        Self {
+            lifecycle,
+            services,
+        }
+    }
+
+    pub fn get<Service: 'static>(&self) -> Option<Rc<Service>> {
+        self.services
+            .get(&TypeId::of::<Service>())?
+            .clone()
+            .downcast::<Service>()
+            .ok()
+    }
+
+    pub(crate) fn pump(&self) {
+        for extension in &self.lifecycle {
+            extension.pump();
+        }
+    }
+
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.lifecycle
+            .iter()
+            .filter_map(|extension| extension.next_deadline())
+            .min()
+    }
+
+    pub(crate) fn close_all(&self) {
+        for extension in &self.lifecycle {
+            extension.close_all();
+        }
+    }
+
+    pub(crate) fn is_idle(&self) -> bool {
+        self.lifecycle.iter().all(|extension| extension.is_idle())
     }
 }
 
@@ -859,12 +1027,37 @@ impl Default for PointerTiming {
 /// (the compositor connection, the clipboard pipes) and returns; surfaces then dispatch what
 /// arrived. A backend may add its own sources to that poll as the loop grows.
 pub trait Backend {
-    /// Open one presentation. The engine is the host's; a backend never holds an app.
-    fn open(
+    /// Optional framework extensions configured by this backend.
+    fn extensions(&mut self) -> Vec<HostExtensionEntry> {
+        Vec::new()
+    }
+
+    /// Open one presentation with the host-assigned surface id.
+    ///
+    /// Backends that need the id for a surface-scoped service override this. Existing
+    /// implementations keep their simpler [`open`](Self::open) method.
+    fn open_for_surface(
         &mut self,
+        _surface: SurfaceId,
         spec: SurfaceSpec,
         options: PresentationOptions,
-    ) -> Result<Box<dyn SurfaceHandle>, String>;
+    ) -> Result<Box<dyn SurfaceHandle>, String> {
+        self.open(spec, options)
+    }
+
+    /// Open one presentation when the backend does not need its host-assigned id.
+    ///
+    /// A backend overrides this or [`open_for_surface`](Self::open_for_surface), whichever
+    /// gives it the identity its surface-scoped services need.
+    fn open(
+        &mut self,
+        _spec: SurfaceSpec,
+        _options: PresentationOptions,
+    ) -> Result<Box<dyn SurfaceHandle>, String> {
+        Err(String::from(
+            "the backend did not implement surface presentation",
+        ))
+    }
 
     /// What this platform's windows can answer, fixed when the backend was built.
     fn capabilities(&self) -> Capabilities {
@@ -940,8 +1133,8 @@ pub trait Backend {
         None
     }
 
-    /// How a worker wakes the loop when it finishes. `None` when this platform has no
-    /// wait to interrupt; jobs still run, but the loop hears about them on its next turn.
+    /// Persistent wake notification: a wake before wait must also end that wait.
+    /// Without it Jobs run on the next turn; local tasks are unavailable.
     fn waker(&mut self) -> Option<Arc<dyn Waker>> {
         None
     }
@@ -1050,20 +1243,44 @@ fn step_surfaces(
     mark_modality(surfaces);
     let mut copies = Vec::new();
     let mut retired = Vec::new();
-    for group in surfaces {
+    for group in surfaces.iter_mut() {
         let id = group.id;
-        if let Err(reason) = step_group(group, stats, &mut copies) {
-            retired.push((id, reason));
+        match step_group(group, stats, &mut copies) {
+            Ok(()) => negotiate_close(group),
+            Err(reason) => retired.push((id, reason)),
         }
     }
+    mark_modality(surfaces);
     (copies, retired)
 }
 
-/// Mark every surface whose input a modal dialog holds.
+/// Ask the retained author before a normal close request tears the surface down.
 ///
-/// The platform's modal hint is advisory — Wayland's `xdg-dialog` says the client filters
-/// the parent's events itself — so the engine is told directly, and a surface blocked this
-/// way still paints.
+/// A forced loss (the platform destroyed the surface, or the runtime failed) does not reach
+/// here: it is not vetoable and `is_closed` already says so. A cancelled request clears the
+/// backend's pending flag and leaves the window running.
+fn negotiate_close(group: &mut LiveSurface) {
+    if group.accepted_close.is_some() || group.root.is_closed() {
+        return;
+    }
+    let Some(reason) = group.root.take_close_request() else {
+        return;
+    };
+    if group
+        .engine
+        .negotiate_close(&crate::application::CloseRequest::new(reason))
+        == crate::application::CloseDecision::Accept
+    {
+        group.accepted_close = Some(reason);
+        group.root.request_close();
+    }
+}
+
+/// Mark every surface whose input should not reach its engine while a modal child is open.
+///
+/// The platform owns whether and how a modal child affects its parent. A compositor that
+/// still delivers parent events requires the client to filter them, so this only decides
+/// what the engine accepts; it does not change the native surface or compete for activation.
 fn mark_modality(surfaces: &mut [LiveSurface]) {
     let mut blocked: FastSet<SurfaceId> = FastSet::default();
     for group in surfaces.iter() {
@@ -1074,11 +1291,23 @@ fn mark_modality(surfaces: &mut [LiveSurface]) {
         }
     }
     for group in surfaces {
-        // A native chooser is not a surface the host steps, so its hold is carried on the
-        // parent itself; folding it in here keeps one answer to "may this surface take
-        // input", whatever holds it.
-        group.blocked = blocked.contains(&group.id) || group.native_blocked;
-        group.engine.set_input_blocked(group.blocked);
+        let externally_blocked = blocked.contains(&group.id) || group.native_blocked;
+        let panels = group.engine.platform_panels();
+        let panel_blocks_parent = group.panels.iter().any(|binding| {
+            panels
+                .iter()
+                .any(|panel| panel.node == binding.node && panel.window && panel.modal)
+        });
+        // A native chooser is not a surface the host steps, so its input policy is carried
+        // on the parent itself; folding it in here keeps one answer to "may this surface
+        // take input", whoever supplies it.
+        let next = externally_blocked || panel_blocks_parent;
+        if next != group.blocked {
+            group.root.frame_requested();
+        }
+        group.blocked = next;
+        group.engine.set_input_blocked(externally_blocked);
+        group.engine.set_parent_input_blocked(panel_blocks_parent);
     }
 }
 
@@ -1087,13 +1316,24 @@ fn mark_modality(surfaces: &mut [LiveSurface]) {
 /// A dialog belongs to the surface that opened it. One whose parent closed has nobody to
 /// answer it, so it closes too; the chain is walked until nothing more is orphaned. Returns
 /// the surfaces that left, so the app can be told about each.
-fn retain_live(surfaces: &mut Vec<LiveSurface>, retired: &[(SurfaceId, String)]) -> Vec<SurfaceId> {
+fn retain_live(
+    surfaces: &mut Vec<LiveSurface>,
+    retired: &[(SurfaceId, String)],
+    departed: &mut Vec<(SurfaceId, crate::app::CloseReason)>,
+) -> Vec<SurfaceId> {
     let mut left = Vec::new();
     surfaces.retain(|group| {
-        let gone =
-            retired.iter().any(|(retired, _)| retired == &group.id) || group.root.is_closed();
+        let gone = retired.iter().any(|(retired, _)| retired == &group.id)
+            || group.root.is_closed()
+            || group.accepted_close.is_some();
         if gone {
             left.push(group.id);
+            departed.push((
+                group.id,
+                group
+                    .accepted_close
+                    .unwrap_or(crate::app::CloseReason::Platform),
+            ));
         }
         !gone
     });
@@ -1106,6 +1346,7 @@ fn retain_live(surfaces: &mut Vec<LiveSurface>, retired: &[(SurfaceId, String)])
                 .is_some_and(|dialog| !live.contains(&dialog.parent));
             if gone {
                 orphans.push(group.id);
+                departed.push((group.id, crate::app::CloseReason::Parent));
             }
             !gone
         });
@@ -1124,7 +1365,7 @@ fn retain_live(surfaces: &mut Vec<LiveSurface>, retired: &[(SurfaceId, String)])
 /// build reads app state, so a departure is a frame request, like a finished job.
 fn wake_after_departure(surfaces: &mut [LiveSurface], pending_draw: &mut bool) {
     for group in surfaces {
-        group.engine.request_frame();
+        group.engine.invalidate_build();
         group.root.frame_requested();
     }
     *pending_draw = true;
@@ -1155,6 +1396,7 @@ fn step_group(
         group.engine.set_pointer_hint(pointer);
         let drew = group.root.pump_moved(&mut group.engine);
         group.engine.clear_pointer_hint();
+        copies.extend(group.root.take_copies(&mut group.engine));
         if drew {
             stats.frames += 1;
         }
@@ -1164,11 +1406,11 @@ fn step_group(
     group.engine.set_pointer_hint(pointer);
     let stepped = group.root.step(&mut group.engine);
     group.engine.clear_pointer_hint();
+    copies.extend(group.root.take_copies(&mut group.engine));
     let step = stepped?;
     if step.drew {
         stats.frames += 1;
     }
-    copies.extend(group.root.take_copies(&mut group.engine));
     // The frame just built names the panels: bind what is new, move what moved, and let
     // each panel show its own part of it.
     reconcile_panels(group);
@@ -1198,7 +1440,7 @@ fn intake_panels(group: &mut LiveSurface) {
 /// Panels are asked deepest-first: a flyout opened off another panel is declared after it,
 /// and while the pointer is on the flyout the outer panel still remembers where it last
 /// was, which would freeze the shared hover.
-fn group_pointer(group: &LiveSurface) -> Option<ui_core::geom::Point> {
+fn group_pointer(group: &LiveSurface) -> Option<ui_core::foundation::geom::Point> {
     group
         .panels
         .iter()
@@ -1213,9 +1455,14 @@ fn group_pointer(group: &LiveSurface) -> Option<ui_core::geom::Point> {
 /// it in its parent instead.
 fn reconcile_panels(group: &mut LiveSurface) {
     let declared: Vec<PlatformPanel> = group.engine.platform_panels().to_vec();
-    group
-        .panels
-        .retain(|binding| declared.iter().any(|panel| panel.node == binding.node));
+    let previous_count = group.panels.len();
+    retain_panels(&mut group.panels, |binding| {
+        declared.iter().any(|panel| panel.node == binding.node)
+    });
+    if group.panels.len() != previous_count {
+        group.engine.request_frame();
+        group.root.frame_requested();
+    }
     // A panel that left the tree is not dismissed any more: declaring it again opens it.
     group
         .dismissed
@@ -1228,26 +1475,29 @@ fn reconcile_panels(group: &mut LiveSurface) {
             continue;
         }
         let spec = popup_spec(panel, group.engine.text_scale());
+        let parent = panel_surface_parent(group, panel.node);
+        let presented = match panel_frame(group, panel.node) {
+            Some(origin) => rebase(spec, origin),
+            None => spec,
+        };
+        retain_panels(&mut group.panels, |binding| {
+            binding.node != panel.node
+                || (binding.parent == parent && binding.window == panel.window)
+        });
         if let Some(index) = group
             .panels
             .iter()
             .position(|binding| binding.node == panel.node)
         {
-            if group.panels[index].spec == spec {
+            if group.panels[index].spec == presented {
                 continue;
             }
-            // A nested panel's surface is placed against the outer popup, not the window.
-            let presented = match panel_frame(group, panel.node) {
-                Some(origin) => rebase(spec, origin),
-                None => spec,
-            };
             match group.panels[index].handle.reconfigure(presented) {
                 Ok(()) => {
-                    group.panels[index].spec = spec;
+                    group.panels[index].spec = presented;
                     continue;
                 }
-                // A positioner fixes a popup's size when it maps: the surface has to be
-                // made again at the new request, not moved to it.
+                // Unsupported reconfiguration needs a fresh surface at the new request.
                 Err(reason) => {
                     log::warn!("ui-platform: a panel could not be moved: {reason}");
                     group.panels.remove(index);
@@ -1259,7 +1509,9 @@ fn reconcile_panels(group: &mut LiveSurface) {
                 group.engine.set_panel_presentation(panel.node, true);
                 group.panels.push(PanelBinding {
                     node: panel.node,
-                    spec,
+                    parent,
+                    window: panel.window,
+                    spec: presented,
                     handle,
                 });
             }
@@ -1279,7 +1531,7 @@ fn open_panel(
     spec: PopupSpec,
 ) -> Result<Box<dyn SurfaceHandle>, String> {
     let node = panel.node;
-    match panel_parent(group.engine.tree(), node) {
+    match panel_surface_parent(group, node) {
         // A panel inside a panel hangs off the outer one, so the topmost holds the grab.
         Some(outer) => {
             let Some(origin) = panel_frame(group, node) else {
@@ -1290,13 +1542,32 @@ fn open_panel(
                 .iter_mut()
                 .find(|binding| binding.node == outer)
             {
-                Some(binding) => binding.handle.open_popup(node, rebase(spec, origin)),
+                Some(binding) => {
+                    let spec = rebase(spec, origin);
+                    if panel.window {
+                        let title = panel.title.as_deref().unwrap_or_default();
+                        match binding
+                            .handle
+                            .open_panel_window(node, spec, title, panel.modal)
+                        {
+                            Ok(handle) => Ok(handle),
+                            Err(reason) => {
+                                log::info!(
+                                    "ui-platform: a nested window panel fell back to a popup: {reason}"
+                                );
+                                binding.handle.open_popup(node, spec)
+                            }
+                        }
+                    } else {
+                        binding.handle.open_popup(node, spec)
+                    }
+                }
                 None => Err("the panel that holds it has no surface".into()),
             }
         }
         None if panel.window => {
             let title = panel.title.as_deref().unwrap_or_default();
-            match group.root.open_panel_window(node, spec, title) {
+            match group.root.open_panel_window(node, spec, title, panel.modal) {
                 Ok(handle) => Ok(handle),
                 Err(reason) => {
                     // A panel that only reports must not vanish because the platform has
@@ -1312,8 +1583,11 @@ fn open_panel(
 
 /// Where a panel's request is anchored: a nested panel hangs off the outer panel's surface,
 /// which is placed away from the window, so its coordinates start there.
-fn panel_frame(group: &LiveSurface, node: ui_core::NodeId) -> Option<ui_core::geom::Point> {
-    let outer = panel_parent(group.engine.tree(), node)?;
+fn panel_frame(
+    group: &LiveSurface,
+    node: ui_core::NodeId,
+) -> Option<ui_core::foundation::geom::Point> {
+    let outer = panel_surface_parent(group, node)?;
     group
         .engine
         .platform_panels()
@@ -1322,10 +1596,21 @@ fn panel_frame(group: &LiveSurface, node: ui_core::NodeId) -> Option<ui_core::ge
         .map(|panel| crate::window::snap_surface_rect(panel.rect, group.engine.text_scale()).origin)
 }
 
+fn panel_surface_parent(group: &LiveSurface, node: ui_core::NodeId) -> Option<ui_core::NodeId> {
+    let mut parent = group.engine.panel_parent(node);
+    while let Some(ancestor) = parent {
+        if !group.refused.contains(&ancestor) {
+            return Some(ancestor);
+        }
+        parent = group.engine.panel_parent(ancestor);
+    }
+    None
+}
+
 /// The same request, with both rectangles moved into a parent panel's coordinates.
-fn rebase(spec: PopupSpec, origin: ui_core::geom::Point) -> PopupSpec {
-    let moved = |rect: ui_core::geom::Rect| {
-        ui_core::geom::Rect::new(
+fn rebase(spec: PopupSpec, origin: ui_core::foundation::geom::Point) -> PopupSpec {
+    let moved = |rect: ui_core::foundation::geom::Rect| {
+        ui_core::foundation::geom::Rect::new(
             rect.origin.x - origin.x,
             rect.origin.y - origin.y,
             rect.size.w,
@@ -1376,15 +1661,24 @@ fn step_panels(group: &mut LiveSurface, stats: &mut RunStats, copies: &mut Vec<C
         // The panel is not lost: the parent paints it from the next frame on.
         group.engine.set_panel_presentation(*node, false);
     }
-    group
-        .panels
-        .retain(|binding| !failed.contains(&binding.node) && !closed.contains(&binding.node));
+    retain_panels(&mut group.panels, |binding| {
+        !failed.contains(&binding.node) && !closed.contains(&binding.node)
+    });
+    if !failed.is_empty() || !closed.is_empty() {
+        group.engine.request_frame();
+        group.root.frame_requested();
+    }
 }
 
 /// The loop. One per process; created by the application's platform layer.
 pub struct Host {
+    extensions: HostExtensions,
+    tasks: Option<ui_core::tasks::TaskDriver>,
+    pending_task_turn: bool,
     backend: Box<dyn Backend>,
     surfaces: Vec<LiveSurface>,
+    /// Surfaces that left since the runner last asked, with why.
+    departed: Vec<(SurfaceId, crate::app::CloseReason)>,
     /// The id the next surface gets; never reused, so a held id cannot name a later surface.
     /// Shared with the app-facing control so a window handle can be handed out before the
     /// host has opened the surface.
@@ -1467,9 +1761,13 @@ type TrayHandler = Box<dyn FnMut(TrayId, TrayEvent, &mut MessageCtx<'_>) -> Effe
 impl Host {
     pub fn new(backend: Box<dyn Backend>) -> Self {
         let mut backend = backend;
-        let waker = backend
-            .waker()
-            .unwrap_or_else(|| Arc::new(NoWaker) as Arc<dyn Waker>);
+        let extensions = HostExtensions::new(backend.extensions());
+        let native_waker = backend.waker();
+        let tasks = native_waker.as_ref().map(|waker| {
+            let waker = Arc::clone(waker);
+            ui_core::tasks::TaskDriver::new(move || waker.wake())
+        });
+        let waker = native_waker.unwrap_or_else(|| Arc::new(NoWaker) as Arc<dyn Waker>);
         let jobs = Jobs::new(Arc::clone(&waker));
         let thumbnails = backend
             .thumbnails()
@@ -1498,6 +1796,9 @@ impl Host {
         let theme = backend.theme_watcher();
         let reduced_motion = backend.reduced_motion();
         Self {
+            extensions,
+            tasks,
+            pending_task_turn: false,
             jobs,
             completed_seen: 0,
             thumbnails,
@@ -1520,6 +1821,7 @@ impl Host {
             devices,
             backend,
             surfaces: Vec::new(),
+            departed: Vec::new(),
             next_surface: Rc::new(Cell::new(0)),
             quit: false,
             stats: RunStats::default(),
@@ -1718,7 +2020,8 @@ impl Host {
         make: impl FnOnce(SurfaceId) -> Box<dyn crate::view::App>,
     ) -> Result<SurfaceId, String> {
         let id = self.reserve_surface();
-        self.install_at(id, spec, None, make(id), options)?;
+        let content = window_content(make(id), options.template);
+        self.install_at(id, spec, None, content, options)?;
         Ok(id)
     }
 
@@ -1731,9 +2034,9 @@ impl Host {
         id: SurfaceId,
         spec: SurfaceSpec,
         options: OpenOptions,
-        make: impl FnOnce(SurfaceId) -> Box<dyn crate::view::App>,
+        content: WindowContent,
     ) -> Result<(), String> {
-        self.install_at(id, spec, None, make(id), options)
+        self.install_at(id, spec, None, content, options)
     }
 
     /// Open a dialog window belonging to `parent`; the loop ticks it from then on.
@@ -1758,7 +2061,10 @@ impl Host {
         make: impl FnOnce(SurfaceId) -> Box<dyn crate::view::App>,
     ) -> Result<SurfaceId, String> {
         let id = self.reserve_surface();
-        self.install_dialog_at(id, parent, spec, options, make)?;
+        let retained = options.template;
+        self.install_dialog_at(id, parent, spec, options, move |id| {
+            window_content(make(id), retained)
+        })?;
         Ok(id)
     }
 
@@ -1769,9 +2075,9 @@ impl Host {
         parent: SurfaceId,
         spec: SurfaceSpec,
         options: OpenOptions,
-        make: impl FnOnce(SurfaceId) -> Box<dyn crate::view::App>,
+        content: WindowContent,
     ) -> Result<(), String> {
-        self.install_dialog_at(id, parent, spec, options, make)
+        self.install_dialog_at(id, parent, spec, options, |_| content)
     }
 
     fn install_dialog_at(
@@ -1780,7 +2086,7 @@ impl Host {
         parent: SurfaceId,
         spec: SurfaceSpec,
         options: OpenOptions,
-        make: impl FnOnce(SurfaceId) -> Box<dyn crate::view::App>,
+        make: impl FnOnce(SurfaceId) -> WindowContent,
     ) -> Result<(), String> {
         let modal = spec
             .dialog_modal()
@@ -1807,7 +2113,7 @@ impl Host {
         id: SurfaceId,
         spec: SurfaceSpec,
         dialog: Option<(SurfaceId, bool)>,
-        app: Box<dyn crate::view::App>,
+        content: WindowContent,
         mut options: OpenOptions,
     ) -> Result<(), String> {
         let presentation = PresentationOptions {
@@ -1815,9 +2121,12 @@ impl Host {
             cpu_presenter: options.cpu_presenter,
         };
         let timing = self.backend.pointer_timing();
-        let engine = engine_for(app, &mut options, timing)?;
+        let mut engine = engine_for(content, &mut options, timing)?;
+        if let Some(tasks) = &self.tasks {
+            engine.attach_task_poll(tasks.poller());
+        }
         let mut handle = match dialog {
-            None => self.backend.open(spec, presentation)?,
+            None => self.backend.open_for_surface(id, spec, presentation)?,
             Some((parent, _)) => {
                 let index = self
                     .surfaces
@@ -1837,6 +2146,7 @@ impl Host {
             panels: Vec::new(),
             dismissed: FastSet::default(),
             refused: FastSet::default(),
+            accepted_close: None,
             engine,
         });
         Ok(())
@@ -1892,6 +2202,11 @@ impl Host {
     /// The services the platform provides, for the app-facing context.
     pub(crate) fn services(&self) -> crate::app::Services {
         crate::app::Services {
+            extensions: self.extensions.clone(),
+            tasks: self.tasks.as_ref().map_or_else(
+                ui_core::TaskScope::default,
+                ui_core::tasks::TaskDriver::scope,
+            ),
             jobs: self.jobs.clone(),
             thumbnails: self.thumbnails.clone(),
             file_icons: self.file_icons.clone(),
@@ -1921,9 +2236,22 @@ impl Host {
             .collect()
     }
 
+    /// Surfaces that left since the last call, each with the reason to report.
+    pub(crate) fn take_departed(&mut self) -> Vec<(SurfaceId, crate::app::CloseReason)> {
+        std::mem::take(&mut self.departed)
+    }
+
     pub(crate) fn close_surface(&mut self, id: SurfaceId) {
         if let Some(group) = self.surfaces.iter_mut().find(|group| group.id == id) {
             group.root.request_close();
+        }
+    }
+
+    pub(crate) fn invalidate_surface_build(&mut self, id: SurfaceId) {
+        if let Some(group) = self.surfaces.iter_mut().find(|group| group.id == id) {
+            group.engine.invalidate_build();
+            group.root.frame_requested();
+            self.pending_draw = true;
         }
     }
 
@@ -1950,7 +2278,7 @@ impl Host {
     pub(crate) fn set_font_stack_all(&mut self, families: &[&str]) {
         for group in &mut self.surfaces {
             group.engine.set_font_stack(families);
-            group.engine.request_frame();
+            group.engine.invalidate_build();
             group.root.frame_requested();
         }
         self.pending_draw |= !self.surfaces.is_empty();
@@ -1964,18 +2292,18 @@ impl Host {
             {
                 return Err(format!("the font {} could not be registered", face.name));
             }
-            group.engine.request_frame();
+            group.engine.invalidate_build();
             group.root.frame_requested();
         }
         self.pending_draw |= !self.surfaces.is_empty();
         Ok(())
     }
 
-    pub(crate) fn register_image_all(&mut self, image: ui_core::draw::ImageEntry) {
+    pub(crate) fn register_image_all(&mut self, image: ui_core::render::draw::ImageEntry) {
         for group in &mut self.surfaces {
             group.engine.register_image(image.clone());
             if group.root.add_image(&image).is_ok() {
-                group.engine.request_frame();
+                group.engine.invalidate_build();
                 group.root.frame_requested();
             }
         }
@@ -1984,20 +2312,26 @@ impl Host {
 
     pub(crate) fn bind_shortcut_all(&mut self, chord: KeyChord, id: ShortcutId) {
         for group in &mut self.surfaces {
-            group.engine.bind_shortcut(chord, id);
+            if let Some(runtime) = group.engine.legacy_mut() {
+                runtime.bind_shortcut(chord, id);
+            }
         }
     }
 
     pub(crate) fn unbind_shortcut_all(&mut self, id: ShortcutId) {
         for group in &mut self.surfaces {
-            group.engine.unbind_shortcut(id);
+            if let Some(runtime) = group.engine.legacy_mut() {
+                runtime.unbind_shortcut(id);
+            }
         }
     }
 
     pub(crate) fn set_menu_style_all(&mut self, style: crate::menu::MenuStyle) {
         for group in &mut self.surfaces {
-            group.engine.set_menu_style(style.clone());
-            group.engine.request_frame();
+            if let Some(runtime) = group.engine.legacy_mut() {
+                runtime.set_menu_style(style.clone());
+            }
+            group.engine.invalidate_build();
             group.root.frame_requested();
         }
         self.pending_draw |= !self.surfaces.is_empty();
@@ -2005,8 +2339,10 @@ impl Host {
 
     pub(crate) fn set_menu_labels_all(&mut self, labels: Option<crate::menu::TextMenuLabels>) {
         for group in &mut self.surfaces {
-            group.engine.set_text_menu_labels(labels.clone());
-            group.engine.request_frame();
+            if let Some(runtime) = group.engine.legacy_mut() {
+                runtime.set_text_menu_labels(labels.clone());
+            }
+            group.engine.invalidate_build();
             group.root.frame_requested();
         }
         self.pending_draw |= !self.surfaces.is_empty();
@@ -2022,7 +2358,10 @@ impl Host {
         true
     }
 
-    pub(crate) fn set_pointer_override_all(&mut self, pointer: Option<ui_core::geom::Point>) {
+    pub(crate) fn set_pointer_override_all(
+        &mut self,
+        pointer: Option<ui_core::foundation::geom::Point>,
+    ) {
         for group in &mut self.surfaces {
             group.root.set_pointer_override(pointer);
             for binding in &mut group.panels {
@@ -2042,7 +2381,11 @@ impl Host {
     /// Run until `quit`, or until the backend says so. Works with no surface at all, which
     /// is what a daemon does while it waits.
     pub fn run(&mut self) -> Result<RunStats, String> {
-        self.pump(None, false)
+        let result = self.pump(None, false);
+        if let Some(tasks) = &mut self.tasks {
+            tasks.close();
+        }
+        result
     }
 
     /// Run until `until`, until no surface is left, or until `quit`.
@@ -2056,6 +2399,7 @@ impl Host {
     /// `exit_when_empty` separates a command from a daemon: the first ends when its last
     /// surface closes, the second keeps waiting with none.
     fn pump(&mut self, until: Option<Instant>, exit_when_empty: bool) -> Result<RunStats, String> {
+        let mut extension_close_deadline = None;
         loop {
             if until.is_some_and(|at| Instant::now() >= at) {
                 break;
@@ -2064,6 +2408,16 @@ impl Host {
             self.turn()?;
             self.backend.flush();
             if self.stopped() || (exit_when_empty && self.surfaces.is_empty()) {
+                self.extensions.close_all();
+                if !self.extensions.is_idle() {
+                    let deadline = *extension_close_deadline
+                        .get_or_insert_with(|| Instant::now() + Duration::from_secs(5));
+                    if Instant::now() >= deadline {
+                        return Err("host extension close timed out".into());
+                    }
+                    self.backend.wait(Some(Duration::from_millis(1)))?;
+                    continue;
+                }
                 if self.jobs.outstanding() == 0
                     && self
                         .file_operations
@@ -2080,7 +2434,14 @@ impl Host {
             }
             // A surface opened or textured during the turn has no frame yet. Waiting here
             // would hold it until unrelated input arrived, so turn once more instead.
-            if std::mem::take(&mut self.pending_draw) {
+            let pending_task_turn = std::mem::take(&mut self.pending_task_turn);
+            if std::mem::take(&mut self.pending_draw)
+                || pending_task_turn
+                || self
+                    .tasks
+                    .as_ref()
+                    .is_some_and(ui_core::tasks::TaskDriver::has_ready)
+            {
                 continue;
             }
             // Everything that had already arrived is done: only now is a sleep correct.
@@ -2126,22 +2487,17 @@ impl Host {
         if let Some(at) = self.backend.next_deadline() {
             next = Some(next.map_or(at, |current| current.min(at)));
         }
+        if let Some(at) = self.extensions.next_deadline() {
+            next = Some(next.map_or(at, |current| current.min(at)));
+        }
         for group in &self.surfaces {
-            // A frame the engine owes but no surface has built yet: turning now is what
-            // shows it, and nothing else is coming to wake the wait.
-            if group.engine.frame_due() {
-                next = Some(now);
-            }
             if let Some(at) = group.root.next_deadline(&group.engine) {
                 next = Some(next.map_or(at, |current| current.min(at)));
-            }
-            // A tween in the tree owes frames the host must drive itself: the engine's
-            // wake is a duration from the wall, not a surface deadline.
-            if let Some(after) = group.engine.next_wake() {
-                next = Some(next.map_or_else(
-                    || std::time::Instant::now() + after,
-                    |current| current.min(std::time::Instant::now() + after),
-                ));
+            } else if group.engine.frame_due() {
+                next = Some(now);
+            } else if let Some(after) = group.engine.next_wake() {
+                let at = now + after;
+                next = Some(next.map_or(at, |current| current.min(at)));
             }
             for binding in &group.panels {
                 if let Some(at) = binding.handle.next_deadline(&group.engine) {
@@ -2163,10 +2519,14 @@ impl Host {
     /// take the tray, the hotkeys and every other window with it — only [`Backend::wait`]
     /// still ends the process, because with no wait left there is nothing to run.
     fn turn(&mut self) -> Result<(), String> {
+        self.extensions.pump();
         if let Some(mut hook) = self.turn_hook.take() {
             let result = hook(self);
             self.turn_hook = Some(hook);
             result?;
+        }
+        if let Some(tasks) = &mut self.tasks {
+            self.pending_task_turn |= tasks.poll(64) != 0;
         }
         let mut copies = Vec::new();
         let mut retired = Vec::new();
@@ -2176,41 +2536,44 @@ impl Host {
         if completed != self.completed_seen {
             self.completed_seen = completed;
             for group in &mut self.surfaces {
-                group.engine.request_frame();
+                group.engine.invalidate_build();
                 group.root.frame_requested();
             }
         }
         // A thumbnail arrived; turning it into a picture is the app's view, so it needs a
         // frame for the same reason a job result does.
         if let Some(thumbnails) = &self.thumbnails {
-            let done = thumbnails.completed();
+            let done = thumbnails.publication_revision();
             if done != self.thumbnails_seen {
                 self.thumbnails_seen = done;
                 for group in &mut self.surfaces {
-                    group.engine.request_frame();
-                    group.root.frame_requested();
+                    if group.engine.invalidate_external_dependencies() {
+                        group.root.frame_requested();
+                    }
                 }
             }
         }
         // An icon arrived; like a thumbnail, the row that shows it is the app's view.
         if let Some(file_icons) = &self.file_icons {
-            let done = file_icons.completed();
+            let done = file_icons.publication_revision();
             if done != self.file_icons_seen {
                 self.file_icons_seen = done;
                 for group in &mut self.surfaces {
-                    group.engine.request_frame();
-                    group.root.frame_requested();
+                    if group.engine.invalidate_external_dependencies() {
+                        group.root.frame_requested();
+                    }
                 }
             }
         }
         // A listing arrived; the rows it names are the app's view as well.
         if let Some(listings) = &self.listings {
-            let done = listings.completed();
+            let done = listings.publication_revision();
             if done != self.listings_seen {
                 self.listings_seen = done;
                 for group in &mut self.surfaces {
-                    group.engine.request_frame();
-                    group.root.frame_requested();
+                    if group.engine.invalidate_external_dependencies() {
+                        group.root.frame_requested();
+                    }
                 }
             }
         }
@@ -2221,7 +2584,7 @@ impl Host {
             if revision != self.file_operations_seen {
                 self.file_operations_seen = revision;
                 for group in &mut self.surfaces {
-                    group.engine.request_frame();
+                    group.engine.invalidate_build();
                     group.root.frame_requested();
                 }
             }
@@ -2232,7 +2595,7 @@ impl Host {
             if done != self.searches_seen {
                 self.searches_seen = done;
                 for group in &mut self.surfaces {
-                    group.engine.request_frame();
+                    group.engine.invalidate_build();
                     group.root.frame_requested();
                 }
             }
@@ -2243,7 +2606,7 @@ impl Host {
             if done != self.watches_seen {
                 self.watches_seen = done;
                 for group in &mut self.surfaces {
-                    group.engine.request_frame();
+                    group.engine.invalidate_build();
                     group.root.frame_requested();
                 }
             }
@@ -2255,7 +2618,7 @@ impl Host {
             if done != self.volumes_seen {
                 self.volumes_seen = done;
                 for group in &mut self.surfaces {
-                    group.engine.request_frame();
+                    group.engine.invalidate_build();
                     group.root.frame_requested();
                 }
             }
@@ -2266,7 +2629,7 @@ impl Host {
             && theme.poll().is_some()
         {
             for group in &mut self.surfaces {
-                group.engine.request_frame();
+                group.engine.invalidate_build();
                 group.root.frame_requested();
             }
         }
@@ -2285,8 +2648,9 @@ impl Host {
             crate::modal::arm(&mut others);
             let stepped = step_group(&mut group, &mut self.stats, &mut copies);
             crate::modal::disarm();
-            if let Err(reason) = stepped {
-                retired.push((group.id, reason));
+            match stepped {
+                Ok(()) => negotiate_close(&mut group),
+                Err(reason) => retired.push((group.id, reason)),
             }
             self.surfaces.insert(index, group);
             index += 1;
@@ -2302,9 +2666,10 @@ impl Host {
         for (id, reason) in &retired {
             log::warn!("ui-platform: surface {id:?} was retired: {reason}");
         }
-        if !retain_live(&mut self.surfaces, &retired).is_empty() {
+        if !retain_live(&mut self.surfaces, &retired, &mut self.departed).is_empty() {
             wake_after_departure(&mut self.surfaces, &mut self.pending_draw);
         }
+        mark_modality(&mut self.surfaces);
         self.serve_choosers();
         self.serve_hotkeys();
         self.serve_tray();
@@ -2342,7 +2707,7 @@ impl Host {
         let released = match self.surfaces.iter_mut().find(|group| group.id == parent) {
             Some(group) => {
                 group.native_blocked = false;
-                group.engine.request_frame();
+                group.engine.invalidate_build();
                 group.root.frame_requested();
                 true
             }
@@ -2403,9 +2768,10 @@ impl Host {
         for (id, reason) in &retired {
             log::warn!("ui-platform: surface {id:?} was retired: {reason}");
         }
-        if !retain_live(&mut self.surfaces, &retired).is_empty() {
+        if !retain_live(&mut self.surfaces, &retired, &mut self.departed).is_empty() {
             wake_after_departure(&mut self.surfaces, &mut self.pending_draw);
         }
+        mark_modality(&mut self.surfaces);
     }
 
     /// Hand every hotkey the backend queued to the application's handler.
@@ -2526,5 +2892,77 @@ impl Host {
             }
         });
         *host_quit |= quit;
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        if let Some(tasks) = &mut self.tasks {
+            tasks.close();
+        }
+    }
+}
+
+#[cfg(test)]
+mod extension_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct State {
+        pumps: Cell<u32>,
+        closes: Cell<u32>,
+        idle: Cell<bool>,
+        deadline: Cell<Option<Instant>>,
+    }
+
+    struct Lifecycle(Rc<State>);
+
+    impl HostExtension for Lifecycle {
+        fn pump(&self) {
+            self.0.pumps.set(self.0.pumps.get() + 1);
+        }
+
+        fn next_deadline(&self) -> Option<Instant> {
+            self.0.deadline.get()
+        }
+
+        fn close_all(&self) {
+            self.0.closes.set(self.0.closes.get() + 1);
+        }
+
+        fn is_idle(&self) -> bool {
+            self.0.idle.get()
+        }
+    }
+
+    struct Service(Rc<State>);
+
+    #[test]
+    fn host_extensions_preserve_the_service_and_own_its_lifecycle() {
+        let state = Rc::new(State {
+            idle: Cell::new(false),
+            ..State::default()
+        });
+        let deadline = Instant::now();
+        state.deadline.set(Some(deadline));
+        let service = Rc::new(Service(Rc::clone(&state)));
+        let extensions = HostExtensions::new(vec![HostExtensionEntry::with_service(
+            Rc::clone(&service),
+            Rc::new(Lifecycle(Rc::clone(&state))),
+        )]);
+
+        assert!(
+            extensions
+                .get::<Service>()
+                .is_some_and(|found| Rc::ptr_eq(&found, &service) && Rc::ptr_eq(&found.0, &state))
+        );
+        extensions.pump();
+        assert_eq!(state.pumps.get(), 1);
+        assert_eq!(extensions.next_deadline(), Some(deadline));
+        extensions.close_all();
+        assert_eq!(state.closes.get(), 1);
+        assert!(!extensions.is_idle());
+        state.idle.set(true);
+        assert!(extensions.is_idle());
     }
 }

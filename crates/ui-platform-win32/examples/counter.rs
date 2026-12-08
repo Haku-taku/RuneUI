@@ -22,12 +22,9 @@ fn main() {
 }
 
 #[cfg(windows)]
-use std::rc::Rc;
-
+use ui_core::view::{Callback, Component, View};
 #[cfg(windows)]
-use ui_core::{
-    Color, CursorShape, Cx, ElementId, ElementTree, Id, Signal, Template, div, props_hash, text,
-};
+use ui_core::{Color, CursorShape, Cx, Id, Signal, div, text};
 #[cfg(windows)]
 use ui_platform::app::{App, AppOptions, Root, WindowCtx, WindowOptions};
 #[cfg(windows)]
@@ -42,46 +39,38 @@ const INK: Color = Color::from_rgba8(0xf2, 0xf3, 0xf7, 0xff);
 
 /// A filled, clickable surface with one label.
 #[cfg(windows)]
+#[derive(PartialEq)]
 struct Button {
     label: &'static str,
-    on_click: Rc<dyn Fn()>,
+    on_click: Callback<()>,
 }
 
 #[cfg(windows)]
-impl Template for Button {
-    /// The label is all a caller can vary; the closure writes the same signal cell every
-    /// frame, and a closure has no comparable identity to hash anyway.
-    fn props_fingerprint(&self) -> Option<u64> {
-        Some(props_hash(&self.label))
-    }
-
-    fn declare(self, cx: &mut Cx<'_>, tree: &mut ElementTree) -> ElementId {
-        let root = div()
+impl Component for Button {
+    fn view(&self, _cx: &mut Cx<'_>) -> impl Into<View> {
+        let on_click = self.on_click.clone();
+        div()
             .padding((8.0, 16.0))
             .background_color(ACCENT)
             .border_radius(6.0)
             .cursor(CursorShape::PointingHand)
             .child(text(self.label).font_size(14.0).color(INK))
-            .declare(cx, tree);
-        tree.on_click(root, {
-            let on_click = self.on_click;
-            move |_| on_click()
-        });
-        root
+            .on_click(move || on_click.emit(()))
     }
 }
 
 /// The counter's view; the count is a signal the app owns.
 #[cfg(windows)]
+#[derive(PartialEq)]
 struct Counter {
     count: Signal<i32>,
 }
 
 #[cfg(windows)]
-impl Template for Counter {
-    fn declare(self, cx: &mut Cx<'_>, tree: &mut ElementTree) -> ElementId {
+impl Component for Counter {
+    fn view(&self, _cx: &mut Cx<'_>) -> impl Into<View> {
         let value = self.count.get();
-        let count = self.count;
+        let count = self.count.clone();
         div()
             .padding(24.0)
             .gap(12.0)
@@ -92,9 +81,8 @@ impl Template for Counter {
             .child(text(format!("Count: {value}")).font_size(24.0).color(INK))
             .child(Button {
                 label: "Increment",
-                on_click: Rc::new(move || count.update(|n| *n += 1)),
+                on_click: Callback::new(move |()| count.update(|value| *value += 1)),
             })
-            .declare(cx, tree)
     }
 }
 
@@ -107,9 +95,9 @@ struct CounterApp {
 #[cfg(windows)]
 impl App for CounterApp {
     fn view(&mut self, _window: &mut WindowCtx, _cx: &mut Cx<'_>) -> Root {
-        Root::Template(Box::new(Counter {
+        Root::view(Counter {
             count: self.count.clone(),
-        }))
+        })
     }
 }
 
@@ -125,7 +113,7 @@ fn windows_main() -> Result<(), String> {
         ..ui_platform::app::Script::default()
     };
     let options = AppOptions::new(
-        WindowOptions::window("crabsnap-counter", "crabsnap — counter", (480, 260))
+        WindowOptions::window("ui-counter", "ui — counter", (480, 260))
             .with_min_size((320, 200))
             .template(),
     )

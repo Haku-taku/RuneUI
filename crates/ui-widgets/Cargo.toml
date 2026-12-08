@@ -4,12 +4,22 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+webview-cef = ["ui-host/webview-cef"]
+webview-wpe = ["ui-host/webview-wpe"]
+
 [dependencies]
 ui-core = { path = "../ui-core" }
 ui-css = { path = "../ui-css" }
-ui-design = { path = "../ui-design" }
+ui-css-macro = { path = "../ui-css-macro" }
+ui-design = { workspace = true }
 ui-i18n = { workspace = true }
 ui-platform = { path = "../ui-platform" }
 ui-richtext = { path = "../ui-richtext" }
 ui-style = { workspace = true }
 log = "0.4"
+
+[dev-dependencies]
+# The gallery is an example; the library itself stays independent of the host.
+ui-host = { path = "../ui-host" }
+percent-encoding = "2"

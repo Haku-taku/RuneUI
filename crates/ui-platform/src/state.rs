@@ -39,9 +39,9 @@ pub struct WidgetState {
     pub selected: bool,
     /// The pointer in this node's own space while a press or drag is live here.
     /// `change()` receives it per node; `decl()` sees the drag owner's space instead.
-    pub local: Option<ui_core::geom::Point>,
+    pub local: Option<ui_core::foundation::geom::Point>,
     /// Pointer movement since the previous event while a drag is live.
-    pub drag_step: Option<ui_core::geom::Point>,
+    pub drag_step: Option<ui_core::foundation::geom::Point>,
     /// Held modifiers, for a control that shapes itself by them (Alt-drag, chord preview).
     pub modifiers: ui_core::Modifiers,
 }

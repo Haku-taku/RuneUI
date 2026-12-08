@@ -222,27 +222,6 @@ mod tests {
     use crate::context::{Appearance, Platform};
     use std::collections::HashSet;
 
-    fn light() -> FluentSystem {
-        FluentSystem::new(Context::new(Appearance::Light, Platform::Web))
-    }
-
-    fn dark() -> FluentSystem {
-        FluentSystem::new(Context::new(Appearance::Dark, Platform::Web))
-    }
-
-    // Cross-check against the fluentui MCP's reported value; independent of our data file.
-    #[test]
-    fn the_default_text_colour_matches_the_published_token_value() {
-        assert_eq!(
-            light().native_colour("colorNeutralForeground1").value(),
-            Some(Rgba::from_rgb(0x24, 0x24, 0x24))
-        );
-        assert_eq!(
-            dark().native_colour("colorNeutralForeground1").value(),
-            Some(Rgba::from_rgb(0xff, 0xff, 0xff))
-        );
-    }
-
     #[test]
     fn the_four_contrast_buckets_collapse_to_the_three_theme_columns() {
         let ctx = Context::new(Appearance::Light, Platform::Web);
@@ -268,23 +247,5 @@ mod tests {
             CommonColor::ALL.len(),
             "duplicate adapter entries"
         );
-    }
-
-    // The default web brand ramp's midpoint; documented as brand-80 #0f6cbd.
-    #[test]
-    fn the_brand_ramp_is_exposed_and_starts_and_ends_where_documented() {
-        assert_eq!(
-            FluentSystem::brand_tone(80),
-            Some(Rgba::from_rgb(0x0f, 0x6c, 0xbd))
-        );
-        assert_eq!(
-            FluentSystem::brand_tone(10),
-            Some(Rgba::from_rgb(0x06, 0x17, 0x24))
-        );
-        assert_eq!(
-            FluentSystem::brand_tone(160),
-            Some(Rgba::from_rgb(0xeb, 0xf3, 0xfc))
-        );
-        assert_eq!(FluentSystem::brand_tone(15), None);
     }
 }

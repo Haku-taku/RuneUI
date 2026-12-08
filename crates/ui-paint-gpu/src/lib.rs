@@ -9,7 +9,7 @@ pub mod material;
 pub mod offscreen;
 pub mod shader;
 
-pub use gl_device::GlDevice;
+pub use gl_device::{GlDevice, GlImageImporter};
 pub use offscreen::OffscreenFbo;
 pub use ui_gpu_scene::{
     AtlasUpload, CanvasUpload, Device, GpuError, GpuRenderer, ProgramId, ProgramKey, RenderStats,

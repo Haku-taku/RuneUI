@@ -2,7 +2,7 @@
 //! how many times. Both are shapes of the same construct, so they live in one file.
 
 use ui_core::Id;
-use ui_core::geom::{Color, Point, Rect};
+use ui_core::foundation::geom::{Color, Point, Rect};
 use ui_core::{NodeData, PointerButton};
 use ui_platform::{App, AppLoop, Element};
 

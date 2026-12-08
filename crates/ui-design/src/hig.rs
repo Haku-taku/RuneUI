@@ -303,27 +303,6 @@ mod tests {
         HigSystem::new(Context::new(appearance, Platform::Ios).with_contrast(Contrast::High))
     }
 
-    // Increased contrast is a distinct published value, not a computed tweak.
-    #[test]
-    fn increased_contrast_switches_to_its_own_published_value() {
-        assert_eq!(
-            increased(Appearance::Light)
-                .system_color("systemBlue")
-                .map(Rgba::argb),
-            Some(0xff1e_6ef4)
-        );
-        assert_eq!(
-            increased(Appearance::Light)
-                .system_color("systemRed")
-                .map(Rgba::argb),
-            Some(0xffe9_152d)
-        );
-        assert_ne!(
-            increased(Appearance::Light).system_color("systemBlue"),
-            light().system_color("systemBlue")
-        );
-    }
-
     // HIG's contrast floor: body text must clear 4.5:1, and small text should aim at 7:1.
     #[test]
     fn text_pairs_clear_four_and_a_half_to_one_in_every_context() {

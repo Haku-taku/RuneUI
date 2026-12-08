@@ -3,9 +3,9 @@
 //! Run: `cargo run -p ui-paint-gpu --example gpu_cached_scene`
 
 use ui_core::NodeId;
-use ui_core::damage::Damage;
-use ui_core::draw::{DrawList, RectPrim};
-use ui_core::geom::{Color, Corners, Rect};
+use ui_core::foundation::geom::{Color, Corners, Rect};
+use ui_core::render::damage::Damage;
+use ui_core::render::draw::{DrawList, RectPrim};
 
 use ui_gpu_egl::{EglContext, output_render_node};
 use ui_paint_gpu::{GlDevice, GpuRenderer, OffscreenFbo};

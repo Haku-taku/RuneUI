@@ -6,9 +6,9 @@
 use std::io::Write;
 
 use ui_core::NodeId;
-use ui_core::damage::Damage;
-use ui_core::draw::{DrawList, GlyphPrim, LinePrim, RectPrim};
-use ui_core::geom::{Color, Corners, Rect};
+use ui_core::foundation::geom::{Color, Corners, Rect};
+use ui_core::render::damage::Damage;
+use ui_core::render::draw::{DrawList, GlyphPrim, Gradient, GradientAxis, LinePrim, RectPrim};
 use ui_gpu_egl::EglContext;
 use ui_paint::{CoverageAtlas, CpuRenderer, Pixels};
 use ui_paint_gpu::{AtlasUpload, GlDevice, GpuRenderer, OffscreenFbo};
@@ -98,10 +98,10 @@ fn scene() -> DrawList {
             fill: Color::from_rgba8(255, 255, 255, 255),
             border: None,
             border_gradient: None,
-            gradient: Some(ui_core::draw::Gradient::new(
+            gradient: Some(ui_core::render::draw::Gradient::new(
                 Color::from_rgba8(255, 255, 255, 255),
                 Color::from_rgba8(0, 0, 0, 255),
-                ui_core::draw::GradientAxis::Vertical,
+                ui_core::render::draw::GradientAxis::Vertical,
             )),
             notch: None,
         },
@@ -140,8 +140,8 @@ fn scene() -> DrawList {
     list.push_line(
         owner,
         LinePrim {
-            from: ui_core::geom::Point::new(12.0, 12.0),
-            to: ui_core::geom::Point::new(28.0, 148.0),
+            from: ui_core::foundation::geom::Point::new(12.0, 12.0),
+            to: ui_core::foundation::geom::Point::new(28.0, 148.0),
             thickness: 2.0,
             colour: Color::from_rgba8(240, 210, 70, 255),
         },
@@ -150,9 +150,9 @@ fn scene() -> DrawList {
     // to put the fill inside the curve and the stroke on it, as the CPU rasteriser does.
     list.push_ellipse(
         owner,
-        ui_core::draw::EllipsePrim {
+        ui_core::render::draw::EllipsePrim {
             bounds: Rect::new(30.0, 155.0, 60.0, 26.0),
-            centre: ui_core::geom::Point::new(60.0, 168.0),
+            centre: ui_core::foundation::geom::Point::new(60.0, 168.0),
             radii: (26.0, 9.0),
             thickness: 4.0,
             fill: Color::from_rgba8(200, 90, 60, 255),
@@ -168,10 +168,32 @@ fn scene() -> DrawList {
                 atlas: Rect::new((i * TILE) as f32, 0.0, TILE as f32, TILE as f32),
                 alpha: 1.0,
                 color: Color::from_rgba8(120, 255, 160, 255),
-                kind: ui_core::draw::GlyphKind::Coverage,
+                kind: ui_core::render::draw::GlyphKind::Coverage,
             },
         );
     }
+    list.push_rect(
+        owner,
+        RectPrim {
+            rect: Rect::new(150.5, 145.5, 60.0, 32.0),
+            radius: Corners::ZERO,
+            fill: Color::WHITE,
+            gradient: Some(
+                Gradient::new(
+                    Color::WHITE,
+                    Color {
+                        a: 0.0,
+                        ..Color::WHITE
+                    },
+                    GradientAxis::Radial,
+                )
+                .with_stops(0.5, 1.0),
+            ),
+            border: None,
+            border_gradient: None,
+            notch: None,
+        },
+    );
     list
 }
 
@@ -278,6 +300,28 @@ fn main() {
         report(
             "gradient matches the cpu rasteriser",
             worst as f64,
+            3.0,
+            "LSB",
+            &mut failures,
+        );
+    }
+
+    {
+        let probes = [(180, 161), (186, 161), (192, 161), (187, 171), (205, 161)];
+        let worst = probes
+            .into_iter()
+            .flat_map(|(horizontal, vertical)| {
+                let index = vertical * W as usize + horizontal;
+                cpu_rgb[index]
+                    .into_iter()
+                    .zip(gpu_rgb[index])
+                    .map(|(cpu, gpu)| (i32::from(cpu) - i32::from(gpu)).abs())
+            })
+            .max()
+            .unwrap_or(0);
+        report(
+            "radial distance and soft stops match the cpu rasteriser",
+            f64::from(worst),
             3.0,
             "LSB",
             &mut failures,

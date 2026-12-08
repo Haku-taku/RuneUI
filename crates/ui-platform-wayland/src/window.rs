@@ -1,10 +1,23 @@
 //! The XDG toplevel window.
 
 use std::cell::Cell;
-use std::rc::Rc;
 use std::collections::HashMap;
 use std::os::unix::io::AsFd;
+use std::rc::Rc;
 use std::sync::Arc;
+
+struct EventQueueWake(Arc<std::os::fd::OwnedFd>);
+
+impl std::task::Wake for EventQueueWake {
+    fn wake(self: Arc<Self>) {
+        // A saturated counter is already readable and still wakes the host.
+        if let Err(error) = rustix::io::write(&*self.0, &1u64.to_ne_bytes())
+            && error != rustix::io::Errno::AGAIN
+        {
+            log::warn!("wayland event queue wake failed: {error}");
+        }
+    }
+}
 
 /// Startup chatter about scales and colour management, only under `WAYLAND_TRACE=1`.
 fn trace(args: std::fmt::Arguments<'_>) {
@@ -15,9 +28,9 @@ fn trace(args: std::fmt::Arguments<'_>) {
 
 use crate::conn::shape_device;
 use crate::link::WaylandLink;
-use ui_core::CursorShape;
 use ui_core::Damage;
-use ui_core::geom::Insets;
+use ui_core::foundation::geom::Insets;
+use ui_core::{CursorIcon, CursorShape};
 use ui_paint::Pixels;
 use ui_platform::present::{PresentTarget, SurfaceKind};
 use ui_platform::window::{
@@ -38,12 +51,12 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::{
     Event as DmaBufEvent, ZwpLinuxDmabufV1,
 };
-use wayland_protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
 use wayland_protocols::wp::linux_drm_syncobj::v1::client::{
     wp_linux_drm_syncobj_manager_v1::WpLinuxDrmSyncobjManagerV1,
     wp_linux_drm_syncobj_surface_v1::WpLinuxDrmSyncobjSurfaceV1,
     wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1,
 };
+use wayland_protocols::wp::pointer_warp::v1::client::wp_pointer_warp_v1::WpPointerWarpV1;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
     self, Event as TextInputEvent, ZwpTextInputV3,
 };
@@ -98,7 +111,7 @@ pub struct HdrSurface {
     /// The display's peak luminance in nits: what content above it must be mapped into.
     pub max_nits: f32,
     /// Buffer layout that carries this peak without banding in the darks.
-    pub format: ui_core::colour::BufferFormat,
+    pub format: ui_core::foundation::colour::BufferFormat,
     /// sRGB to output-gamut matrix, row-major.
     pub gamut: [[f32; 3]; 3],
 }
@@ -123,7 +136,7 @@ pub(crate) struct WindowState {
     pub(crate) preferred_tf: Option<u32>,
     pub(crate) preferred_primaries: Option<u32>,
     /// Exact primaries from the same description, when it carries coordinates.
-    pub(crate) preferred_chromaticities: Option<ui_core::colour::Chromaticities>,
+    pub(crate) preferred_chromaticities: Option<ui_core::foundation::colour::Chromaticities>,
     /// Only client-created descriptions accept `get_information` on this compositor.
     pub(crate) allow_info: bool,
     /// Bitmask of `wp_color_manager_v1.feature` values the compositor advertised.
@@ -132,9 +145,12 @@ pub(crate) struct WindowState {
     shm: Option<wl_shm::WlShm>,
     base: Option<xdg_wm_base::XdgWmBase>,
     configured: bool,
+    popup_geometry: Option<ui_core::Rect>,
     closed: bool,
+    /// A normal close request the host has not negotiated yet.
+    close_requested: Option<ui_platform::app::CloseReason>,
     /// Latest pointer position in surface-local coordinates.
-    pointer: Option<ui_core::geom::Point>,
+    pointer: Option<ui_core::foundation::geom::Point>,
     /// The surface this state's seat events belong to.
     ///
     /// One seat delivers an event to every proxy bound on the connection, so a panel's
@@ -148,8 +164,8 @@ pub(crate) struct WindowState {
     keyboard_focus: bool,
     /// Serial from the latest pointer enter; `set_shape` is ignored without it.
     pointer_enter_serial: Option<u32>,
-    /// Last shape handed to the compositor, so a still pointer sends nothing.
-    cursor_shape: Option<ui_core::CursorShape>,
+    /// Last cursor handed to the compositor, so a still pointer sends nothing.
+    cursor_icon: Option<CursorIcon>,
     /// Input events collected since the last drain; the loop dispatches them.
     events: Vec<ui_core::Event>,
     /// Turns the wheel's two events per notch into one delta.
@@ -157,6 +173,7 @@ pub(crate) struct WindowState {
     /// False while a frame callback is outstanding: drawing another frame would
     /// be discarded by the compositor.
     frame_ready: bool,
+    frame_callback: Option<wl_callback::WlCallback>,
     /// Frame callbacks delivered since the app last asked: the rate the compositor offers.
     frame_callbacks: u32,
     /// Set when something changed and a new frame is wanted.
@@ -191,6 +208,7 @@ pub(crate) struct WindowState {
     dmabuf_rejected: u32,
     /// Composition the input method sent since the last `done`.
     ime: ImePending,
+    ime_commits: ImeCommits,
     /// The latest input serial, as the warp request must carry one of the client's own.
     warp_serial: Rc<Cell<u32>>,
     /// Whether the pointer is over this surface: a warp is only honoured with focus there.
@@ -215,7 +233,7 @@ struct SurfaceWarp {
 }
 
 impl ui_platform::cursor::PointerWarp for SurfaceWarp {
-    fn warp(&self, at: ui_core::geom::Point) -> bool {
+    fn warp(&self, at: ui_core::foundation::geom::Point) -> bool {
         let serial = self.serial.get();
         // Both are the protocol's conditions: no focus, or a serial that is not one of the
         // client's recent inputs, and the compositor ignores the request.
@@ -290,6 +308,41 @@ struct ImePending {
     delete: Option<(usize, usize)>,
 }
 
+/// Commit counts distinguish replies within a session from replies for its predecessor.
+#[derive(Default)]
+struct ImeCommits {
+    serial: u32,
+    start: u32,
+    // The outer option distinguishes disabled input from the retiring unscoped loop.
+    owner: Option<Option<ui_core::input::ime::TextSessionId>>,
+    deferred: bool,
+}
+
+impl ImeCommits {
+    fn commit(&mut self, owner: Option<Option<ui_core::input::ime::TextSessionId>>) {
+        self.serial = self.serial.wrapping_add(1);
+        if self.owner != owner {
+            self.start = self.serial;
+            self.owner = owner;
+            self.deferred = false;
+        }
+    }
+
+    fn done(&mut self, serial: u32) -> Option<Option<ui_core::input::ime::TextSessionId>> {
+        self.deferred = serial != self.serial;
+        if serial.wrapping_sub(self.start) <= self.serial.wrapping_sub(self.start) {
+            self.owner
+        } else {
+            None
+        }
+    }
+
+    fn leave(&mut self) {
+        self.owner = None;
+        self.deferred = false;
+    }
+}
+
 impl WindowState {
     /// Whether a seat event addressed `surface` is this window's to act on.
     pub(crate) fn owns(&self, surface: &wl_surface::WlSurface) -> bool {
@@ -301,16 +354,19 @@ impl WindowState {
             shm: None,
             base: None,
             configured: false,
+            popup_geometry: None,
             closed: false,
+            close_requested: None,
             pointer: None,
-            events: Vec::new(),
+            events: vec![ui_core::Event::Focused(false)],
             wheel: crate::wheel::Wheel::default(),
             surface: None,
             pointer_over: false,
             keyboard_focus: false,
             pointer_enter_serial: None,
-            cursor_shape: None,
+            cursor_icon: None,
             frame_ready: true,
+            frame_callback: None,
             frame_callbacks: 0,
             redraw_requested: true,
             silent_change: true,
@@ -337,6 +393,7 @@ impl WindowState {
             dmabuf_released: 0,
             dmabuf_rejected: 0,
             ime: ImePending::default(),
+            ime_commits: ImeCommits::default(),
             warp_serial: Rc::new(Cell::new(0)),
             warp_focus: Rc::new(Cell::new(false)),
             repeat_rate: 0,
@@ -372,12 +429,12 @@ impl WindowState {
     /// A repeat asks the same question again rather than replaying the first press, so a
     /// modifier taken down or let go mid-hold changes what the key means, as it would for a
     /// client that never sees the repeat.
-    fn press_events(&mut self, evdev: u32) -> Vec<ui_core::Event> {
+    fn press_events(&mut self, evdev: u32, repeat: bool) -> Vec<ui_core::Event> {
         let mut events = Vec::new();
         // A command modifier turns the character into a command, never text:
         // Ctrl+A must not insert an `a`.
-        let command =
-            self.input.is_held(0xffe3) || self.input.is_held(0xffe9) || self.input.is_held(0xffeb);
+        let modifiers = self.input.modifiers();
+        let command = modifiers.ctrl || modifiers.alt || modifiers.logo;
         // The key names itself; only the unmodified path also types text, which is what
         // composes a dead key with the letter after it.
         if let Some(character) = self.input.key(evdev, true) {
@@ -398,6 +455,13 @@ impl WindowState {
             });
         } else if let Some(named) = named_key(evdev) {
             events.push(ui_core::Event::KeyPressed { key: named });
+        }
+        if repeat {
+            for event in &mut events {
+                if let ui_core::Event::KeyPressed { key } = event {
+                    *event = ui_core::Event::KeyRepeated { key: *key };
+                }
+            }
         }
         events
     }
@@ -456,13 +520,15 @@ impl Dispatch<ZwpTextInputV3, ()> for WindowState {
         match event {
             // The session is the compositor's to grant: `enable` is only legal between these
             // two, and a focus change ends the old session without changing its enabled flag.
-            TextInputEvent::Enter { .. } => {
+            TextInputEvent::Enter { surface } if state.owns(&surface) => {
                 state.ime_entered = true;
                 state.ime_reenter = true;
                 state.redraw_requested = true;
                 state.silent_change = true;
             }
-            TextInputEvent::Leave { .. } => {
+            TextInputEvent::Leave { surface } if state.owns(&surface) => {
+                state.ime = ImePending::default();
+                state.ime_commits.leave();
                 state.ime_entered = false;
                 state.redraw_requested = true;
                 state.silent_change = true;
@@ -492,30 +558,37 @@ impl Dispatch<ZwpTextInputV3, ()> for WindowState {
             } => {
                 state.ime.delete = Some((before_length as usize, after_length as usize));
             }
-            TextInputEvent::Done { .. } => state.apply_ime_batch(),
+            TextInputEvent::Done { serial } => state.apply_ime_batch(serial),
             _ => {}
         }
     }
 }
 
 impl WindowState {
-    /// Turn one `done` batch into engine events, in the order the engine expects them.
-    fn apply_ime_batch(&mut self) {
-        if let Some((before, after)) = self.ime.delete.take() {
-            self.events
-                .push(ui_core::Event::DeleteSurrounding { before, after });
+    /// Preserve the native `done` transaction through dispatch.
+    fn apply_ime_batch(&mut self, serial: u32) {
+        let owner = self.ime_commits.done(serial);
+        let batch = std::mem::take(&mut self.ime);
+        if !self.ime_entered || owner.is_none() {
+            return;
         }
+        self.silent_change = true;
         // `done` resets the pending values, so a batch without a preedit means the input
         // method has none: the old one must go, or the last composed character sticks.
-        let preedit = self.ime.preedit.take().and_then(|(text, cursor)| {
+        let preedit = batch.preedit.and_then(|(text, cursor)| {
             (!text.is_empty()).then(|| ui_core::Preedit::new(text, cursor))
         });
-        self.events.push(ui_core::Event::Preedit(preedit));
-        if let Some(text) = self.ime.commit.take()
-            && !text.is_empty()
-        {
-            self.events.push(ui_core::Event::Text(text));
-        }
+        log::debug!(target: "ui_input_probe", "wayland IME done: commit={} delete={} preedit={}", batch.commit.is_some(), batch.delete.is_some(), preedit.is_some());
+        self.events.push(
+            ui_core::input::ime::TextInput::Ime(ui_core::input::ime::ImeUpdate {
+                delete: batch.delete.map(|(before, after)| {
+                    ui_core::input::ime::SurroundingDelete { before, after }
+                }),
+                commit: batch.commit,
+                preedit,
+            })
+            .event(owner.flatten()),
+        );
         self.redraw_requested = true;
     }
 }
@@ -657,13 +730,22 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WindowState {
                 }
                 state.redraw_requested = true;
             }
-            wl_keyboard::Event::Enter { serial, surface, .. } => {
+            wl_keyboard::Event::Enter {
+                serial,
+                surface,
+                keys,
+            } => {
                 // The seat names the surface that took the keyboard; another window of this
                 // client is not this one, and its keys are not ours to push.
                 if !state.owns(&surface) {
                     return;
                 }
                 state.keyboard_focus = true;
+                state.input.keyboard_enter(&keys);
+                state.events.push(ui_core::Event::Focused(true));
+                state
+                    .events
+                    .push(ui_core::Event::Modifiers(state.input.modifiers()));
                 // Focus returned, so the session the compositor dropped must be rebuilt; the
                 // text-input `enter` says the same thing and gates when it may be sent.
                 // `set_selection` is only honoured with a serial from our own input.
@@ -677,6 +759,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WindowState {
                     return;
                 }
                 state.keyboard_focus = false;
+                state.input.keyboard_leave();
+                state.events.push(ui_core::Event::Focused(false));
+                state
+                    .events
+                    .push(ui_core::Event::Modifiers(state.input.modifiers()));
                 // A key can no longer be heard as released, so it must not keep repeating.
                 state.repeating.clear();
                 state.redraw_requested = true;
@@ -705,7 +792,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WindowState {
                     wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed)
                 );
                 if pressed {
-                    let produced = state.press_events(key);
+                    let produced = state.press_events(key, false);
                     // A key that produced nothing never repeats: a modifier only changes what
                     // the keys held beside it mean, and a period of replaying nothing would
                     // take the repeat from a letter that is still down.
@@ -719,7 +806,15 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WindowState {
                     }
                     state.events.extend(produced);
                 } else {
+                    let named = if state.input.menu_key(key) {
+                        Some(ui_core::Key::Menu)
+                    } else {
+                        named_key(key)
+                    };
                     state.input.key(key, false);
+                    if let Some(key) = named {
+                        state.events.push(ui_core::Event::KeyReleased { key });
+                    }
                     state.repeating.release(key);
                 }
                 state.redraw_requested = true;
@@ -738,15 +833,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WindowState {
                 state
                     .input
                     .update_modifiers(mods_depressed, mods_latched, mods_locked, group);
-                // Shift_L / Control_L / Alt_L / Super_L keysyms.
                 state
                     .events
-                    .push(ui_core::Event::Modifiers(ui_core::Modifiers {
-                        shift: state.input.is_held(0xffe1),
-                        ctrl: state.input.is_held(0xffe3),
-                        alt: state.input.is_held(0xffe9),
-                        logo: state.input.is_held(0xffeb),
-                    }));
+                    .push(ui_core::Event::Modifiers(state.input.modifiers()));
             }
             _ => {}
         }
@@ -835,7 +924,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for WindowState {
             }
             xdg_toplevel::Event::Close => {
                 ui_platform::exit_probe::stage("toplevel-close");
-                state.closed = true
+                state.close_requested = Some(ui_platform::app::CloseReason::Platform)
             }
             _ => {}
         }
@@ -854,9 +943,15 @@ impl Dispatch<xdg_popup::XdgPopup, ()> for WindowState {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            xdg_popup::Event::Configure { width, height, .. } => {
-                // The positioner fixed the size; the configure echoes it, and says nothing
-                // when it is zero.
+            xdg_popup::Event::Configure {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                // Compositor constraints are authoritative; content reflows before paint.
+                state.popup_geometry = (width > 0 && height > 0)
+                    .then(|| ui_core::Rect::new(x as f32, y as f32, width as f32, height as f32));
                 if width > 0 && height > 0 {
                     state.width = width as u32;
                     state.height = height as u32;
@@ -922,17 +1017,66 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for WindowState {
 impl Dispatch<wl_callback::WlCallback, ()> for WindowState {
     fn event(
         state: &mut Self,
-        _: &wl_callback::WlCallback,
+        callback: &wl_callback::WlCallback,
         event: wl_callback::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_callback::Event::Done { .. } = event {
+        if let wl_callback::Event::Done { .. } = event
+            && state.frame_callback.as_ref() == Some(callback)
+        {
             // The compositor is ready for another frame.
             state.frame_ready = true;
+            state.frame_callback = None;
             state.frame_callbacks += 1;
         }
+    }
+}
+
+struct ClipboardWake;
+
+impl Dispatch<wl_callback::WlCallback, ClipboardWake> for WindowState {
+    fn event(
+        _: &mut Self,
+        _: &wl_callback::WlCallback,
+        _: wl_callback::Event,
+        _: &ClipboardWake,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+struct ClipboardRead {
+    request: ui_platform::clipboard::ClipboardRequestId,
+    surface: wl_surface::WlSurface,
+}
+
+impl Dispatch<wl_callback::WlCallback, ClipboardRead> for WindowState {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        _: wl_callback::Event,
+        read: &ClipboardRead,
+        conn: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let result = state
+            .clipboard()
+            .read_text(conn, &read.surface, read.request);
+        let result = match result {
+            Ok(true) => return,
+            Ok(false) => Ok(None),
+            Err(error) => Err(error),
+        };
+        state.seat.post(
+            &read.surface,
+            ui_core::Event::ClipboardRead {
+                request: read.request,
+                result,
+            },
+        );
     }
 }
 
@@ -961,10 +1105,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
                 state.pointer_enter_serial = Some(serial);
                 // The compositor drops our shape when the pointer leaves, so the cache must
                 // not suppress the re-assert on the way back in.
-                state.cursor_shape = None;
+                state.cursor_icon = None;
                 state.pointer_over = true;
                 state.warp_focus.set(true);
-                let p = ui_core::geom::Point::new(surface_x as f32, surface_y as f32);
+                let p = ui_core::foundation::geom::Point::new(surface_x as f32, surface_y as f32);
                 state.pointer = Some(p);
                 state.input.set_pointer(Some(p));
                 state.events.push(ui_core::Event::PointerMoved { pos: p });
@@ -977,7 +1121,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
                 state.pointer_over = false;
                 state.warp_focus.set(false);
                 state.pointer_enter_serial = None;
-                state.cursor_shape = None;
+                state.cursor_icon = None;
                 state.pointer = None;
                 // The coupled `axis` of a pending notch will never arrive now.
                 state.wheel.leave();
@@ -994,7 +1138,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
                 if !state.pointer_over {
                     return;
                 }
-                let p = ui_core::geom::Point::new(surface_x as f32, surface_y as f32);
+                let p = ui_core::foundation::geom::Point::new(surface_x as f32, surface_y as f32);
                 state.pointer = Some(p);
                 state.input.set_pointer(Some(p));
                 state.events.push(ui_core::Event::PointerMoved { pos: p });
@@ -1003,12 +1147,24 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
             wl_pointer::Event::Axis {
                 axis: wayland_client::WEnum::Value(axis),
                 value,
-                ..
+                time,
             } => {
                 // A surface-local length: a finger drag, or the restatement of a notch. Which
                 // one it is depends on the rest of the frame, so it is only recorded here.
                 state.wheel.axis(axis, value as f32);
+                state.wheel.axis_time(axis, time);
             }
+            wl_pointer::Event::AxisSource {
+                axis_source: wayland_client::WEnum::Value(source),
+            } => state.wheel.source(source),
+            wl_pointer::Event::AxisStop {
+                axis: wayland_client::WEnum::Value(axis),
+                time,
+            } => state.wheel.stop(axis, time),
+            wl_pointer::Event::AxisDiscrete {
+                axis: wayland_client::WEnum::Value(axis),
+                discrete,
+            } => state.wheel.discrete(axis, discrete),
             wl_pointer::Event::AxisValue120 {
                 axis: wayland_client::WEnum::Value(axis),
                 value120,
@@ -1023,8 +1179,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
                 // The frame is the unit the protocol groups a notch into, and the events of
                 // one may arrive in either order: scroll is settled here, once per axis.
                 if let Some(pos) = state.pointer {
-                    for delta in state.wheel.frame() {
-                        state.events.push(ui_core::Event::Scroll { pos, delta });
+                    for (delta, input) in state.wheel.frame() {
+                        state
+                            .events
+                            .push(ui_core::Event::Scroll { pos, delta, input });
                         state.redraw_requested = true;
                     }
                 } else {
@@ -1052,7 +1210,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WindowState {
                 };
                 let pos = state
                     .pointer
-                    .unwrap_or_else(|| ui_core::geom::Point::new(0.0, 0.0));
+                    .unwrap_or_else(|| ui_core::foundation::geom::Point::new(0.0, 0.0));
                 let ev = if bs == wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed) {
                     ui_core::Event::PointerPressed { pos, button: which }
                 } else {
@@ -1095,8 +1253,27 @@ fn named_key(evdev: u32) -> Option<ui_core::Key> {
     })
 }
 
+fn dispatch_window_events(
+    queue: &mut EventQueue<WindowState>,
+    state: &mut WindowState,
+    waker: Option<&std::task::Waker>,
+) -> Result<(), wayland_client::DispatchError> {
+    if let Some(waker) = waker {
+        // Other services can empty the socket after this surface's turn.
+        // Register the queue itself so their reads still wake the host.
+        match queue.poll_dispatch_pending(&mut std::task::Context::from_waker(waker), state) {
+            std::task::Poll::Ready(Err(error)) => return Err(error),
+            std::task::Poll::Pending => {}
+        }
+    } else {
+        queue.dispatch_pending(state)?;
+    }
+    Ok(())
+}
+
 /// A real XDG toplevel; `wl_shm` by default, dma-buf when asked to present one.
 pub struct WaylandWindow {
+    frame_gate: ui_platform::present::FrameGate,
     /// Kept alive: dropping the connection closes the window.
     _conn: Connection,
     /// The registry this window bound from; shared with the application's [`WaylandLink`].
@@ -1104,15 +1281,19 @@ pub struct WaylandWindow {
     /// The connection's seat; every surface of the connection borrows the same object.
     shared_seat: crate::seat::SharedSeat,
     queue: EventQueue<WindowState>,
+    event_waker: Option<std::task::Waker>,
     state: WindowState,
     qh: QueueHandle<WindowState>,
     surface: wl_surface::WlSurface,
     /// Kept to build the input region a layer surface derives from its hit index.
     compositor: wl_compositor::WlCompositor,
+    viewporter: Option<wp_viewporter::WpViewporter>,
     /// The consumer areas last published as the input region, for the dedupe.
-    input_areas: Vec<ui_core::geom::Rect>,
+    input_areas: Vec<ui_core::foundation::geom::Rect>,
     /// The region changed since the last commit; a drawing-less frame must still publish it.
     input_pending: bool,
+    copies: Vec<ui_platform::clipboard::ClipboardCopy>,
+    text_reads: Vec<ui_platform::clipboard::ClipboardRequestId>,
     /// Kept alive so the compositor keeps the toplevel mapped; `None` for a layer surface.
     _xdg: Option<xdg_surface::XdgSurface>,
     _toplevel: Option<xdg_toplevel::XdgToplevel>,
@@ -1183,6 +1364,9 @@ pub struct WaylandWindow {
     cursor: ui_platform::cursor::Cursor,
     /// Named-shape device for that pointer, when the compositor supports it.
     cursor_device: Option<shape_device::WpCursorShapeDeviceV1>,
+    /// Client-owned surface and buffer while an image cursor is current.
+    cursor_surface: Option<wl_surface::WlSurface>,
+    cursor_buffer: Option<(wl_buffer::WlBuffer, ShmBuffer)>,
     /// Keyboard device, kept alive so key events keep arriving.
     _keyboard: Option<wl_keyboard::WlKeyboard>,
     /// Text-input object; absent when the compositor has no input-method protocol.
@@ -1200,6 +1384,7 @@ impl Drop for WaylandWindow {
     /// An input method left enabled keeps the compositor's IM session alive until it
     /// notices the disconnect; destroying the surface first would strand the buffers.
     fn drop(&mut self) {
+        self.release_dialog();
         ui_platform::exit_probe::stage("window: ime");
         if let Some(ti) = self.text_input.as_ref() {
             ti.disable();
@@ -1222,6 +1407,12 @@ impl Drop for WaylandWindow {
                 cached.destroy();
             }
             self.state.dmabuf_inflight.clear();
+        }
+        if let Some((buffer, _)) = self.cursor_buffer.take() {
+            buffer.destroy();
+        }
+        if let Some(surface) = self.cursor_surface.take() {
+            surface.destroy();
         }
         ui_platform::exit_probe::stage("window: proxies");
         // The popup role goes before the surface role it belongs to, and the positioner
@@ -1325,6 +1516,8 @@ fn popup_positioner(
     adjustment.set(ConstraintAdjustment::FlipY, spec.constraint.flip_y);
     adjustment.set(ConstraintAdjustment::SlideX, spec.constraint.slide_x);
     adjustment.set(ConstraintAdjustment::SlideY, spec.constraint.slide_y);
+    adjustment.set(ConstraintAdjustment::ResizeX, spec.resize);
+    adjustment.set(ConstraintAdjustment::ResizeY, spec.resize);
     positioner.set_constraint_adjustment(adjustment);
     positioner
 }
@@ -1344,7 +1537,7 @@ pub struct PopupParent {
 struct DialogParent {
     /// The parent toplevel, which `set_parent` names and the compositor stacks above.
     toplevel: xdg_toplevel::XdgToplevel,
-    /// Whether the dialog asks the compositor to hold the parent's input.
+    /// Whether the dialog asks the compositor for modal treatment.
     modal: bool,
 }
 
@@ -1355,6 +1548,17 @@ enum Attached {
 }
 
 impl WaylandWindow {
+    /// Release compositor modality before renderer teardown can delay window destruction.
+    pub(crate) fn release_dialog(&mut self) {
+        if let Some(dialog) = self._dialog.take() {
+            dialog.unset_modal();
+            dialog.destroy();
+            if let Err(error) = self._conn.flush() {
+                log::debug!("wayland: flushing dialog release during teardown: {error}");
+            }
+        }
+    }
+
     /// Create and map a surface, waiting until the compositor configures it.
     pub fn new(spec: SurfaceSpec) -> Result<Self, WindowError> {
         Self::create(spec, None)
@@ -1373,13 +1577,15 @@ impl WaylandWindow {
         let surface = parent
             ._xdg
             .as_ref()
-            .ok_or_else(|| WindowError::Protocol("a popup needs an xdg surface to hang from".into()))?
+            .ok_or_else(|| {
+                WindowError::Protocol("a popup needs an xdg surface to hang from".into())
+            })?
             .clone();
         // A panel opened inside another one hangs off that panel, and its grab is the outer
         // one's: the outer popup is what the compositor has focused.
         let seat = parent.seat.clone();
         let link = parent.link();
-        Self::build(
+        let window = Self::build(
             spec,
             Some(&link),
             Some(Attached::Popup(PopupParent {
@@ -1388,18 +1594,22 @@ impl WaylandWindow {
                 spec: popup,
                 grab_serial,
             })),
-        )
+        )?;
+        if !popup.interactive {
+            let region = window.compositor.create_region(&window.qh, ());
+            window.surface.set_input_region(Some(&region));
+            region.destroy();
+            window.surface.commit();
+        }
+        Ok(window)
     }
 
     /// Create a dialog window belonging to `parent`, waiting until it is configured.
     ///
     /// A dialog is a toplevel with a transient parent. Where the compositor advertises
-    /// `xdg-dialog`, it is also marked as one and, when asked, as modal — but that is a
-    /// hint: the host filters the parent's input itself, as the protocol requires.
-    pub fn create_dialog(
-        parent: &WaylandWindow,
-        spec: SurfaceSpec,
-    ) -> Result<Self, WindowError> {
+    /// `xdg-dialog`, it is also marked as one and, when asked, as modal. The compositor
+    /// owns activation, focus and stacking; the host only filters delivered parent events.
+    pub fn create_dialog(parent: &WaylandWindow, spec: SurfaceSpec) -> Result<Self, WindowError> {
         let toplevel = parent._toplevel.clone().ok_or(WindowError::Protocol(
             "a dialog needs a toplevel parent; a layer surface has none".into(),
         ))?;
@@ -1686,6 +1896,7 @@ impl WaylandWindow {
             .map_err(|e| WindowError::Protocol(e.to_string()))?;
 
         let mut win = Self {
+            frame_gate: ui_platform::present::FrameGate::default(),
             color_manager,
             output,
             output_desc: None,
@@ -1696,12 +1907,16 @@ impl WaylandWindow {
             globals,
             shared_seat,
             queue,
+            event_waker: None,
             state,
             qh,
             surface,
             compositor,
+            viewporter,
             input_areas: Vec::new(),
             input_pending: false,
+            copies: Vec::new(),
+            text_reads: Vec::new(),
             layer_size_request: None,
             keyboard_follow,
             keyboard_sent: keyboard_follow
@@ -1735,6 +1950,8 @@ impl WaylandWindow {
             ime: None,
             ime_sent: None,
             cursor_device,
+            cursor_surface: None,
+            cursor_buffer: None,
             pool_fresh: false,
         };
         win.state.shm = Some(shm);
@@ -1747,7 +1964,19 @@ impl WaylandWindow {
     /// Reads the socket first: intake must not depend on the pacing wait, or a loop that
     /// never blocks (uncapped frames) sees no input at all.
     pub fn take_events(&mut self) -> Vec<ui_core::Event> {
+        if self.copies.is_empty() {
+            for request in self.text_reads.drain(..) {
+                self._conn.display().sync(
+                    &self.qh,
+                    ClipboardRead {
+                        request,
+                        surface: self.surface.clone(),
+                    },
+                );
+            }
+        }
         let _ = self.drain_events();
+        self.service_clipboard();
         self.replay_repeat();
         std::mem::take(&mut self.state.events)
     }
@@ -1760,7 +1989,7 @@ impl WaylandWindow {
         }
         let period = std::time::Duration::from_secs_f64(1.0 / f64::from(rate));
         for code in self.state.repeating.due(std::time::Instant::now(), period) {
-            let events = self.state.press_events(code);
+            let events = self.state.press_events(code, true);
             self.state.events.extend(events);
             self.state.redraw_requested = true;
         }
@@ -1775,7 +2004,7 @@ impl WaylandWindow {
     ///
     /// Answers where the pointer now is; `None` when nothing moved, which the caller reads
     /// as "keep the position you had" rather than as a failure.
-    pub fn nudge_pointer(&mut self, dx: f32, dy: f32) -> Option<ui_core::geom::Point> {
+    pub fn nudge_pointer(&mut self, dx: f32, dy: f32) -> Option<ui_core::foundation::geom::Point> {
         let bounds = (self.state.width as f32, self.state.height as f32);
         let at = self.cursor.step(self.pointer(), (dx, dy), bounds)?;
         // The compositor's motion events are the truth, but the next step in this same frame
@@ -1785,7 +2014,7 @@ impl WaylandWindow {
     }
 
     /// Pointer position, when the pointer is over the surface.
-    pub fn pointer(&self) -> Option<ui_core::geom::Point> {
+    pub fn pointer(&self) -> Option<ui_core::foundation::geom::Point> {
         // Leaving the surface must clear it, or hover sticks forever after the pointer goes.
         if self.state.pointer_over {
             self.state.pointer
@@ -1795,13 +2024,23 @@ impl WaylandWindow {
     }
 
     pub fn should_close(&self) -> bool {
+        self.state.closed || self.state.close_requested.is_some()
+    }
+
+    /// Whether the platform destroyed the surface outright, with no negotiation.
+    pub fn is_closed(&self) -> bool {
         self.state.closed
+    }
+
+    /// The pending normal close request, once.
+    pub fn take_close_request(&mut self) -> Option<ui_platform::app::CloseReason> {
+        self.state.close_requested.take()
     }
 
     /// Close the window the way the compositor's Close event does, for scripted exit tests.
     pub fn request_close(&mut self) {
         ui_platform::exit_probe::stage("requested-close");
-        self.state.closed = true;
+        self.state.close_requested = Some(ui_platform::app::CloseReason::Programmatic);
     }
 
     /// Change the smallest size the compositor may offer this window.
@@ -1862,9 +2101,22 @@ impl WaylandWindow {
         (self.state.width, self.state.height)
     }
 
+    pub(crate) fn take_popup_geometry(&mut self) -> Option<ui_core::Rect> {
+        self.state.popup_geometry.take()
+    }
+
     /// Whether another frame may be drawn right now.
     pub fn can_draw(&self) -> bool {
         self.state.frame_ready
+            && !self.state.closed
+            && self.state.width > 0
+            && self.state.height > 0
+    }
+
+    pub(crate) fn acquire_frame(&self) -> Option<ui_platform::present::FramePermit> {
+        let (width, height) = self.logical_size();
+        self.frame_gate
+            .acquire(self.can_draw() && !self.should_close() && width > 0 && height > 0)
     }
 
     /// Frame callbacks since the last call: the rate the compositor is actually offering.
@@ -1928,13 +2180,13 @@ impl WaylandWindow {
             return None;
         }
         let min_nits = min_units as f32 / 10_000.0;
-        let description = ui_core::colour::OutputDescription {
-            color_space: ui_core::colour::ColorSpace::Bt2020,
-            transfer: ui_core::colour::TransferFunction::Pq,
+        let description = ui_core::foundation::colour::OutputDescription {
+            color_space: ui_core::foundation::colour::ColorSpace::Bt2020,
+            transfer: ui_core::foundation::colour::TransferFunction::Pq,
             max_luminance: max_nits as f32,
             min_luminance: min_nits,
         };
-        let format = ui_core::colour::BufferFormat::choose(&description);
+        let format = ui_core::foundation::colour::BufferFormat::choose(&description);
         // Declaring HDR with a buffer the compositor cannot import would fail at commit.
         if !self.dmabuf_formats().has_format(format.drm_fourcc()) {
             trace(format_args!(
@@ -2054,16 +2306,20 @@ impl WaylandWindow {
         let target = self
             .state
             .preferred_chromaticities
-            .unwrap_or(ui_core::colour::Chromaticities::BT2020);
+            .unwrap_or(ui_core::foundation::colour::Chromaticities::BT2020);
         // Measured: with Bradford the HDR and SDR paths match to 1/255 in one channel,
         // so this compositor does not adapt white points itself. Kept switchable as a
         // control variable for other compositors.
-        let mode = if std::env::var("CRABSNAP_NO_WHITE_ADAPT").is_ok() {
-            ui_core::colour::WhiteAdaptation::None
+        let mode = if std::env::var("UI_NO_WHITE_ADAPT").is_ok() {
+            ui_core::foundation::colour::WhiteAdaptation::None
         } else {
-            ui_core::colour::WhiteAdaptation::Bradford
+            ui_core::foundation::colour::WhiteAdaptation::Bradford
         };
-        ui_core::colour::gamut_matrix_adapted(ui_core::colour::Chromaticities::SRGB, target, mode)
+        ui_core::foundation::colour::gamut_matrix_adapted(
+            ui_core::foundation::colour::Chromaticities::SRGB,
+            target,
+            mode,
+        )
     }
 
     /// Whether colour management was available at all.
@@ -2106,13 +2362,14 @@ impl WaylandWindow {
         while !self.state.frame_ready {
             // A closing toplevel gets no more callbacks: waiting for one would hold the
             // close for the whole deadline, which is exactly what a slow exit looked like.
-            if self.state.closed {
+            if self.state.closed
+                || self.state.close_requested.is_some()
+                || !self.state.events.is_empty()
+            {
                 return;
             }
             let now = std::time::Instant::now();
             if now >= deadline {
-                // A compositor that never answers must not deadlock the app.
-                self.state.frame_ready = true;
                 break;
             }
             // Poll, never `blocking_dispatch`: that one sits in `read` until *some* event
@@ -2133,6 +2390,10 @@ impl WaylandWindow {
         self.drain_events()
     }
 
+    pub(crate) fn set_event_wake(&mut self, wake: Option<Arc<std::os::fd::OwnedFd>>) {
+        self.event_waker = wake.map(|wake| std::task::Waker::from(Arc::new(EventQueueWake(wake))));
+    }
+
     /// Read what the socket already holds, then dispatch it; never block.
     fn drain_events(&mut self) -> Result<(), WindowError> {
         let protocol = |e: String| WindowError::Protocol(e);
@@ -2148,9 +2409,8 @@ impl WaylandWindow {
                 Err(e) => return Err(protocol(e.to_string())),
             }
         }
-        self.queue
-            .dispatch_pending(&mut self.state)
-            .map_err(|e| protocol(e.to_string()))?;
+        dispatch_window_events(&mut self.queue, &mut self.state, self.event_waker.as_ref())
+            .map_err(|error| protocol(error.to_string()))?;
         self.queue.flush().map_err(|e| protocol(e.to_string()))
     }
 
@@ -2173,18 +2433,15 @@ impl WaylandWindow {
 
     /// Move the popup to what `spec` asks for, or say why it must be made again.
     ///
-    /// A positioner fixes a popup's size when it first maps, so a size change cannot be
-    /// expressed here: the caller closes this surface and opens another at the new request.
+    /// Resize-enabled popups accept updated dimensions through a new positioner.
+    /// Fixed-size popups reopen when their authored size changes.
     pub fn reposition_popup(&mut self, spec: PopupSpec) -> Result<(), String> {
-        let popup = self
-            .popup
-            .clone()
-            .ok_or("this surface is not a popup")?;
+        let popup = self.popup.clone().ok_or("this surface is not a popup")?;
         let size = (
             spec.rect.size.w.round().max(1.0) as u32,
             spec.rect.size.h.round().max(1.0) as u32,
         );
-        if (self.state.width, self.state.height) != size {
+        if (self.state.width, self.state.height) != size && !spec.resize {
             return Err("the panel changed size, so its surface must be made again".into());
         }
         // Repositioning arrived in protocol version 3; before that a mapped popup is fixed.
@@ -2238,22 +2495,121 @@ impl WaylandWindow {
         self.surface.commit();
     }
 
-    /// Apply the shape the frame resolved. Returns whether anything was sent.
+    /// Apply the cursor the frame resolved. Returns whether anything was sent.
     ///
     /// Flushed immediately: a still pointer produces no further events to carry the
     /// request, so waiting for the next dispatch would leave the shape one step late.
-    pub fn set_cursor(&mut self, shape: CursorShape) -> bool {
-        let Some(device) = self.cursor_device.as_ref() else {
-            return false;
-        };
+    pub fn set_cursor(&mut self, cursor: CursorIcon) -> bool {
         let Some(serial) = self.state.pointer_enter_serial else {
             return false;
         };
-        if self.state.cursor_shape == Some(shape) {
+        if self.state.cursor_icon.as_ref() == Some(&cursor) {
             return false;
         }
-        device.set_shape(serial, crate::cursor_shape::protocol_shape(shape));
-        self.state.cursor_shape = Some(shape);
+        let pointer = self._pointer.as_ref();
+        if matches!(cursor, CursorIcon::Hidden | CursorIcon::Custom(_)) && pointer.is_none() {
+            return false;
+        }
+        match &cursor {
+            CursorIcon::Shape(shape) => {
+                let Some(device) = self.cursor_device.as_ref() else {
+                    return false;
+                };
+                device.set_shape(serial, crate::cursor_shape::protocol_shape(*shape));
+                if let (Some(surface), Some((buffer, _))) =
+                    (self.cursor_surface.take(), self.cursor_buffer.take())
+                {
+                    buffer.destroy();
+                    surface.destroy();
+                }
+            }
+            CursorIcon::Hidden => {
+                let Some(pointer) = pointer else {
+                    return false;
+                };
+                pointer.set_cursor(serial, None, 0, 0);
+                if let (Some(surface), Some((buffer, _))) =
+                    (self.cursor_surface.take(), self.cursor_buffer.take())
+                {
+                    buffer.destroy();
+                    surface.destroy();
+                }
+            }
+            CursorIcon::Custom(image) => {
+                let Some(pointer) = pointer else {
+                    return false;
+                };
+                if image.width == 0
+                    || image.height == 0
+                    || image.hotspot_x >= image.width
+                    || image.hotspot_y >= image.height
+                    || !image.scale.is_finite()
+                    || image.scale <= 0.0
+                    || image.width > i32::MAX as u32
+                    || image.height > i32::MAX as u32
+                {
+                    return false;
+                }
+                let expected = image
+                    .width
+                    .checked_mul(image.height)
+                    .and_then(|pixels| pixels.checked_mul(4))
+                    .map(usize::try_from)
+                    .transpose()
+                    .ok()
+                    .flatten();
+                if expected != Some(image.rgba.len()) {
+                    return false;
+                }
+                let shm = self.state.shm.as_ref();
+                let Some(shm) = shm else {
+                    return false;
+                };
+                let Some(mut buffer) = ShmBuffer::new(shm, &self.qh, image.width, image.height)
+                else {
+                    return false;
+                };
+                for (source, pixel) in image
+                    .rgba
+                    .chunks_exact(4)
+                    .zip(buffer.bytes_mut().chunks_exact_mut(4))
+                {
+                    let alpha = u32::from(source[3]);
+                    pixel[0] = (u32::from(source[2]) * alpha / 255) as u8;
+                    pixel[1] = (u32::from(source[1]) * alpha / 255) as u8;
+                    pixel[2] = (u32::from(source[0]) * alpha / 255) as u8;
+                    pixel[3] = source[3];
+                }
+                let wl_buffer = buffer.pool.create_buffer(
+                    0,
+                    image.width as i32,
+                    image.height as i32,
+                    buffer.stride as i32,
+                    ShmBuffer::format(),
+                    &self.qh,
+                    (),
+                );
+                let surface = self.compositor.create_surface(&self.qh, ());
+                surface.attach(Some(&wl_buffer), 0, 0);
+                surface.damage_buffer(0, 0, image.width as i32, image.height as i32);
+                surface.commit();
+                pointer.set_cursor(
+                    serial,
+                    Some(&surface),
+                    image.hotspot_x as i32,
+                    image.hotspot_y as i32,
+                );
+                if let (Some(old_surface), Some((old_buffer, _))) = (
+                    self.cursor_surface.replace(surface),
+                    self.cursor_buffer.replace((wl_buffer, buffer)),
+                ) {
+                    old_buffer.destroy();
+                    old_surface.destroy();
+                }
+            }
+            _ => return false,
+        }
+        self.state.cursor_icon = Some(cursor);
         let _ = self._conn.flush();
         true
     }
@@ -2270,7 +2626,16 @@ impl WaylandWindow {
     /// Outside a session nothing is owed: there is no surface to send it for.
     pub fn ime_pending(&self) -> bool {
         self.state.ime_entered
-            && (self.state.ime_reenter || self.ime.as_ref() != self.ime_sent.as_ref())
+            && (self.state.ime_reenter
+                || (self.ime.as_ref() != self.ime_sent.as_ref()
+                    && (!self.state.ime_commits.deferred
+                        || self.ime.as_ref().zip(self.ime_sent.as_ref()).is_none_or(
+                            |(state, sent)| {
+                                state.session != sent.session
+                                    || state.reset_generation != sent.reset_generation
+                                    || state.enabled != sent.enabled
+                            },
+                        ))))
     }
 
     /// Send the IME state, if it changed, in the same batch as the surface commit.
@@ -2295,6 +2660,7 @@ impl WaylandWindow {
             {
                 ti.disable();
                 ti.commit();
+                self.state.ime_commits.commit(None);
             }
             self.ime_sent = None;
         }
@@ -2304,7 +2670,30 @@ impl WaylandWindow {
         let Some(ti) = self.text_input.as_ref() else {
             return;
         };
-        let was_enabled = self.ime_sent.as_ref().is_some_and(|s| s.enabled);
+        if self.state.ime_commits.deferred
+            && self.ime_sent.as_ref().is_some_and(|sent| {
+                sent.session == state.session
+                    && sent.reset_generation == state.reset_generation
+                    && sent.enabled == state.enabled
+            })
+        {
+            return;
+        }
+        let mut was_enabled = self.ime_sent.as_ref().is_some_and(|s| s.enabled);
+        if was_enabled
+            && self.ime_sent.as_ref().is_some_and(|sent| {
+                sent.reset_generation != state.reset_generation
+                    || sent.session != state.session
+                    || (sent.hidden, sent.sensitive, sent.purpose)
+                        != (state.hidden, state.sensitive, state.purpose)
+            })
+        {
+            ti.disable();
+            ti.commit();
+            self.state.ime_commits.commit(None);
+            was_enabled = false;
+            self.state.ime = Default::default();
+        }
         if state.enabled {
             // Rule 1: never enable without a caret rectangle from this very frame.
             let Some(rect) = state.cursor else {
@@ -2315,6 +2704,7 @@ impl WaylandWindow {
                 // and the state below follows in a second commit.
                 ti.enable();
                 ti.commit();
+                self.state.ime_commits.commit(Some(state.session));
             }
             // Surrounding text and content type only when they changed (or on enable):
             // resending the surrounding text on every preedit character makes the input
@@ -2324,15 +2714,25 @@ impl WaylandWindow {
             if !was_enabled || changed {
                 // A secret buffer sends none, and an empty statement clears whatever the
                 // previous input left registered with the method.
-                let (text, caret, anchor) = state.surrounding.clone().unwrap_or_default();
+                let (text, caret, anchor) =
+                    if state.hidden || state.sensitive || state.purpose.sensitive() {
+                        Default::default()
+                    } else {
+                        state.surrounding.clone().unwrap_or_default()
+                    };
                 ti.set_surrounding_text(text, caret as i32, anchor as i32);
+                ti.set_text_change_cause(if !was_enabled {
+                    zwp_text_input_v3::ChangeCause::Other
+                } else {
+                    zwp_text_input_v3::ChangeCause::InputMethod
+                });
             }
-            let content_changed = self
-                .ime_sent
-                .as_ref()
-                .is_none_or(|p| (p.hidden, p.purpose) != (state.hidden, state.purpose));
+            let content_changed = self.ime_sent.as_ref().is_none_or(|p| {
+                (p.hidden, p.sensitive, p.purpose) != (state.hidden, state.sensitive, state.purpose)
+            });
             if !was_enabled || content_changed {
-                let (hint, purpose) = content_type(state.hidden, state.purpose);
+                let (hint, purpose) =
+                    input_content_type(state.hidden, state.sensitive, state.purpose);
                 ti.set_content_type(hint, purpose);
             }
             ti.set_cursor_rectangle(
@@ -2346,14 +2746,20 @@ impl WaylandWindow {
         }
         // A disable needs its commit too; without one the compositor keeps the old state.
         ti.commit();
+        self.state
+            .ime_commits
+            .commit(state.enabled.then_some(state.session));
         // One copy, and only on the frame that actually sends something.
         self.ime_sent = self.ime.clone();
     }
 
     /// Offer `content` as the seat's selection. Returns whether the compositor took it.
-    pub fn write_clipboard(&mut self, content: ui_core::clipboard::ClipboardContent) -> bool {
+    pub fn write_clipboard(
+        &mut self,
+        content: ui_core::input::clipboard::ClipboardContent,
+    ) -> bool {
         use crate::clipboard::Contents;
-        use ui_core::clipboard::ClipboardContent;
+        use ui_core::input::clipboard::ClipboardContent;
         let contents = match content {
             ClipboardContent::Text(text) => Contents::Text(text),
             ClipboardContent::Bytes { mime, data } => Contents::Bytes { mime, data },
@@ -2378,7 +2784,7 @@ impl WaylandWindow {
     ///
     /// The engine has already told the source its drag began. How it ended arrives as
     /// `Event::Dnd(DndEvent::Finished)` once the compositor reports it.
-    pub fn begin_drag(&mut self, drag: ui_platform::view::NativeDrag) -> bool {
+    pub fn begin_drag(&mut self, drag: ui_platform::session::NativeDrag) -> bool {
         let Some((manager, device)) = self.state.clipboard().device() else {
             return false;
         };
@@ -2391,6 +2797,7 @@ impl WaylandWindow {
             &device,
             &self.surface,
             &self.compositor,
+            self.viewporter.as_ref(),
             shm.as_ref(),
             drag.image.as_ref(),
             serial,
@@ -2402,6 +2809,10 @@ impl WaylandWindow {
     /// The serial a `set_selection` needs: the latest input event this window saw.
     pub fn input_serial(&self) -> u32 {
         self.state.clipboard().serial()
+    }
+
+    pub(crate) fn take_copies(&mut self) -> Vec<ui_platform::clipboard::ClipboardCopy> {
+        std::mem::take(&mut self.copies)
     }
 
     /// Ask the seat's selection for its text; it arrives as `Event::Paste`.
@@ -2418,6 +2829,9 @@ impl WaylandWindow {
 
     /// When a clipboard or drag transfer in flight must be serviced again.
     pub fn paste_deadline(&self) -> Option<std::time::Instant> {
+        if !self.text_reads.is_empty() {
+            return Some(std::time::Instant::now());
+        }
         let clipboard = self.state.clipboard().timeout();
         let dnd = self.state.drag().timeout();
         clipboard
@@ -2430,6 +2844,10 @@ impl WaylandWindow {
     /// Move clipboard and drag pipes forward, handing each finished event to the window
     /// whose surface it names; this one is not necessarily that window.
     fn service_clipboard(&mut self) {
+        let completed = self.state.clipboard().service_text();
+        for (surface, event) in completed {
+            self.state.seat.post(&surface, event);
+        }
         // Bound first: a `RefMut` living through the `if let` body would deadlock the
         // seat's own borrow when the finished event is posted.
         let paste = self.state.clipboard().service();
@@ -2613,8 +3031,12 @@ impl WaylandWindow {
         // Logical rects scale into buffer pixels; a partial frame must still report some
         // damage or the compositor keeps the old pixels there.
         let s = self.scale();
-        let full =
-            ui_core::geom::Rect::new(0.0, 0.0, image.width as f32 / s, image.height as f32 / s);
+        let full = ui_core::foundation::geom::Rect::new(
+            0.0,
+            0.0,
+            image.width as f32 / s,
+            image.height as f32 / s,
+        );
         let mut reported = false;
         for r in damage.rects(full).iter() {
             let x = (r.origin.x * s).floor() as i32;
@@ -2643,7 +3065,7 @@ impl WaylandWindow {
             let rp = release_point;
             surface.set_release_point(release_tl, (rp >> 32) as u32, rp as u32);
         }
-        self.surface.frame(&self.qh, ());
+        self.state.frame_callback = Some(self.surface.frame(&self.qh, ()));
         self.state.frame_ready = false;
         self.state.redraw_requested = false;
         // Same batch as the surface commit: v1 places the candidate window at the
@@ -2657,19 +3079,25 @@ impl WaylandWindow {
         Ok(())
     }
 
-    /// Publish the frame's consumer areas as this surface's input region.
+    /// Publish the frame's consumer areas for a layer surface.
     ///
-    /// Only a layer surface has one to publish: a toplevel's shape belongs to the window
-    /// manager, and the protocol default (the whole surface) is what it already has. The
-    /// region is pending surface state, so a frame that draws carries it; a frame that draws
-    /// nothing reports [`input_pending`](Self::input_pending) instead and the engine
-    /// presents one anyway.
-    pub fn set_input_areas(&mut self, areas: &[ui_core::geom::Rect]) {
-        if self.layer.is_none() || areas == self.input_areas.as_slice() {
+    /// Ordinary windows leave the region at the protocol default, the whole surface.
+    pub fn set_input_areas(&mut self, areas: &[ui_core::foundation::geom::Rect]) {
+        if areas == self.input_areas.as_slice() {
+            return;
+        }
+        self.input_areas = areas.to_vec();
+        self.publish_input_region();
+    }
+
+    fn publish_input_region(&mut self) {
+        if self.layer.is_none() {
+            self.surface.set_input_region(None);
+            self.input_pending = true;
             return;
         }
         let region = self.compositor.create_region(&self.qh, ());
-        for area in areas {
+        for area in &self.input_areas {
             let x = area.origin.x.floor() as i32;
             let y = area.origin.y.floor() as i32;
             let width = area.size.w.ceil() as i32;
@@ -2681,7 +3109,6 @@ impl WaylandWindow {
         self.surface.set_input_region(Some(&region));
         // Copy semantics: the compositor keeps the rectangles, so the object can go now.
         region.destroy();
-        self.input_areas = areas.to_vec();
         self.input_pending = true;
     }
 
@@ -2752,7 +3179,7 @@ impl WaylandWindow {
         let _ = damage;
         self.surface.attach(Some(&shm_buffer), 0, 0);
         // One callback per commit: no second frame is drawn until this fires.
-        self.surface.frame(&self.qh, ());
+        self.state.frame_callback = Some(self.surface.frame(&self.qh, ()));
         self.state.frame_ready = false;
         self.state.redraw_requested = false;
         // Same batch as the surface commit; see `apply_ime`.
@@ -2786,6 +3213,9 @@ impl WaylandWindow {
 }
 
 impl PresentTarget for WaylandWindow {
+    fn acquire_frame(&mut self) -> Option<ui_platform::present::FramePermit> {
+        WaylandWindow::acquire_frame(self)
+    }
     fn kind(&self) -> SurfaceKind {
         if self.layer.is_some() {
             SurfaceKind::LayerSurface
@@ -2807,10 +3237,14 @@ impl PresentTarget for WaylandWindow {
     }
 
     fn set_cursor(&mut self, shape: CursorShape) {
-        Self::set_cursor(self, shape);
+        Self::set_cursor(self, CursorIcon::Shape(shape));
     }
 
-    fn set_input_region(&mut self, areas: &[ui_core::geom::Rect]) {
+    fn set_cursor_icon(&mut self, cursor: CursorIcon) {
+        Self::set_cursor(self, cursor);
+    }
+
+    fn set_input_region(&mut self, areas: &[ui_core::foundation::geom::Rect]) {
         Self::set_input_areas(self, areas);
     }
 
@@ -2820,6 +3254,10 @@ impl PresentTarget for WaylandWindow {
 
     fn set_ime(&mut self, state: ui_platform::present::ImeState) {
         Self::set_ime(self, state);
+    }
+
+    fn commit_pending(&self) -> bool {
+        self.ime_pending() || self.input_pending()
     }
 }
 
@@ -2835,7 +3273,7 @@ impl ui_platform::driver::FrameHost for WaylandWindow {
     fn scale(&self) -> f32 {
         WaylandWindow::scale(self)
     }
-    fn pointer(&self) -> Option<ui_core::geom::Point> {
+    fn pointer(&self) -> Option<ui_core::foundation::geom::Point> {
         WaylandWindow::pointer(self)
     }
     fn can_draw(&self) -> bool {
@@ -2856,43 +3294,181 @@ impl ui_platform::driver::FrameHost for WaylandWindow {
     fn take_silent_change(&mut self) -> bool {
         WaylandWindow::take_silent_change(self)
     }
+    fn set_cursor(&mut self, shape: CursorShape) {
+        WaylandWindow::set_cursor(self, CursorIcon::Shape(shape));
+    }
+    fn set_cursor_icon(&mut self, cursor: CursorIcon) {
+        WaylandWindow::set_cursor(self, cursor);
+    }
+    fn set_ime(&mut self, state: ui_platform::present::ImeState) {
+        WaylandWindow::set_ime(self, state);
+        self.apply_ime();
+        if let Err(error) = self.queue.flush() {
+            log::warn!("wayland: input-method output could not be flushed: {error}");
+        }
+    }
+    fn clipboard(&mut self, command: ui_platform::clipboard::ClipboardCommand) {
+        use ui_platform::clipboard::{ClipboardCommand, ClipboardCopy, ClipboardKind};
+        match command {
+            ClipboardCommand::Copy { content, kind } => self.copies.push(ClipboardCopy {
+                content,
+                kind,
+                serial: self.input_serial(),
+            }),
+            ClipboardCommand::RequestPaste {
+                kind: ClipboardKind::Selection,
+            } => {
+                self.request_paste();
+            }
+            ClipboardCommand::RequestPaste {
+                kind: ClipboardKind::Primary,
+            } => {
+                log::warn!("wayland: primary selection paste is unavailable");
+            }
+            ClipboardCommand::ReadText { request } => {
+                self.text_reads.push(request);
+                self._conn.display().sync(&self.qh, ClipboardWake);
+                if let Err(error) = self.queue.flush() {
+                    log::warn!("wayland: clipboard read wake failed: {error}");
+                }
+            }
+        }
+    }
+    fn nudge_pointer(&mut self, dx: f32, dy: f32) -> bool {
+        WaylandWindow::nudge_pointer(self, dx, dy).is_some()
+    }
+    fn request_close(&mut self) {
+        WaylandWindow::request_close(self);
+    }
 }
 
-/// The protocol's content type for one input: a secret buffer is a password whatever
-/// purpose it named, and every other purpose goes through as itself.
-fn content_type(
+fn input_content_type(
     hidden: bool,
-    purpose: ui_core::ime::ContentPurpose,
+    sensitive: bool,
+    purpose: ui_core::input::ime::ContentPurpose,
 ) -> (
     zwp_text_input_v3::ContentHint,
     zwp_text_input_v3::ContentPurpose,
 ) {
+    use ui_core::input::ime::ContentPurpose as Intent;
+    use zwp_text_input_v3::{ContentHint, ContentPurpose as Purpose};
+    let sensitive = sensitive || hidden || purpose.sensitive();
+    let mut hints = ContentHint::None;
     if hidden {
-        return (
-            zwp_text_input_v3::ContentHint::HiddenText
-                | zwp_text_input_v3::ContentHint::SensitiveData,
-            zwp_text_input_v3::ContentPurpose::Password,
-        );
+        hints |= ContentHint::HiddenText;
     }
-    match purpose {
-        ui_core::ime::ContentPurpose::Normal => (
-            zwp_text_input_v3::ContentHint::None,
-            zwp_text_input_v3::ContentPurpose::Normal,
-        ),
-        ui_core::ime::ContentPurpose::Number => (
-            zwp_text_input_v3::ContentHint::None,
-            zwp_text_input_v3::ContentPurpose::Number,
-        ),
-        ui_core::ime::ContentPurpose::Time => (
-            zwp_text_input_v3::ContentHint::None,
-            zwp_text_input_v3::ContentPurpose::Time,
-        ),
+    if sensitive {
+        hints |= ContentHint::SensitiveData;
     }
+    let purpose = match purpose {
+        Intent::Password => Purpose::Password,
+        Intent::Pin => Purpose::Pin,
+        _ if hidden => Purpose::Password,
+        Intent::Normal | Intent::Search => Purpose::Normal,
+        Intent::Alpha => Purpose::Alpha,
+        Intent::Digits => Purpose::Digits,
+        Intent::Number => Purpose::Number,
+        Intent::Phone => Purpose::Phone,
+        Intent::Url => Purpose::Url,
+        Intent::Email => Purpose::Email,
+        Intent::Name => Purpose::Name,
+        Intent::Date => Purpose::Date,
+        Intent::Time => Purpose::Time,
+        Intent::DateTime => Purpose::Datetime,
+        Intent::Terminal => Purpose::Terminal,
+    };
+    (hints, purpose)
 }
 
 #[cfg(test)]
 mod tests {
     use super::device_size;
+
+    #[test]
+    fn ime_serials_keep_queued_input_in_its_original_session() {
+        use super::ImeCommits;
+        use ui_core::input::ime::TextSessionId;
+
+        let first = TextSessionId::new();
+        let second = TextSessionId::new();
+        let mut commits = ImeCommits::default();
+        commits.commit(Some(Some(first)));
+        commits.commit(Some(Some(first)));
+        assert_eq!(commits.done(1), Some(Some(first)));
+        assert!(
+            commits.deferred,
+            "same-session old replies defer outgoing state"
+        );
+        assert_eq!(commits.done(2), Some(Some(first)));
+        assert!(!commits.deferred);
+        commits.commit(None);
+        commits.commit(Some(Some(second)));
+        assert_eq!(
+            commits.done(2),
+            None,
+            "an old session cannot become the new owner"
+        );
+        assert_eq!(commits.done(3), None, "a disabled commit has no text owner");
+        assert_eq!(commits.done(4), Some(Some(second)));
+        commits.leave();
+        assert_eq!(
+            commits.done(4),
+            None,
+            "leave invalidates buffered transactions"
+        );
+        commits.serial = u32::MAX - 1;
+        commits.commit(Some(Some(first)));
+        commits.commit(Some(Some(first)));
+        assert_eq!(commits.done(u32::MAX), Some(Some(first)));
+        assert_eq!(commits.done(0), Some(Some(first)));
+        assert_eq!(commits.done(u32::MAX - 1), None);
+    }
+
+    #[test]
+    fn a_callback_read_after_the_surface_turn_wakes_the_host() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use std::task::Waker;
+        use wayland_client::{Connection, Proxy};
+
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let mut queue = connection.new_event_queue::<super::WindowState>();
+        let mut state = super::WindowState::new(80, 40, crate::seat::SharedSeat::default());
+        let callback = connection.display().sync(&queue.handle(), ());
+        let callback_id = callback.id().protocol_id();
+        state.frame_callback = Some(callback);
+        state.frame_ready = false;
+        let wake =
+            Arc::new(rustix::event::eventfd(0, rustix::event::EventfdFlags::NONBLOCK).unwrap());
+        let waker = Waker::from(Arc::new(super::EventQueueWake(Arc::clone(&wake))));
+        super::dispatch_window_events(&mut queue, &mut state, Some(&waker)).unwrap();
+
+        // A different queue reads the callback after this surface has been stepped.
+        for word in [callback_id, 12_u32 << 16, 0] {
+            server.write_all(&word.to_ne_bytes()).unwrap();
+        }
+        connection.prepare_read().unwrap().read().unwrap();
+        assert!(
+            !state.frame_ready,
+            "reading does not dispatch the surface queue"
+        );
+        let mut counter = [0; 8];
+        assert_eq!(
+            rustix::io::read(&*wake, &mut counter),
+            Ok(8),
+            "a queued callback must interrupt the host wait without more socket input"
+        );
+        assert_eq!(u64::from_ne_bytes(counter), 1);
+        super::dispatch_window_events(&mut queue, &mut state, Some(&waker)).unwrap();
+        assert!(state.frame_ready);
+        assert_eq!(state.frame_callbacks, 1);
+        assert_eq!(
+            rustix::io::read(&*wake, &mut counter),
+            Err(rustix::io::Errno::AGAIN)
+        );
+    }
 
     #[test]
     fn device_size_rounds_fractional_scale_instead_of_truncating() {
@@ -2953,26 +3529,37 @@ mod tests {
 
     #[test]
     fn a_time_input_tells_the_method_it_takes_a_time() {
-        use super::content_type;
+        use super::input_content_type;
         use super::zwp_text_input_v3::ContentHint;
         use super::zwp_text_input_v3::ContentPurpose as ProtocolPurpose;
-        use ui_core::ime::ContentPurpose;
+        use ui_core::input::ime::ContentPurpose;
 
         assert_eq!(
-            content_type(false, ContentPurpose::Time),
+            input_content_type(false, false, ContentPurpose::Time),
             (ContentHint::None, ProtocolPurpose::Time)
         );
         // A secret buffer outranks whatever purpose it named.
         assert_eq!(
-            content_type(true, ContentPurpose::Time),
+            input_content_type(true, true, ContentPurpose::Time),
             (
                 ContentHint::HiddenText | ContentHint::SensitiveData,
                 ProtocolPurpose::Password
             )
         );
         assert_eq!(
-            content_type(false, ContentPurpose::Normal),
+            input_content_type(false, false, ContentPurpose::Normal),
             (ContentHint::None, ProtocolPurpose::Normal)
+        );
+        assert_eq!(
+            input_content_type(false, true, ContentPurpose::Password),
+            (ContentHint::SensitiveData, ProtocolPurpose::Password)
+        );
+        assert_eq!(
+            input_content_type(true, true, ContentPurpose::Pin),
+            (
+                ContentHint::HiddenText | ContentHint::SensitiveData,
+                ProtocolPurpose::Pin
+            )
         );
     }
 }

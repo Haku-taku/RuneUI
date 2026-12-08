@@ -23,11 +23,11 @@ fn windows_main() -> Result<(), String> {
     use std::io::Write;
     use std::time::{Duration, Instant};
 
-    use ui_core::colour::{
+    use ui_core::foundation::colour::{
         Chromaticities, OutputEncoding, SCRGB_WHITE_NITS, TransferFunction, WhiteAdaptation,
         encode_for_pq_output, gamut_matrix_adapted,
     };
-    use ui_core::geom::{Color, Corners};
+    use ui_core::foundation::geom::{Color, Corners};
     use ui_core::{Id, NodeData, NodeKind, SizeClass};
     use ui_platform::view::{App, AppLoop};
     use ui_platform::window::{ColourPolicy, SurfaceSpec};
@@ -53,6 +53,8 @@ fn windows_main() -> Result<(), String> {
             data: NodeData::Text {
                 ink: colour,
                 block: std::sync::Arc::new(ui_core::TextBlock {
+                    overflow_wrap: Default::default(),
+                    base_style: None,
                     runs: vec![ui_core::TextRun::new(value, ui_core::TextStyle::new(size))],
                     align: ui_core::TextAlign::Start,
                     max_lines: None,
@@ -77,9 +79,9 @@ fn windows_main() -> Result<(), String> {
                 grow_x: ui_core::Grow::No,
                 grow_y: ui_core::Grow::No,
             },
-            ink_margin: ui_core::geom::Insets::ZERO,
+            ink_margin: ui_core::foundation::geom::Insets::ZERO,
             box_model: Default::default(),
-            offset: ui_core::geom::Point::new(0.0, 0.0),
+            offset: ui_core::foundation::geom::Point::new(0.0, 0.0),
             paint: ui_core::tree::PaintDecl::NONE,
             transitions: ui_core::tree::PaintTransitions::NONE,
             cursor: None,
@@ -120,7 +122,7 @@ fn windows_main() -> Result<(), String> {
                             .child(swatch("green", GREEN))
                             .child(swatch("blue", BLUE)),
                     ))
-                    .child(text("title", "crabsnap on Win32 / D3D11", 22.0, INK))
+                    .child(text("title", "ui on Win32 / D3D11", 22.0, INK))
                     .child(Box::new(
                         Container::new(Id::str("bar"), NodeKind::Row)
                             .size(SizeClass::fixed(24.0 + phase * (width - 48.0), 20.0))
@@ -261,18 +263,14 @@ fn windows_main() -> Result<(), String> {
         Ok(())
     }
 
-    let spec = SurfaceSpec::window(
-        "crabsnap-win32-scene",
-        "crabsnap — Win32 / D3D11",
-        (960, 640),
-    )
-    // The probe reports which chain it got, so it must be allowed to reach the HDR one; an
-    // SDR run asks for the other branch explicitly.
-    .with_colour(if std::env::var("WINDOW_SDR").is_ok() {
-        ColourPolicy::Sdr
-    } else {
-        ColourPolicy::Auto
-    });
+    let spec = SurfaceSpec::window("ui-win32-scene", "ui — Win32 / D3D11", (960, 640))
+        // The probe reports which chain it got, so it must be allowed to reach the HDR one; an
+        // SDR run asks for the other branch explicitly.
+        .with_colour(if std::env::var("WINDOW_SDR").is_ok() {
+            ColourPolicy::Sdr
+        } else {
+            ColourPolicy::Auto
+        });
     let mut window = Win32Window::new(spec).map_err(|error| error.to_string())?;
     let mut presenter = Win32Presenter::new(&window).map_err(|error| error.to_string())?;
     let target = Target::of(&presenter);

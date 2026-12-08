@@ -29,7 +29,7 @@ use windows::core::{Interface, implement};
 #[cfg(windows)]
 fn windows_main() -> Result<(), String> {
     use ui_core::Event;
-    use ui_core::geom::Rect;
+    use ui_core::foundation::geom::Rect;
     use ui_platform::present::ImeState;
     use ui_platform::window::SurfaceSpec;
     use ui_platform_win32::Win32Window;
@@ -49,8 +49,8 @@ fn windows_main() -> Result<(), String> {
     let mut ok = true;
 
     let mut window = Win32Window::new(SurfaceSpec::window(
-        "crabsnap-win32-tsf",
-        "crabsnap — tsf probe",
+        "ui-win32-tsf",
+        "ui — tsf probe",
         (480, 320),
     ))
     .map_err(|error| error.to_string())?;
@@ -160,12 +160,16 @@ fn windows_main() -> Result<(), String> {
     events.extend(drain(&mut window, 1_500));
     let preedits = events
         .iter()
-        .filter(|event| matches!(event, Event::Preedit(Some(_))))
+        .filter(|event| matches!(event, Event::TextInput { input: ui_core::input::ime::TextInput::Ime(update), .. } if update.preedit.is_some()))
         .count();
     let committed: String = events
         .iter()
         .filter_map(|event| match event {
             Event::Text(text) => Some(text.as_str()),
+            Event::TextInput {
+                input: ui_core::input::ime::TextInput::Ime(update),
+                ..
+            } => update.commit.as_deref(),
             _ => None,
         })
         .collect();

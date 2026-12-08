@@ -11,16 +11,16 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ui_core::change::Change;
-use ui_core::draw::ImageEntry;
-use ui_core::shortcut::{KeyChord, ShortcutId};
-use ui_core::{DynTemplate, Event, Id, Modifiers, SharedSignals};
+use ui_core::input::change::Change;
+use ui_core::input::shortcut::{KeyChord, ShortcutId};
+use ui_core::render::draw::ImageEntry;
+use ui_core::{Event, Id, Modifiers, SharedSignals};
 
 use crate::chooser::{ChooserAnswer, ChooserRequest};
 use crate::element::Element;
 use crate::file_icons::FileIcons;
 use crate::file_operation::FileOperations;
-use crate::host::{FontFace, SurfaceId};
+use crate::host::{FontFace, HostExtensions, SurfaceId};
 use crate::jobs::Jobs;
 use crate::listing::Listings;
 use crate::menu::{MenuStyle, TextMenuLabels};
@@ -111,7 +111,7 @@ impl WindowOptions {
         }
     }
 
-    /// Draw this window on the template lane; its `view` returns `Root::Template`.
+    /// Draw this window on the retained lane; its `view` returns `Root::View`.
     pub fn template(mut self) -> Self {
         self.lane = Lane::Template;
         self
@@ -168,10 +168,6 @@ impl MotionPolicy {
             Self::Full => false,
             Self::Reduced => true,
         }
-    }
-
-    fn follows(self) -> bool {
-        self == Self::FollowSystem
     }
 }
 
@@ -242,7 +238,7 @@ pub struct Script {
     /// Stop this long after the first frame.
     pub close_after: Option<Duration>,
     /// The pointer the scripted events leave behind, until the script runs out.
-    pub pointer: Option<ui_core::geom::Point>,
+    pub pointer: Option<ui_core::foundation::geom::Point>,
     /// Write the first drawn frame here.
     pub dump: Option<PathBuf>,
     /// Print a frame rate once a second.
@@ -402,7 +398,7 @@ impl Default for AppOptions {
 /// The engine owns both; an app names neither's internals.
 pub enum Root {
     Element(Box<dyn Element>),
-    Template(Box<dyn DynTemplate>),
+    View(ui_core::view::View),
 }
 
 impl Root {
@@ -410,8 +406,8 @@ impl Root {
         Self::Element(Box::new(element))
     }
 
-    pub fn template(template: impl ui_core::Template + 'static) -> Self {
-        Self::Template(Box::new(template))
+    pub fn view(view: impl Into<ui_core::view::View>) -> Self {
+        Self::View(view.into())
     }
 }
 
@@ -421,9 +417,9 @@ impl From<Box<dyn Element>> for Root {
     }
 }
 
-impl From<Box<dyn DynTemplate>> for Root {
-    fn from(template: Box<dyn DynTemplate>) -> Self {
-        Self::Template(template)
+impl From<ui_core::view::View> for Root {
+    fn from(view: ui_core::view::View) -> Self {
+        Self::View(view)
     }
 }
 
@@ -489,6 +485,8 @@ pub enum CloseReason {
 /// The services this process's platform provides, fixed for its life.
 #[derive(Clone)]
 pub(crate) struct Services {
+    pub extensions: HostExtensions,
+    pub tasks: ui_core::TaskScope,
     pub jobs: Jobs,
     pub thumbnails: Option<Thumbnails>,
     pub file_icons: Option<FileIcons>,
@@ -504,13 +502,20 @@ pub(crate) struct Services {
 
 /// State the app may change from anywhere, and the runner applies between frames.
 pub(crate) struct Control {
+    pub extensions: HostExtensions,
+    pub window_info:
+        ui_core::foundation::collections::FastMap<WindowId, crate::application::WindowInfo>,
+    pub tasks: ui_core::TaskScope,
+    pub window_tasks:
+        ui_core::foundation::collections::FastMap<WindowId, ui_core::tasks::TaskOwner>,
     /// The id the next window gets; the host allocates from the same counter.
     pub next_window: Rc<Cell<u64>>,
     /// Windows the runner has opened and not yet reported closed.
-    pub open: ui_core::collections::FastSet<WindowId>,
+    pub open: ui_core::foundation::collections::FastSet<WindowId>,
     pub pending: Vec<PendingWindow>,
     pub close: Vec<(WindowId, CloseReason)>,
     pub frames: Vec<WindowId>,
+    pub pending_builds: Vec<WindowId>,
     pub quit: bool,
     pub theme: ThemePolicy,
     pub motion: MotionPolicy,
@@ -564,6 +569,7 @@ pub(crate) struct Control {
 pub(crate) struct PendingWindow {
     pub id: WindowId,
     pub options: WindowOptions,
+    pub factory: Option<crate::application::WindowFactory>,
 }
 
 /// One change to a tray icon that already exists, applied by the runner.
@@ -606,6 +612,21 @@ impl Control {
         services: &Services,
     ) -> Self {
         let effective_theme = ThemeHandle::new(options.theme.resolve(system_theme.get()));
+        let signals = ui_core::SignalStore::shared();
+        let style_env = options.style_env.as_ref().map(|parent| {
+            let mut properties = ui_core::Props::new();
+            properties.set(ui_core::Signal::new(
+                &signals,
+                Id::str("host/theme"),
+                || ui_core::view::ThemePreference::Light,
+            ));
+            properties.set(ui_core::Signal::new(
+                &signals,
+                Id::str("host/motion"),
+                || ui_core::view::MotionPreference::Full,
+            ));
+            ui_core::Env::with_props(Some(Arc::clone(parent)), (), properties)
+        });
         let mut bindings = crate::shortcut::Bindings::with_builtins();
         for (chord, id) in &options.shortcuts {
             bindings.bind(*chord, *id);
@@ -616,11 +637,16 @@ impl Control {
             bindings.bind(*chord, *id);
         }
         let mut control = Self {
+            extensions: services.extensions.clone(),
+            window_info: Default::default(),
+            tasks: services.tasks.clone(),
+            window_tasks: Default::default(),
             next_window,
             open: Default::default(),
             pending: Vec::new(),
             close: Vec::new(),
             frames: Vec::new(),
+            pending_builds: Vec::new(),
             quit: false,
             theme: options.theme,
             motion: options.motion,
@@ -648,8 +674,8 @@ impl Control {
             text_menu_labels: None,
             labels_changed: false,
             style_resolver: options.style_resolver.clone(),
-            style_env: options.style_env.clone(),
-            signals: ui_core::SignalStore::shared(),
+            style_env,
+            signals,
             system_theme,
             effective_theme,
             system_motion,
@@ -665,12 +691,31 @@ impl Control {
     pub(crate) fn refresh(&mut self) {
         self.effective_theme
             .set(self.theme.resolve(self.system_theme.get()));
-        if self.motion.follows()
-            && let Some(system) = self.system_motion
-        {
-            // The policy is still FollowSystem; nothing to write, but keeping the branch
-            // here is where a future per-window motion override would land.
-            let _ = system;
+        if let Some(env) = &self.style_env {
+            if let Some(signal) =
+                env.own_property::<ui_core::Signal<ui_core::view::ThemePreference>>()
+            {
+                let preference = if self.effective_theme.get().is_dark(false) {
+                    ui_core::view::ThemePreference::Dark
+                } else {
+                    ui_core::view::ThemePreference::Light
+                };
+                if signal.peek() != preference {
+                    signal.set(preference);
+                }
+            }
+            if let Some(signal) =
+                env.own_property::<ui_core::Signal<ui_core::view::MotionPreference>>()
+            {
+                let preference = if self.reduced_motion() {
+                    ui_core::view::MotionPreference::Reduced
+                } else {
+                    ui_core::view::MotionPreference::Full
+                };
+                if signal.peek() != preference {
+                    signal.set(preference);
+                }
+            }
         }
     }
 
@@ -684,10 +729,24 @@ impl Control {
 
     /// Reserve an id for `options` and queue the window for the runner.
     pub(crate) fn enqueue(&mut self, options: WindowOptions) -> WindowId {
+        self.enqueue_with(options, |_| None)
+    }
+
+    pub(crate) fn enqueue_with(
+        &mut self,
+        options: WindowOptions,
+        factory: impl FnOnce(WindowId) -> Option<crate::application::WindowFactory>,
+    ) -> WindowId {
         let id = WindowId(self.next_window.get());
         self.next_window.set(id.0 + 1);
         self.open.insert(id);
-        self.pending.push(PendingWindow { id, options });
+        self.window_tasks
+            .insert(id, ui_core::tasks::TaskOwner::new(&self.tasks));
+        self.pending.push(PendingWindow {
+            id,
+            options,
+            factory: factory(id),
+        });
         id
     }
 }
@@ -695,6 +754,7 @@ impl Control {
 /// One window as the app sees it: read where it is, ask the loop for what it must do.
 pub struct WindowCtx {
     id: WindowId,
+    tasks: ui_core::TaskScope,
     size: (u32, u32),
     scale: f32,
     capabilities: Capabilities,
@@ -702,6 +762,16 @@ pub struct WindowCtx {
 }
 
 impl WindowCtx {
+    /// A typed service installed by a host extension.
+    pub fn extension<Service: 'static>(&self) -> Option<Rc<Service>> {
+        self.control.borrow().extensions.get::<Service>()
+    }
+
+    /// Local tasks cancelled when this window closes.
+    pub fn tasks(&self) -> ui_core::TaskScope {
+        self.tasks.clone()
+    }
+
     pub(crate) fn new(
         id: WindowId,
         size: (u32, u32),
@@ -709,8 +779,13 @@ impl WindowCtx {
         control: Rc<std::cell::RefCell<Control>>,
     ) -> Self {
         let capabilities = control.borrow().capabilities;
+        let tasks = control.borrow().window_tasks.get(&id).map_or_else(
+            ui_core::TaskScope::default,
+            ui_core::tasks::TaskOwner::scope,
+        );
         Self {
             id,
+            tasks,
             size,
             scale,
             capabilities,
@@ -761,6 +836,11 @@ impl WindowCtx {
         push_close(&self.control, self.id, CloseReason::Programmatic);
     }
 
+    /// Invalidate component output and schedule this window.
+    pub fn invalidate_build(&mut self) {
+        self.control.borrow_mut().pending_builds.push(self.id);
+    }
+
     pub fn request_frame(&mut self) {
         self.control.borrow_mut().frames.push(self.id);
     }
@@ -780,19 +860,21 @@ impl WindowCtx {
         let mut control = self.control.borrow_mut();
         control.theme = theme;
         control.refresh();
-        request_all_frames(&mut control);
+        invalidate_build_all_windows(&mut control);
     }
 
     pub fn set_motion(&mut self, motion: MotionPolicy) {
         let mut control = self.control.borrow_mut();
         control.motion = motion;
-        request_all_frames(&mut control);
+        control.refresh();
+        invalidate_build_all_windows(&mut control);
     }
 
     pub fn set_languages(&mut self, languages: LanguagePolicy) {
         let mut control = self.control.borrow_mut();
         control.languages = languages;
-        request_all_frames(&mut control);
+        publish_language(&mut control);
+        invalidate_build_all_windows(&mut control);
     }
 
     /// Replace the fallback font stack; every window lays its text out again.
@@ -844,6 +926,14 @@ pub struct AppCtx {
 }
 
 impl AppCtx {
+    pub(crate) fn control(&self) -> &Rc<RefCell<Control>> {
+        &self.control
+    }
+    /// Process-owned local tasks. Pending tasks do not keep the process alive.
+    pub fn tasks(&self) -> ui_core::TaskScope {
+        self.services.tasks.clone()
+    }
+
     pub(crate) fn new(services: Services, control: Rc<std::cell::RefCell<Control>>) -> Self {
         Self { services, control }
     }
@@ -858,6 +948,10 @@ impl AppCtx {
         if self.control.borrow().open.contains(&id) {
             Some(WindowHandle {
                 id,
+                tasks: self.control.borrow().window_tasks.get(&id).map_or_else(
+                    ui_core::TaskScope::default,
+                    ui_core::tasks::TaskOwner::scope,
+                ),
                 control: Rc::clone(&self.control),
             })
         } else {
@@ -873,6 +967,11 @@ impl AppCtx {
 
     pub fn close(&mut self, id: WindowId) {
         push_close(&self.control, id, CloseReason::Programmatic);
+    }
+
+    /// Invalidate component output and schedule the window.
+    pub fn invalidate_build(&mut self, id: WindowId) {
+        self.control.borrow_mut().pending_builds.push(id);
     }
 
     pub fn request_frame(&mut self, id: WindowId) {
@@ -923,19 +1022,21 @@ impl AppCtx {
         let mut control = self.control.borrow_mut();
         control.theme = theme;
         control.refresh();
-        request_all_frames(&mut control);
+        invalidate_build_all_windows(&mut control);
     }
 
     pub fn set_motion(&mut self, motion: MotionPolicy) {
         let mut control = self.control.borrow_mut();
         control.motion = motion;
-        request_all_frames(&mut control);
+        control.refresh();
+        invalidate_build_all_windows(&mut control);
     }
 
     pub fn set_languages(&mut self, languages: LanguagePolicy) {
         let mut control = self.control.borrow_mut();
         control.languages = languages;
-        request_all_frames(&mut control);
+        publish_language(&mut control);
+        invalidate_build_all_windows(&mut control);
     }
 
     pub fn set_font_stack(&mut self, families: &[&str]) {
@@ -1028,6 +1129,11 @@ impl AppCtx {
         self.control.borrow().outputs.clone()
     }
 
+    /// A typed service installed by a host extension.
+    pub fn extension<Service: 'static>(&self) -> Option<Rc<Service>> {
+        self.services.extensions.get::<Service>()
+    }
+
     pub fn jobs(&self) -> Jobs {
         self.services.jobs.clone()
     }
@@ -1077,10 +1183,16 @@ impl AppCtx {
 #[derive(Clone)]
 pub struct WindowHandle {
     id: WindowId,
+    tasks: ui_core::TaskScope,
     control: Rc<std::cell::RefCell<Control>>,
 }
 
 impl WindowHandle {
+    /// Local tasks cancelled when the reserved window closes or fails to open.
+    pub fn tasks(&self) -> ui_core::TaskScope {
+        self.tasks.clone()
+    }
+
     pub fn id(&self) -> WindowId {
         self.id
     }
@@ -1091,6 +1203,11 @@ impl WindowHandle {
 
     pub fn close(&self) {
         push_close(&self.control, self.id, CloseReason::Programmatic);
+    }
+
+    /// Invalidate component output and schedule this window.
+    pub fn invalidate_build(&self) {
+        self.control.borrow_mut().pending_builds.push(self.id);
     }
 
     pub fn request_frame(&self) {
@@ -1177,16 +1294,56 @@ fn reserve_window(
     let id = control.borrow_mut().enqueue(options);
     WindowHandle {
         id,
+        tasks: control.borrow().window_tasks.get(&id).map_or_else(
+            ui_core::TaskScope::default,
+            ui_core::tasks::TaskOwner::scope,
+        ),
         control: Rc::clone(control),
     }
 }
 
 fn push_close(control: &Rc<std::cell::RefCell<Control>>, id: WindowId, reason: CloseReason) {
-    control.borrow_mut().close.push((id, reason));
+    let mut control = control.borrow_mut();
+    if let Some(owner) = control.window_tasks.get(&id) {
+        owner.revoke();
+    }
+    control.close.push((id, reason));
 }
 
-fn request_all_frames(control: &mut Control) {
-    control.frames.extend(control.open.iter().copied());
+/// Apply the language policy to the installed catalog and wake translating scopes.
+///
+/// The style environment is built by the host and holds a live translation source.
+/// A source that cannot switch (or is absent) keeps the old catalog, so this only
+/// publishes a new revision and advances the dependency signal when one exists.
+fn publish_language(control: &mut Control) {
+    let fixed = match &control.languages {
+        LanguagePolicy::System => None,
+        LanguagePolicy::Fixed(tags) => Some(tags.clone()),
+    };
+    let source = control
+        .style_env
+        .as_ref()
+        .and_then(|env| env.property::<Arc<dyn ui_core::TranslationSource>>())
+        .cloned();
+    let Some(source) = source else {
+        return;
+    };
+    let before = source.revision();
+    if let Err(error) = source.set_languages(fixed.as_deref()) {
+        log::warn!("ui-platform: the language catalog did not change: {error}");
+    }
+    if source.revision() != before {
+        let signal = ui_core::reactive::signal::Signal::<()>::new(
+            &control.signals,
+            ui_core::reactive::signal::translation_signal_id(),
+            || (),
+        );
+        signal.update(|_| {});
+    }
+}
+
+fn invalidate_build_all_windows(control: &mut Control) {
+    control.pending_builds.extend(control.open.iter().copied());
 }
 
 fn capabilities_with_services(mut capabilities: Capabilities, services: &Services) -> Capabilities {

@@ -1,6 +1,6 @@
 //! A surface's material: what to do with the pixels behind it, and what to fall back to.
 
-use ui_core::geom::Color;
+use ui_core::foundation::geom::Color;
 
 /// The fill recipe one surface draws with.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -22,7 +22,7 @@ pub enum Material {
         /// Gaussian sigma of the backdrop blur.
         sigma: f32,
         /// The acrylic recipe itself.
-        params: ui_core::draw::Acrylic,
+        params: ui_core::render::draw::Acrylic,
         /// What to draw instead, with nothing sampled behind it.
         fallback: Color,
     },
@@ -41,7 +41,7 @@ pub enum Material {
         /// Gaussian sigma of the backdrop blur.
         sigma: f32,
         /// The glass recipe itself.
-        params: ui_core::draw::LiquidGlass,
+        params: ui_core::render::draw::LiquidGlass,
         /// What to draw instead, with nothing sampled behind it.
         fallback: Color,
     },
@@ -74,15 +74,15 @@ impl Material {
     }
 
     /// How the blurred backdrop should be shaded, if this material samples one.
-    pub fn backdrop(&self) -> Option<ui_core::draw::BackdropMaterial> {
+    pub fn backdrop(&self) -> Option<ui_core::render::draw::BackdropMaterial> {
         match self {
             Material::Solid(_) | Material::Frost { .. } => None,
             Material::Acrylic { params, .. } => {
-                Some(ui_core::draw::BackdropMaterial::Acrylic(*params))
+                Some(ui_core::render::draw::BackdropMaterial::Acrylic(*params))
             }
-            Material::Glass { params, .. } => {
-                Some(ui_core::draw::BackdropMaterial::LiquidGlass(*params))
-            }
+            Material::Glass { params, .. } => Some(
+                ui_core::render::draw::BackdropMaterial::LiquidGlass(*params),
+            ),
             // Mica is painted from an image plus a tint, not filtered from the backdrop.
             Material::Mica { .. } => None,
         }

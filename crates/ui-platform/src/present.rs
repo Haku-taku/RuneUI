@@ -1,8 +1,78 @@
 //! Presentation targets: where rendered pixels go.
 
 use ui_core::Damage;
-use ui_core::geom::Rect;
+use ui_core::foundation::geom::Rect;
+use ui_core::render::draw::CompositionList;
 use ui_paint::Pixels;
+
+/// A surface's exclusive scene-production authority, separate from backend wake signals.
+#[derive(Default)]
+pub struct FrameGate {
+    occupied: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FrameGate {
+    /// Reserve production only while the surface is live, sized and backend-ready.
+    pub fn acquire(&self, ready: bool) -> Option<FramePermit> {
+        if !ready
+            || self
+                .occupied
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return None;
+        }
+        Some(FramePermit {
+            gate: Some(std::sync::Arc::clone(&self.occupied)),
+        })
+    }
+}
+
+/// One non-copy production reservation, created by its target or an explicit offscreen driver.
+pub struct FramePermit {
+    gate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl FramePermit {
+    /// Authorize an offscreen or scripted scene without native presentation readiness.
+    pub fn offscreen() -> Self {
+        Self { gate: None }
+    }
+
+    pub(crate) fn begin(self) -> FrameLease {
+        FrameLease { _permit: self }
+    }
+}
+
+pub(crate) struct FrameLease {
+    _permit: FramePermit,
+}
+
+impl Drop for FramePermit {
+    fn drop(&mut self) {
+        if let Some(gate) = &self.gate {
+            gate.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Result of one frame, useful for tests and diagnostics.
+#[derive(Debug, Default)]
+pub struct FrameOutcome {
+    pub damage: Damage,
+    pub nodes: usize,
+    pub hit: Option<ui_core::Id>,
+    /// A moving frame needs a commit even when its pixels have not changed.
+    pub animating: bool,
+    /// Definite pointer request, including arrow when a previous request is cleared.
+    pub cursor: ui_core::CursorIcon,
+}
+
+/// What a scene frame produced and whether its target presented it.
+pub struct SceneFrameOutcome {
+    pub outcome: FrameOutcome,
+    /// `None` when the frame had nothing to show.
+    pub presented: Option<PresentStats>,
+}
 
 /// What kind of surface we are painting into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +87,8 @@ pub enum SurfaceKind {
 
 /// A target that accepts rendered pixels.
 pub trait PresentTarget {
+    /// Reserve this target's production window; `None` leaves all pending work intact.
+    fn acquire_frame(&mut self) -> Option<FramePermit>;
     fn kind(&self) -> SurfaceKind;
     fn size(&self) -> (u32, u32);
     /// Pixel buffer to render into.
@@ -27,6 +99,10 @@ pub trait PresentTarget {
     /// client must re-assert on every enter, so a target that never sets it keeps whatever
     /// the previous application left behind.
     fn set_cursor(&mut self, _shape: ui_core::CursorShape) {}
+    /// Apply a complete cursor request. Existing targets retain their named-shape path.
+    fn set_cursor_icon(&mut self, cursor: ui_core::CursorIcon) {
+        self.set_cursor(cursor.shape_or_default());
+    }
 
     /// Publish where this frame's tree consumes input, in surface-local logical units.
     ///
@@ -44,6 +120,11 @@ pub trait PresentTarget {
     /// Apply this frame's input-method state. A target that never sets it simply never
     /// enables text input, which is the safe default for surfaces with no IME.
     fn set_ime(&mut self, _state: ImeState) {}
+
+    /// Pending non-pixel surface state still requires a native commit.
+    fn commit_pending(&self) -> bool {
+        false
+    }
 }
 
 /// What a presented scene actually did, for the caller's own diagnostics.
@@ -59,12 +140,12 @@ pub struct PresentStats {
 /// target the presenter already holds.
 #[derive(Clone)]
 pub struct CanvasFrame {
-    pub id: ui_core::draw::CanvasId,
+    pub id: ui_core::render::draw::CanvasId,
     pub size: (u32, u32),
     pub version: u64,
     /// Whether the target has to be painted before this frame uses it.
     pub changed: bool,
-    pub list: ui_core::draw::DrawList,
+    pub list: ui_core::render::draw::DrawList,
 }
 
 /// A target that takes a whole frame: upload the atlas, draw the scene, commit.
@@ -72,6 +153,8 @@ pub struct CanvasFrame {
 /// The engine decides when a frame is worth presenting and hands over only what the frame
 /// produced, so an app never drives an upload, a draw or a commit itself.
 pub trait SceneTarget {
+    /// Reserve this target's production window; offscreen targets opt in explicitly.
+    fn acquire_frame(&mut self) -> Option<FramePermit>;
     /// Surface size in physical pixels.
     fn size(&self) -> (u32, u32);
 
@@ -79,14 +162,32 @@ pub trait SceneTarget {
     /// are this frame's targets: paint the changed ones before `scene`, which samples them.
     fn present_scene(
         &mut self,
-        scene: &ui_core::draw::DrawList,
+        scene: &ui_core::render::draw::DrawList,
         text: &crate::text_pass::TextPass,
         damage: &Damage,
         canvases: &[CanvasFrame],
     ) -> Result<PresentStats, String>;
 
+    /// Draw the pixel list and place the frame's native visuals in one composition commit.
+    ///
+    /// A target with no visual carrier keeps the pixel path by ignoring this lane.
+    fn present_scene_with_compositions(
+        &mut self,
+        scene: &ui_core::render::draw::DrawList,
+        text: &crate::text_pass::TextPass,
+        damage: &Damage,
+        canvases: &[CanvasFrame],
+        _compositions: &CompositionList,
+    ) -> Result<PresentStats, String> {
+        self.present_scene(scene, text, damage, canvases)
+    }
+
     /// Apply the pointer shape this frame resolved.
     fn set_cursor(&mut self, _shape: ui_core::CursorShape) {}
+    /// Apply a complete cursor request. Existing targets retain their named-shape path.
+    fn set_cursor_icon(&mut self, cursor: ui_core::CursorIcon) {
+        self.set_cursor(cursor.shape_or_default());
+    }
 
     /// Publish where this frame's tree consumes input, in surface-local logical units.
     ///
@@ -111,15 +212,21 @@ pub trait SceneTarget {
 /// What a compositor needs to place an input method's candidate window.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ImeState {
+    /// Native text must retain this owner through queuing and protocol transactions.
+    pub session: Option<ui_core::input::ime::TextSessionId>,
+    /// A changed generation invalidates native composition; repeated frames do not.
+    pub reset_generation: u64,
     /// Enable text input only when `cursor` came from this frame; see
     /// `docs/ime-text-design.md` §6 for the stale-rectangle bug this prevents.
     pub enabled: bool,
     /// The caret in surface coordinates, logical units.
-    pub cursor: Option<ui_core::geom::Rect>,
-    /// The buffer is secret: the input method is told so, and its surrounding text withheld.
+    pub cursor: Option<ui_core::foundation::geom::Rect>,
+    /// The displayed text is obscured.
     pub hidden: bool,
-    /// What the input is for; a secret buffer is a password whatever this says.
-    pub purpose: ui_core::ime::ContentPurpose,
+    /// Sensitive input withholds surrounding text even when visibly revealed.
+    pub sensitive: bool,
+    /// Portable input-method intent; not validation.
+    pub purpose: ui_core::input::ime::ContentPurpose,
     /// The text around the caret with the caret and anchor offsets into it; the preedit is
     /// excluded, as the protocol requires, and the window is bounded by `surrounding_window`.
     pub surrounding: Option<(String, usize, usize)>,
@@ -234,12 +341,17 @@ pub struct OffscreenTarget {
 impl OffscreenTarget {
     pub fn new(width: u32, height: u32) -> Self {
         let mut pixels = Pixels::new(width, height);
-        pixels.fill(ui_core::geom::Color::from_rgba8(28, 30, 34, 255));
+        pixels.fill(ui_core::foundation::geom::Color::from_rgba8(
+            28, 30, 34, 255,
+        ));
         Self { pixels }
     }
 }
 
 impl PresentTarget for OffscreenTarget {
+    fn acquire_frame(&mut self) -> Option<FramePermit> {
+        Some(FramePermit::offscreen())
+    }
     fn kind(&self) -> SurfaceKind {
         SurfaceKind::Offscreen
     }

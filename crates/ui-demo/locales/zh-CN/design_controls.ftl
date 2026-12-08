@@ -1,0 +1,12 @@
+controls-window = CSS 设计体系控件
+controls-title = 同一个引擎，两种设计语言
+controls-description = 独立 CSS 控件 · 共用变量、层叠层、变换及过渡机制
+controls-md3 = Material Design 3
+controls-fluent = Fluent UI 2
+controls-switch = 开关
+controls-slider = 滑块
+controls-disabled = 禁用 · 同步显示当前值
+controls-value = { $value }
+controls-md3-source = MD3 38.2.9 导出 · 生成 CSS · 52×32 开关 · xsmall 滑块，4×44 手柄
+controls-fluent-source = Fluent React v9 中号控件 · 40×20 开关 · 20px 滑块手柄
+controls-instructions = 点击切换开关，或拖动开关手柄，松开后吸附至对应端点。点击或拖动滑块；方向键微调，Home/End 到达端点。Tab 显示焦点，Escape 取消拖动。暂未实现装饰刻度及标签尖角。

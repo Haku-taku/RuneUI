@@ -11,7 +11,10 @@ use std::time::Duration;
 use ui_platform::clipboard::ClipboardCopy;
 use ui_platform::file_icons::FileIconProvider;
 use ui_platform::file_operation::FileOperator;
-use ui_platform::host::{Backend, PointerTiming, PresentationOptions, SurfaceHandle};
+use ui_platform::host::{
+    Backend, HostExtension, HostExtensionEntry, PointerTiming, PresentationOptions, SurfaceHandle,
+    SurfaceId,
+};
 use ui_platform::hotkeys::GlobalHotkeys;
 use ui_platform::ipc::Channel;
 use ui_platform::jobs::Waker;
@@ -26,6 +29,7 @@ use ui_platform::tray::{Icon, TrayEvent, TrayHandle, TrayId};
 use ui_platform::volumes::VolumeMounter;
 use ui_platform::watch::DirectoryWatcher;
 use ui_platform::window::SurfaceSpec;
+use ui_webview::{WebViewHost, WebViewService};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, DMDO_90, DMDO_180, DMDO_270, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors,
@@ -41,8 +45,10 @@ use windows::core::{BOOL, PCWSTR};
 use crate::clipboard::ClipboardReader;
 use crate::frame_pace::FramePace;
 use crate::hotkeys::Win32Hotkeys;
+use crate::presenter::WeakExternalVisualHost;
 use crate::session::Presenter;
 use crate::tray::{TrayQueue, Win32TrayIcon};
+use crate::webview::WebView2Runtime;
 use crate::window::{bounded_millis, pump_messages, set_system_clipboard};
 
 /// Surfaces and services on one thread's message queue.
@@ -61,6 +67,12 @@ pub struct Win32Backend {
     paces: Rc<RefCell<Vec<Weak<FramePace>>>>,
     /// The window a shell context menu belongs to: the one opened last, dialogs included.
     menu_owner: crate::context_menu::MenuOwner,
+    /// Each live surface's native visual attachment point.
+    external_visuals:
+        Rc<RefCell<ui_core::foundation::collections::FastMap<u64, WeakExternalVisualHost>>>,
+    /// The optional WebView2 service, opened once when the host collects extensions.
+    webviews: Option<Rc<WebView2Runtime>>,
+    webviews_opened: bool,
 }
 
 /// The loop's wake channel from the other side: an event any worker can set.
@@ -98,7 +110,32 @@ impl Win32Backend {
             reader: ClipboardReader::default(),
             paces: Rc::new(RefCell::new(Vec::new())),
             menu_owner: crate::context_menu::empty_owner(),
+            external_visuals: Rc::new(RefCell::new(
+                ui_core::foundation::collections::FastMap::default(),
+            )),
+            webviews: None,
+            webviews_opened: false,
         }
+    }
+}
+
+struct WebViewRuntime(Rc<WebView2Runtime>);
+
+impl HostExtension for WebViewRuntime {
+    fn pump(&self) {
+        self.0.pump();
+    }
+
+    fn next_deadline(&self) -> Option<std::time::Instant> {
+        self.0.next_deadline()
+    }
+
+    fn close_all(&self) {
+        self.0.close_all();
+    }
+
+    fn is_idle(&self) -> bool {
+        self.0.is_idle()
     }
 }
 
@@ -109,6 +146,26 @@ impl Default for Win32Backend {
 }
 
 impl Backend for Win32Backend {
+    fn extensions(&mut self) -> Vec<HostExtensionEntry> {
+        if !self.webviews_opened {
+            self.webviews_opened = true;
+            match WebView2Runtime::discover(Rc::clone(&self.external_visuals)) {
+                Ok(webviews) => self.webviews = Some(Rc::new(webviews)),
+                Err(error) => {
+                    log::debug!("ui-platform-win32: WebView2 is unavailable: {error}");
+                }
+            }
+        }
+        let Some(webviews) = self.webviews.as_ref() else {
+            return Vec::new();
+        };
+        let service = Rc::new(WebViewService::new(
+            Rc::clone(webviews) as Rc<dyn WebViewHost>
+        ));
+        let lifecycle = Rc::new(WebViewRuntime(Rc::clone(webviews)));
+        vec![HostExtensionEntry::with_service(service, lifecycle)]
+    }
+
     fn capabilities(&self) -> ui_platform::app::Capabilities {
         ui_platform::app::Capabilities {
             popup: true,
@@ -131,8 +188,9 @@ impl Backend for Win32Backend {
         }
     }
 
-    fn open(
+    fn open_for_surface(
         &mut self,
+        surface: SurfaceId,
         spec: SurfaceSpec,
         options: PresentationOptions,
     ) -> Result<Box<dyn SurfaceHandle>, String> {
@@ -145,6 +203,10 @@ impl Backend for Win32Backend {
             Rc::clone(&self.paces),
             Arc::clone(&self.menu_owner),
         )?;
+        self.external_visuals.borrow_mut().insert(
+            surface.value(),
+            presenter.external_visual_host().downgrade(),
+        );
         // The host's one sleep must end when this surface's render thread finishes a frame;
         // the presenter keeps the pace alive, so the entry needs no removal on retirement.
         self.paces

@@ -80,7 +80,7 @@ mod tests {
     use crate::roles::{RoleDict, RoleName};
     use crate::types::MetricsSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use ui_core::geom::Color;
+    use ui_core::foundation::geom::Color;
 
     /// A pack distinguishable by the colour of one role, so a cache hit is a value, not a proxy.
     fn named(appearance: Appearance) -> Style {

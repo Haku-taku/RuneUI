@@ -16,6 +16,6 @@ swash = "0.2"
 zeno = { version = "0.3", default-features = false, features = ["std", "eval"] }
 
 [features]
-default = []
+default = ["system"]
 # Turn on the OS font stack. Linux uses fontconfig, Windows DirectWrite, macOS CoreText.
 system = ["fontique/system"]

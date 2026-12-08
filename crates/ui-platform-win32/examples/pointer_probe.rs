@@ -25,7 +25,7 @@ const PEN_MASK_PRESSURE: u32 = 0x0000_0002;
 
 #[cfg(windows)]
 fn windows_main() -> Result<(), String> {
-    use ui_core::geom::Point;
+    use ui_core::foundation::geom::Point;
     use ui_core::{Event, PointerButton};
     use ui_platform::window::SurfaceSpec;
     use ui_platform_win32::Win32Window;
@@ -45,8 +45,8 @@ fn windows_main() -> Result<(), String> {
     };
 
     let mut window = Win32Window::new(SurfaceSpec::window(
-        "crabsnap-win32-pointer",
-        "crabsnap — pointer probe",
+        "ui-win32-pointer",
+        "ui — pointer probe",
         (400, 300),
     ))
     .map_err(|error| error.to_string())?;

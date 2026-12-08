@@ -6,9 +6,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ui_core::clipboard::ClipboardContent;
-use ui_core::draw::ImageEntry;
-use ui_core::shortcut::{KeyChord, ShortcutId};
+use ui_core::input::clipboard::ClipboardContent;
+use ui_core::input::shortcut::{KeyChord, ShortcutId};
+use ui_core::render::draw::ImageEntry;
 use ui_core::{Decl, Id, NodeKind};
 use ui_platform::clipboard::{ClipboardCopy, ClipboardKind};
 use ui_platform::host::{
@@ -38,6 +38,7 @@ impl App for Blank {
 #[derive(Clone)]
 enum Act {
     Idle,
+    RequestFrame,
     Draw,
     Copy(&'static str, u32),
     Close,
@@ -52,17 +53,26 @@ struct Scripted {
     requested: Rc<Cell<usize>>,
     deadline: Option<Instant>,
     closed: bool,
+    moving: bool,
     copies: Vec<ClipboardCopy>,
     images: Rc<RefCell<Vec<u64>>>,
 }
 
 impl SurfaceHandle for Scripted {
+    fn moving(&self) -> bool {
+        self.moving
+    }
+
+    fn pump_moved(&mut self, engine: &mut Engine) -> bool {
+        self.step(engine).expect("scripted move pump").drew
+    }
+
     fn add_image(&mut self, image: &ImageEntry) -> Result<(), String> {
         self.images.borrow_mut().push(image.id);
         Ok(())
     }
 
-    fn step(&mut self, _engine: &mut Engine) -> Result<SurfaceStep, String> {
+    fn step(&mut self, engine: &mut Engine) -> Result<SurfaceStep, String> {
         self.steps.set(self.steps.get() + 1);
         assert!(
             self.steps.get() < 100,
@@ -70,6 +80,7 @@ impl SurfaceHandle for Scripted {
         );
         match self.plan.pop_front().unwrap_or(Act::Idle) {
             Act::Idle => {}
+            Act::RequestFrame => engine.request_frame(),
             Act::Draw => return Ok(SurfaceStep { drew: true }),
             Act::Copy(text, serial) => self.copies.push(ClipboardCopy {
                 content: ClipboardContent::Text(text.into()),
@@ -221,6 +232,7 @@ fn scripted(plan: &[Act]) -> (Scripted, Rc<Cell<usize>>) {
             requested: Rc::new(Cell::new(0)),
             deadline: None,
             closed: false,
+            moving: false,
             copies: Vec::new(),
             images: Rc::new(RefCell::new(Vec::new())),
         },
@@ -326,7 +338,7 @@ fn host_with_hotkeys(
 }
 
 fn spec(name: &str) -> SurfaceSpec {
-    SurfaceSpec::window("dev.crabsnap.test", name, (16, 16))
+    SurfaceSpec::window("dev.ui.test", name, (16, 16))
 }
 
 #[test]
@@ -488,9 +500,9 @@ fn a_texture_reaches_the_surface_that_survived_and_makes_it_build() {
             id: 7,
             width: 1,
             height: 1,
-            source: ui_core::draw::ImageSource::Pixels(Arc::new(vec![0u8; 4])),
-            colour: ui_core::colour::ContentColour::SDR,
-            sampling: ui_core::draw::Sampling::Smooth,
+            source: ui_core::render::draw::ImageSource::Pixels(Arc::new(vec![0u8; 4])),
+            colour: ui_core::foundation::colour::ContentColour::SDR,
+            sampling: ui_core::render::draw::Sampling::Smooth,
         };
         let before = builds.get();
         cx.add_image(*surviving, image)
@@ -526,25 +538,50 @@ fn a_texture_reaches_the_surface_that_survived_and_makes_it_build() {
 
 #[test]
 fn the_clipboard_gets_each_copy_once_in_order() {
-    let (first, _) = scripted(&[Act::Copy("a", 7), Act::Copy("b", 8), Act::Close]);
-    let (mut host, log) = host(vec![first], usize::MAX);
-    host.open(spec("first"), Blank, OpenOptions::default())
-        .expect("surface");
+    for moving in [false, true] {
+        let (first, _) = scripted(&[Act::Copy("a", 7), Act::Copy("b", 8), Act::Close]);
+        let mut first = first;
+        first.moving = moving;
+        let (mut host, log) = host(vec![first], usize::MAX);
+        host.open(spec("first"), Blank, OpenOptions::default())
+            .expect("surface");
 
-    host.run_until(None).expect("the loop runs");
+        host.run_until(None).expect("the loop runs");
 
-    let log = log.borrow();
-    let texts: Vec<&str> = log
-        .published
-        .iter()
-        .map(|copy| match &copy.content {
-            ClipboardContent::Text(text) => text.as_str(),
-            ClipboardContent::Bytes { .. } => "<bytes>",
-            ClipboardContent::Files { .. } => "<files>",
-        })
-        .collect();
-    assert_eq!(texts, ["a", "b"], "copies keep the order the build asked");
-    assert_eq!(log.published[1].serial, 8, "each copy keeps its serial");
+        let log = log.borrow();
+        let texts: Vec<&str> = log
+            .published
+            .iter()
+            .map(|copy| match &copy.content {
+                ClipboardContent::Text(text) => text.as_str(),
+                ClipboardContent::Bytes { .. } => "<bytes>",
+                ClipboardContent::Files { .. } => "<files>",
+            })
+            .collect();
+        assert_eq!(texts, ["a", "b"], "copies keep the order the build asked");
+        assert_eq!(log.published[1].serial, 8, "each copy keeps its serial");
+    }
+}
+
+#[test]
+fn a_surface_deadline_paces_pending_frames_without_losing_unpaced_demand() {
+    for paced in [false, true] {
+        let (mut surface, _) = scripted(&[Act::RequestFrame, Act::RequestFrame]);
+        surface.deadline = paced.then(|| Instant::now() + Duration::from_secs(10));
+        let (mut host, log) = host(vec![surface], 0);
+        host.open(spec("paced"), Blank, OpenOptions::default())
+            .expect("surface");
+        host.run().expect("the fake quits after one wait");
+        let wait = log.borrow().waits[0].expect("pending demand has a bounded wait");
+        if paced {
+            assert!(
+                wait > Duration::from_secs(9) && wait <= Duration::from_secs(10),
+                "pending frames must respect the presenter's deadline: {wait:?}"
+            );
+        } else {
+            assert_eq!(wait, Duration::ZERO, "unpaced demand must not be lost");
+        }
+    }
 }
 
 #[test]
@@ -594,10 +631,7 @@ fn a_pressed_hotkey_reaches_the_handler_once_in_order() {
     let (mut host, _log) = host_with_hotkeys(
         Vec::new(),
         0,
-        Some(vec![
-            ShortcutId("crabsnap.region"),
-            ShortcutId("crabsnap.pin"),
-        ]),
+        Some(vec![ShortcutId("ui.region"), ShortcutId("ui.pin")]),
     );
     let seen = Rc::new(RefCell::new(Vec::new()));
     let sink = Rc::clone(&seen);
@@ -610,10 +644,7 @@ fn a_pressed_hotkey_reaches_the_handler_once_in_order() {
 
     assert_eq!(
         seen.borrow().as_slice(),
-        [
-            (ShortcutId("crabsnap.region"), 0),
-            (ShortcutId("crabsnap.pin"), 0)
-        ],
+        [(ShortcutId("ui.region"), 0), (ShortcutId("ui.pin"), 0)],
         "each press is answered once, in the order the backend reported it"
     );
 }
@@ -621,26 +652,28 @@ fn a_pressed_hotkey_reaches_the_handler_once_in_order() {
 #[test]
 fn binding_reaches_the_backend_and_an_absent_backend_says_unsupported() {
     let (mut host, log) = host_with_hotkeys(Vec::new(), 0, Some(Vec::new()));
-    let chord = KeyChord::new(ui_core::event::Key::Print, ui_core::event::Modifiers::NONE);
+    let chord = KeyChord::new(
+        ui_core::input::event::Key::Print,
+        ui_core::input::event::Modifiers::NONE,
+    );
     host.context()
-        .bind_hotkey(chord, ShortcutId("crabsnap.region"))
+        .bind_hotkey(chord, ShortcutId("ui.region"))
         .expect("the fake backend binds anything");
-    host.context().unbind_hotkey(ShortcutId("crabsnap.region"));
+    host.context().unbind_hotkey(ShortcutId("ui.region"));
     assert_eq!(
         log.borrow().bound.as_slice(),
-        [(chord, ShortcutId("crabsnap.region"))],
+        [(chord, ShortcutId("ui.region"))],
         "the chord reached the backend as written"
     );
     assert_eq!(
         log.borrow().unbound.as_slice(),
-        [ShortcutId("crabsnap.region")],
+        [ShortcutId("ui.region")],
         "the id is what a platform releases"
     );
 
     let (mut bare, _log) = host_with_hotkeys(Vec::new(), 0, None);
     assert_eq!(
-        bare.context()
-            .bind_hotkey(chord, ShortcutId("crabsnap.region")),
+        bare.context().bind_hotkey(chord, ShortcutId("ui.region")),
         Err(GlobalHotkeyError::Unsupported),
         "a platform without hotkeys refuses, rather than pretending"
     );
@@ -679,9 +712,9 @@ fn a_channel_handler_opens_a_surface_and_adds_its_texture() {
                 id: 7,
                 width: 2,
                 height: 2,
-                source: ui_core::draw::ImageSource::Pixels(Arc::new(vec![0u8; 16])),
-                colour: ui_core::colour::ContentColour::SDR,
-                sampling: ui_core::draw::Sampling::Smooth,
+                source: ui_core::render::draw::ImageSource::Pixels(Arc::new(vec![0u8; 16])),
+                colour: ui_core::foundation::colour::ContentColour::SDR,
+                sampling: ui_core::render::draw::Sampling::Smooth,
             },
         )
         .expect("a texture reaches the surface the handler opened");
@@ -756,7 +789,10 @@ fn a_finished_thumbnail_asks_every_surface_for_a_frame() {
     let (mut host, _log) = host_with_thumbnailer(vec![surface], provider);
     let thumbnails: Thumbnails = host.thumbnails().expect("the fake has a thumbnail source");
     let request = ThumbnailRequest::new("/tmp/a.png", 64);
-    assert!(matches!(thumbnails.get(&request), ThumbnailState::Loading));
+    assert!(matches!(
+        thumbnails.read_untracked(&request),
+        ThumbnailState::Loading
+    ));
     release.send(()).expect("the provider is listening");
     let deadline = Instant::now() + Duration::from_secs(5);
     while thumbnails.completed() == 0 {
@@ -773,7 +809,7 @@ fn a_finished_thumbnail_asks_every_surface_for_a_frame() {
 
 /// An icon that arrives between turns asks for the frame that draws it, as a thumbnail does.
 #[test]
-fn a_finished_icon_asks_every_surface_for_a_frame() {
+fn untracked_icon_publication_keeps_legacy_surface_refresh() {
     struct Blocking {
         release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
     }
@@ -805,7 +841,10 @@ fn a_finished_icon_asks_every_surface_for_a_frame() {
     let (mut host, _log) = host_with_icons(vec![surface], provider);
     let icons: FileIcons = host.file_icons().expect("the fake has an icon source");
     let request = FileIconRequest::new("/tmp/a.txt", FileKind::Text, false, 32);
-    assert!(matches!(icons.get(&request), FileIconState::Loading));
+    assert!(matches!(
+        icons.read_untracked(&request),
+        FileIconState::Loading
+    ));
     release.send(()).expect("the provider is listening");
     let deadline = Instant::now() + Duration::from_secs(5);
     while icons.completed() == 0 {
@@ -845,8 +884,8 @@ impl App for PanelPage {
                     Decl::container(Id::str("panel"), NodeKind::Box)
                         .size(SizeClass::fixed(100.0, 60.0))
                         .background(
-                            ui_core::geom::Color::from_rgba8(255, 0, 0, 255),
-                            ui_core::geom::Corners::ZERO,
+                            ui_core::foundation::geom::Color::from_rgba8(255, 0, 0, 255),
+                            ui_core::foundation::geom::Corners::ZERO,
                         )
                         .overlay(
                             OverlayPlacement::below(Anchor::Node(Id::str("anchor")))
@@ -867,7 +906,7 @@ struct PanelLog {
     /// Panels whose surface presented a list.
     shown: RefCell<Vec<ui_core::NodeId>>,
     /// The engine's absolute panel rects, from the last frame the root built.
-    rects: RefCell<Vec<(ui_core::NodeId, ui_core::geom::Rect)>>,
+    rects: RefCell<Vec<(ui_core::NodeId, ui_core::foundation::geom::Rect)>>,
 }
 
 /// A scene target that records which nodes owned the rects it was handed.
@@ -877,13 +916,16 @@ struct OwnerTarget {
 }
 
 impl ui_platform::present::SceneTarget for OwnerTarget {
+    fn acquire_frame(&mut self) -> Option<ui_platform::present::FramePermit> {
+        Some(ui_platform::present::FramePermit::offscreen())
+    }
     fn size(&self) -> (u32, u32) {
         (400, 400)
     }
 
     fn present_scene(
         &mut self,
-        scene: &ui_core::draw::DrawList,
+        scene: &ui_core::render::draw::DrawList,
         _text: &ui_platform::TextPass,
         _damage: &ui_core::Damage,
         _canvases: &[ui_platform::present::CanvasFrame],
@@ -1095,7 +1137,7 @@ fn a_panel_gets_a_surface_of_its_own_or_falls_back_to_its_parent() {
 /// A page with a panel on a surface of its own, recording the pointer each frame is built
 /// with, in tree coordinates.
 struct PointerPage {
-    seen: Rc<RefCell<Vec<Option<ui_core::geom::Point>>>>,
+    seen: Rc<RefCell<Vec<Option<ui_core::foundation::geom::Point>>>>,
 }
 
 impl App for PointerPage {
@@ -1124,7 +1166,7 @@ impl App for PointerPage {
 /// The panel's half of a crossing: it holds the pointer the window lost and hands the
 /// arrival to the tree on its own intake, before the window builds the frame.
 struct CrossingPanel {
-    pointer: Cell<Option<ui_core::geom::Point>>,
+    pointer: Cell<Option<ui_core::foundation::geom::Point>>,
     /// Hand the arrival to the tree once, on the first intake after the surface exists.
     arrive: Cell<bool>,
 }
@@ -1150,7 +1192,7 @@ impl SurfaceHandle for CrossingPanelSurface {
         Ok(SurfaceStep { drew: true })
     }
 
-    fn pointer(&self) -> Option<ui_core::geom::Point> {
+    fn pointer(&self) -> Option<ui_core::foundation::geom::Point> {
         self.side.pointer.get()
     }
 
@@ -1171,7 +1213,7 @@ impl SurfaceHandle for CrossingPanelSurface {
 /// pointer last stood on it, and its step dispatches the leave the compositor sends the
 /// moment the pointer enters the popup.
 struct CrossingWindow {
-    pointer: Cell<Option<ui_core::geom::Point>>,
+    pointer: Cell<Option<ui_core::foundation::geom::Point>>,
     /// Step on which the leave is dispatched, before that step's frame is built.
     leave_on: usize,
     steps: Cell<usize>,
@@ -1190,7 +1232,7 @@ impl SurfaceHandle for CrossingWindow {
         Ok(SurfaceStep { drew: true })
     }
 
-    fn pointer(&self) -> Option<ui_core::geom::Point> {
+    fn pointer(&self) -> Option<ui_core::foundation::geom::Point> {
         self.pointer.get()
     }
 
@@ -1225,7 +1267,7 @@ impl SurfaceHandle for CrossingWindow {
 /// pointer before the frame is built.
 #[test]
 fn a_pointer_crossing_between_surfaces_reaches_the_frame_it_builds() {
-    let at = ui_core::geom::Point::new(140.0, 90.0);
+    let at = ui_core::foundation::geom::Point::new(140.0, 90.0);
     let seen = Rc::new(RefCell::new(Vec::new()));
     let panel = Rc::new(CrossingPanel {
         pointer: Cell::new(Some(at)),
@@ -1234,7 +1276,7 @@ fn a_pointer_crossing_between_surfaces_reaches_the_frame_it_builds() {
     let backend = FakeBackend {
         prepared: VecDeque::from([Box::new(CrossingWindow {
             // Where the pointer last stood on the window, which has not read its queue yet.
-            pointer: Cell::new(Some(ui_core::geom::Point::new(900.0, 600.0))),
+            pointer: Cell::new(Some(ui_core::foundation::geom::Point::new(900.0, 600.0))),
             leave_on: 1,
             steps: Cell::new(0),
             panel: Rc::clone(&panel),
@@ -1270,7 +1312,7 @@ fn a_pointer_crossing_between_surfaces_reaches_the_frame_it_builds() {
 
 /// A page recording the pointer each frame is built with, and nothing else.
 struct PlainPage {
-    seen: Rc<RefCell<Vec<Option<ui_core::geom::Point>>>>,
+    seen: Rc<RefCell<Vec<Option<ui_core::foundation::geom::Point>>>>,
 }
 
 impl App for PlainPage {
@@ -1290,11 +1332,11 @@ impl App for PlainPage {
 /// before this turn, and reading that queue in its own step is what ends the hover.
 struct LeavingWindow {
     /// Where the pointer last stood before the window's queue was read.
-    pointer: Cell<Option<ui_core::geom::Point>>,
+    pointer: Cell<Option<ui_core::foundation::geom::Point>>,
     steps: Cell<usize>,
 }
 
-const INSIDE: ui_core::geom::Point = ui_core::geom::Point::new(40.0, 40.0);
+const INSIDE: ui_core::foundation::geom::Point = ui_core::foundation::geom::Point::new(40.0, 40.0);
 
 impl SurfaceHandle for LeavingWindow {
     fn step(&mut self, engine: &mut Engine) -> Result<SurfaceStep, String> {
@@ -1316,7 +1358,7 @@ impl SurfaceHandle for LeavingWindow {
         Ok(SurfaceStep { drew: true })
     }
 
-    fn pointer(&self) -> Option<ui_core::geom::Point> {
+    fn pointer(&self) -> Option<ui_core::foundation::geom::Point> {
         self.pointer.get()
     }
 
@@ -1372,7 +1414,7 @@ fn a_leave_ends_the_hover_in_the_frame_it_builds() {
     );
 }
 
-/// A page with a panel inside a panel, both asking for a surface of their own.
+/// A host-managed panel with a child that keeps the default presentation.
 struct NestedPage;
 
 impl App for NestedPage {
@@ -1393,7 +1435,7 @@ impl App for NestedPage {
                                 .size(SizeClass::fixed(40.0, 20.0))
                                 .overlay(
                                     OverlayPlacement::below(Anchor::Node(Id::str("panel")))
-                                        .presentation(Presentation::Platform),
+                                        .presentation(Presentation::Parent),
                                 ),
                         ),
                 ),
@@ -1458,7 +1500,7 @@ fn a_panel_inside_a_panel_is_placed_against_the_outer_surface() {
 
 /// A page with a panel inside a panel, recording the pointer each frame is built with.
 struct NestedPointerPage {
-    seen: Rc<RefCell<Vec<Option<ui_core::geom::Point>>>>,
+    seen: Rc<RefCell<Vec<Option<ui_core::foundation::geom::Point>>>>,
 }
 
 impl App for NestedPointerPage {
@@ -1473,8 +1515,8 @@ impl App for NestedPointerPage {
 /// the grab; the panel inside the outer one claims a different place.
 struct ClaimingRoot {
     budget: Cell<usize>,
-    outer: ui_core::geom::Point,
-    inner: ui_core::geom::Point,
+    outer: ui_core::foundation::geom::Point,
+    inner: ui_core::foundation::geom::Point,
 }
 
 impl SurfaceHandle for ClaimingRoot {
@@ -1512,9 +1554,9 @@ impl SurfaceHandle for ClaimingRoot {
 
 struct ClaimingPanel {
     node: ui_core::NodeId,
-    point: ui_core::geom::Point,
+    point: ui_core::foundation::geom::Point,
     /// The place the panel opened inside this one claims.
-    child: ui_core::geom::Point,
+    child: ui_core::foundation::geom::Point,
 }
 
 impl SurfaceHandle for ClaimingPanel {
@@ -1536,7 +1578,7 @@ impl SurfaceHandle for ClaimingPanel {
         Vec::new()
     }
 
-    fn pointer(&self) -> Option<ui_core::geom::Point> {
+    fn pointer(&self) -> Option<ui_core::foundation::geom::Point> {
         Some(self.point)
     }
 
@@ -1561,12 +1603,12 @@ impl SurfaceHandle for ClaimingPanel {
 /// one pointer at once.
 #[test]
 fn the_deeper_panel_owns_the_shared_pointer() {
-    let inner = ui_core::geom::Point::new(60.0, 40.0);
+    let inner = ui_core::foundation::geom::Point::new(60.0, 40.0);
     let seen = Rc::new(RefCell::new(Vec::new()));
     let backend = FakeBackend {
         prepared: VecDeque::from([Box::new(ClaimingRoot {
             budget: Cell::new(3),
-            outer: ui_core::geom::Point::new(10.0, 10.0),
+            outer: ui_core::foundation::geom::Point::new(10.0, 10.0),
             inner,
         }) as Box<dyn SurfaceHandle>]),
         log: Rc::new(RefCell::new(Log::default())),
@@ -1629,7 +1671,7 @@ impl SurfaceHandle for DialogRoot {
         // Build first: a press is hit-tested against the frame layout.
         let mut target = OwnerTarget::default();
         engine.frame_scene(&mut target, None)?;
-        let pos = ui_core::geom::Point::new(5.0, 5.0);
+        let pos = ui_core::foundation::geom::Point::new(5.0, 5.0);
         engine.dispatch(ui_core::Event::PointerReleased {
             pos,
             button: ui_core::PointerButton::Primary,
@@ -1732,10 +1774,10 @@ fn dialog_host(
     Host::new(Box::new(backend))
 }
 
-/// While a modal dialog is open the parent paints but takes nothing; when it closes, input
-/// comes back. This is the host's own filter, not the platform's hint.
+/// While a modal dialog is open the parent paints but ignores delivered input; when it
+/// closes, delivery reaches the engine again. Platform policy remains the backend's.
 #[test]
-fn a_modal_dialog_blocks_its_parent_until_it_closes() {
+fn a_modal_dialog_filters_delivered_parent_input_until_it_closes() {
     let pressed = Rc::new(RefCell::new(Vec::new()));
     let dropped = Rc::new(Cell::new(false));
     let mut host = dialog_host(12, 3, Rc::clone(&pressed), Rc::clone(&dropped));
@@ -1748,7 +1790,7 @@ fn a_modal_dialog_blocks_its_parent_until_it_closes() {
         if turn == 2 {
             ctx.open_dialog(
                 parent,
-                SurfaceSpec::dialog("dev.crabsnap.test", "dialog", (200, 120)),
+                SurfaceSpec::dialog("dev.ui.test", "dialog", (200, 120)),
                 Box::new(Blank),
                 OpenOptions::default(),
             )
@@ -1765,7 +1807,7 @@ fn a_modal_dialog_blocks_its_parent_until_it_closes() {
     );
     assert!(
         pressed.contains(&false),
-        "a modal dialog did not hold its parent: {pressed:?}"
+        "a modal dialog did not filter delivered parent input: {pressed:?}"
     );
     assert_eq!(
         pressed.last(),
@@ -1786,7 +1828,7 @@ fn a_dialog_closes_with_the_surface_that_opened_it() {
         .expect("the parent opens");
     host.open_dialog(
         parent,
-        SurfaceSpec::dialog("dev.crabsnap.test", "dialog", (200, 120)),
+        SurfaceSpec::dialog("dev.ui.test", "dialog", (200, 120)),
         Blank,
         OpenOptions::default(),
     )
@@ -1810,7 +1852,7 @@ fn a_presentation_without_dialog_surfaces_refuses() {
     let error = host
         .open_dialog(
             parent,
-            SurfaceSpec::dialog("dev.crabsnap.test", "dialog", (100, 100)),
+            SurfaceSpec::dialog("dev.ui.test", "dialog", (100, 100)),
             Blank,
             OpenOptions::default(),
         )

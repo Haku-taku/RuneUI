@@ -2,7 +2,7 @@
 //! colour both come from the pack, and the fallback is mandatory — a pack may not ask
 //! for frost without saying what to draw when the backend cannot deliver it.
 
-use ui_core::geom::Corners;
+use ui_core::foundation::geom::Corners;
 use ui_core::layout::SizeClass;
 use ui_core::{Decl, Id, NodeKind};
 use ui_style::{Material, RoleName, Style};
@@ -20,7 +20,7 @@ pub struct Card<'a> {
     pub title: Option<String>,
     /// Ink for the title; `None` falls back to the pack's `onSurface`. The card owns the
     /// surface, so it is the one that knows which role reads well on its fill.
-    pub title_ink: Option<ui_core::geom::Color>,
+    pub title_ink: Option<ui_core::foundation::geom::Color>,
     pub pack: &'a Style,
 }
 
@@ -34,14 +34,14 @@ impl<'a> Card<'a> {
             .unwrap_or_else(|| {
                 self.pack.colour_or(
                     ui_design::CommonColor::SurfaceRaised,
-                    ui_core::geom::Color::TRANSPARENT,
+                    ui_core::foundation::geom::Color::TRANSPARENT,
                 )
             });
         let border = self
             .pack
             .roles
             .get(RoleName(roles::CARD_BORDER))
-            .unwrap_or(ui_core::geom::Color::TRANSPARENT);
+            .unwrap_or(ui_core::foundation::geom::Color::TRANSPARENT);
         let mut card = Decl::container(self.id, NodeKind::Column)
             // A card is a painted surface: it shows hover but takes no clicks.
             .sense(ui_core::Sense::HOVER)
@@ -59,7 +59,7 @@ impl<'a> Card<'a> {
                 .unwrap_or_else(|| {
                     self.pack.colour_or(
                         ui_design::CommonColor::OnSurfaceRaised,
-                        ui_core::geom::Color::WHITE,
+                        ui_core::foundation::geom::Color::WHITE,
                     )
                 });
             card = card.child(crate::text::leaf(
@@ -90,9 +90,9 @@ pub struct Panel<'a> {
     pub title: String,
     pub hint: String,
     /// Title ink; `None` falls back to the pack's `onSurface`.
-    pub title_ink: Option<ui_core::geom::Color>,
+    pub title_ink: Option<ui_core::foundation::geom::Color>,
     /// Hint ink; `None` falls back to the pack's `onSurfaceVariant`.
-    pub hint_ink: Option<ui_core::geom::Color>,
+    pub hint_ink: Option<ui_core::foundation::geom::Color>,
     pub pack: &'a Style,
 }
 
@@ -104,7 +104,7 @@ impl<'a> Panel<'a> {
             self.pack
                 .roles
                 .get(RoleName(roles::GLASS_FALLBACK))
-                .unwrap_or(ui_core::geom::Color::TRANSPARENT),
+                .unwrap_or(ui_core::foundation::geom::Color::TRANSPARENT),
         ));
         // Frost, acrylic and glass all sample the backdrop; only `Solid` never does.
         let frost = match material.sigma() {
@@ -113,7 +113,7 @@ impl<'a> Panel<'a> {
                 // fill stays clear; only frost tints with a plain fill.
                 let tint = match material {
                     Material::Frost { tint, .. } => tint,
-                    _ => ui_core::geom::Color::TRANSPARENT,
+                    _ => ui_core::foundation::geom::Color::TRANSPARENT,
                 };
                 Some((tint, sigma, material.backdrop()))
             }
@@ -162,7 +162,7 @@ impl<'a> Panel<'a> {
                 self.pack
                     .roles
                     .get(RoleName(roles::GLASS_BORDER))
-                    .unwrap_or(ui_core::geom::Color::TRANSPARENT),
+                    .unwrap_or(ui_core::foundation::geom::Color::TRANSPARENT),
                 m.overlay.border,
             )
             .padding(m.overlay.padding);
@@ -190,7 +190,7 @@ impl<'a> Panel<'a> {
                 title.size,
                 self.title_ink
                     .or_else(|| self.pack.roles.get(RoleName("onSurface")))
-                    .unwrap_or(ui_core::geom::Color::WHITE),
+                    .unwrap_or(ui_core::foundation::geom::Color::WHITE),
                 title.weight,
                 self.size.0,
                 title.line_gap,
@@ -202,7 +202,7 @@ impl<'a> Panel<'a> {
                 hint.size,
                 self.hint_ink
                     .or_else(|| self.pack.roles.get(RoleName("onSurfaceVariant")))
-                    .unwrap_or(ui_core::geom::Color::WHITE),
+                    .unwrap_or(ui_core::foundation::geom::Color::WHITE),
                 hint.weight,
                 self.size.0,
                 hint.line_gap,
@@ -215,7 +215,7 @@ impl<'a> Panel<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ui_core::geom::Color;
+    use ui_core::foundation::geom::Color;
     use ui_style::{Capability, MetricsSet, MotionTable, RoleDict};
 
     fn pack(material: Option<Material>, device: Capability) -> Style {

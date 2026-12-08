@@ -1,0 +1,558 @@
+/* The properties this front end implements. Most examples compose with the view
+   builder, whose inline layout values win over these; the sheet also states gap,
+   justify-content, sizing, margin, position, inset and overflow where it can. */
+
+@layer base, components, app;
+
+@layer base {
+    * {
+        transition: background-color 300ms linear, color 300ms linear;
+    }
+}
+   
+.page {
+    --accent: hsl(262.1deg 83.3% 57.8%);
+    background-color: #eef1f6;
+    overflow-x: hidden;
+    overflow-y: auto;
+    padding: 16px 4px 26px;
+    min-height: 0;
+}
+
+.demo-shell {
+    background-color: #eef1f6;
+    padding: 24px;
+    gap: 10px;
+    color: #0f172a;
+}
+
+.demo-heading { font-size: 24px; font-weight: 700; }
+.demo-tabs { gap: 10px; }
+.demo-tabs > .demo-action { flex: 1 1 0; min-width: 0; }
+.demo-controls { gap: 10px; }
+.demo-controls > .demo-action { flex: 1 1 0; min-width: 0; }
+.demo-columns { gap: 16px; }
+.acceptance-stack { gap: 16px; }
+
+.demo-action {
+    background-color: #e2e8f0;
+    color: #0f172a;
+    padding: 10px 14px;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: background-color 300ms linear, color 300ms linear;
+}
+.demo-action:hover { background-color: #c7d2fe; }
+.demo-action:active { background-color: #a5b4fc; }
+.demo-action.selected { background-color: #4338ca; color: #ffffff; }
+.demo-action:focus-visible, .focus-heading:focus {
+    outline: 2px solid #7c3aed;
+    outline-offset: 2px;
+}
+.focus-stage { gap: 10px; padding: 12px; border: 1px dashed #94a3b8; }
+.focus-heading { padding: 10px; font-size: 18px; }
+.projection-card { padding: 16px; gap: 10px; border: 2px solid; }
+.projection-accent { color: #7c3aed; border-radius: 12px; }
+.projection-output { gap: 8px; }
+.scroll-viewport {
+    height: 240px;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    scroll-behavior: smooth;
+    padding: 8px;
+    gap: 8px;
+    border: 1px solid #94a3b8;
+    border-radius: 10px;
+}
+.scroll-chain-auto { overscroll-behavior: auto; }
+.scroll-chain-contain { overscroll-behavior: contain; }
+.scroll-chain-none { overscroll-behavior: none; }
+.scroll-row { padding: 12px; background-color: #e0e7ff; color: #1e293b; }
+.scroll-footer { margin: 260px 0px 0px; padding: 16px; background-color: #e0e7ff; color: #1e293b; }
+.inheritance-stage {
+    padding: 20px;
+    gap: 12px;
+    color: #2563eb;
+    font-size: 18px;
+    transition: color 900ms linear, font-size 900ms linear;
+}
+.inheritance-stage:hover { color: #db2777; font-size: 24px; }
+.fixed-font-bridge { font-size: 16px; gap: 12px; }
+.inherited-ink { border: 2px solid currentColor; padding: 0.6em; }
+.local-ink { color: #0f766e; border: 2px solid currentColor; padding: 0.6em; }
+.presence-stage { min-height: 190px; padding: 16px; }
+.presence-card { padding: 16px; gap: 12px; background-color: #e0e7ff; color: #1e293b; border-radius: 12px; }
+.sample-enter-from, .sample-leave-to { opacity: 0; transform: translateX(40px) scale(0.96); }
+.sample-enter-to, .sample-leave-from { opacity: 1; transform: translateX(0px) scale(1); }
+.sample-enter-active, .sample-leave-active { transition: opacity 700ms linear, transform 700ms linear; }
+
+.split {
+    flex: 1 1 0;
+    min-width: 0;
+}
+
+.card {
+    background-color: #ffffff;
+    box-shadow: 0.22em 0.29em 0.57em 0 rgba(15, 23, 42, 0.14);
+    border-radius: 14px;
+    gap: 8px;
+    min-width: 0;
+    padding: 16px;
+}
+
+.card-title {
+    color: #0f172a;
+}
+
+.card-description { width: 100%; min-width: 0; overflow-wrap: break-word; }
+
+.muted {
+    color: #64748b;
+}
+
+.input-columns {
+    gap: 16px;
+}
+
+.input-group {
+    gap: 6px;
+}
+
+.text-input {
+    width: 100%;
+    min-width: 0;
+    height: 44px;
+    box-sizing: border-box;
+    padding: 10px 12px;
+    border: 1px solid #94a3b8;
+    border-radius: 8px;
+    background-color: #f8fafc;
+    color: #0f172a;
+    font-size: 16px;
+    line-height: 22px;
+    overflow: hidden;
+    cursor: text;
+    transition: border-color 300ms linear, background-color 300ms linear;
+}
+
+.text-input:hover {
+    border-color: #64748b;
+}
+
+.text-input::placeholder {
+    color: #64748b;
+    font-style: italic;
+    font-size: 14px;
+    opacity: 0.85;
+}
+
+.text-input:focus::placeholder {
+    color: var(--accent);
+    opacity: 1;
+}
+
+.text-input:placeholder-shown {
+    border-style: dashed;
+}
+
+.multiline-input {
+    height: 112px;
+    overflow-wrap: break-word;
+}
+
+.text-input:focus {
+    border-color: var(--accent);
+    background-color: #ffffff;
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+.input-actions {
+    gap: 12px;
+    align-items: center;
+}
+
+.input-value {
+    flex: 1 1 0;
+    min-width: 0;
+    color: #64748b;
+    font-size: 13px;
+}
+
+.swatch {
+    border-radius: 10px;
+    padding: 12px 14px;
+    flex: 1 1 0;
+    min-width: 0;
+}
+
+.text-display {
+    width: 100%;
+    font-size: 30px;
+    font-weight: 700;
+    letter-spacing: 1px;
+    word-spacing: 2px;
+    line-height: 110%;
+    text-align: center;
+    transition:
+        font-size 300ms linear,
+        letter-spacing 300ms linear,
+        word-spacing 300ms linear;
+}
+
+.text-display:hover {
+    font-size: 36px;
+    letter-spacing: 3px;
+    word-spacing: 8px;
+}
+
+.text-body {
+    width: 70%;
+    font-size: 12px;
+    line-height: 1.7;
+    text-indent: 18px;
+}
+
+.text-clamp {
+    width: 220px;
+    font-size: 12px;
+    line-clamp: 2;
+}
+
+.text-mono {
+    font-family: monospace;
+    font-size: 12px;
+    font-variant-ligatures: none;
+    white-space: nowrap;
+}
+
+.text-numeric {
+    font-size: 12px;
+    font-variant-numeric: tabular-nums slashed-zero;
+}
+
+.text-decor {
+    font-size: 12px;
+    text-decoration: underline line-through wavy;
+}
+
+.text-decor:hover {
+    text-decoration-style: double;
+}
+
+.text-decor-parent {
+    font-size: 14px;
+    color: #2563eb;
+    text-decoration: underline wavy;
+}
+
+.text-decor-child {
+    color: #7c3aed;
+    text-decoration: underline double;
+}
+
+.text-decor-solid {
+    text-decoration: underline solid;
+}
+
+.text-decor-dotted {
+    text-decoration: underline dotted;
+}
+
+.text-decor-dashed {
+    text-decoration: underline dashed;
+}
+
+.sky {
+    background-color: #2563eb;
+    color: #ffffff;
+}
+
+.mint {
+    background-color: #10b981;
+    color: #052e1b;
+}
+
+.gradient {
+    background-color: #7c3aed;
+    background-image: linear-gradient(to right, hsl(221.2deg 83.2% 53.3%), hwb(262.1deg 22.7% 7.1%));
+    color: #ffffff;
+}
+
+.amber {
+    background-color: #f59e0b;
+    color: #3a2503;
+}
+
+.faded {
+    opacity: 0.45;
+}
+
+.framed {
+    background-color: #e2e8f0;
+    box-shadow: inset 3px 2px 6px rgba(15, 23, 42, 0.3);
+    border-radius: 12px;
+    box-sizing: content-box;
+    color: #64748b;
+    border: 2px solid;
+    padding: 6px;
+    width: calc(70% - 12px);
+    min-width: max(200px, 240px);
+    max-width: 100%;
+    transition: color 300ms linear, border 300ms linear;
+}
+
+.framed:hover {
+    color: #2563eb;
+    border-color: #2563eb;
+    border-width: 4px;
+}
+
+.inset {
+    background-color: #ffffff;
+    border-radius: 8px;
+    margin: 10px;
+    padding: 10px 16px;
+    height: 44px;
+}
+
+.outlined {
+    background-color: #f8fafc;
+    color: #0f172a;
+    border-radius: 12px;
+    margin: 14px 12px;
+    padding: 10px 16px;
+    outline: 2px solid transparent;
+    outline-offset: 0;
+    transition:
+        outline-color 300ms linear,
+        outline-width 300ms linear,
+        outline-offset 300ms linear;
+}
+
+.outlined:hover {
+    outline: 4px solid #7c3aed;
+    outline-offset: 6px;
+}
+
+.ratio-box {
+    width: 100%;
+    max-width: 320px;
+    box-sizing: border-box;
+    aspect-ratio: 16 / 9;
+    background-color: #0f172a;
+    color: #f8fafc;
+    border-radius: 12px;
+    padding: 12px;
+}
+
+.pattern-box {
+    background-color: #f8fafc;
+    color: #0f172a;
+    border: 2px dashed #2563eb;
+    border-radius: 10px;
+    margin: 14px 12px;
+    padding: 10px 16px;
+    transition: border-color 200ms linear;
+}
+
+.pattern-box:hover {
+    border-style: dotted;
+    border-color: #7c3aed;
+}
+
+@layer components {
+    @button {
+        background-color: #2563eb;
+        color: #ffffff;
+        padding: 10px 16px;
+        border-radius: 10px;
+        cursor: pointer;
+        transition: background-color 300ms linear, border-radius 300ms linear;
+    }
+
+    @button:hover {
+        background-color: #1d4ed8;
+    }
+
+    @button:active {
+        background-color: #38bdf8;
+        border-radius: 4px;
+    }
+
+    @button:focus-visible {
+        background-color: #7c3aed;
+    }
+}
+
+.hover-card {
+    background-color: #e0e7ff;
+    border-radius: 10px;
+    padding: 12px 16px;
+    transition: background-color 120ms linear;
+}
+
+.states-row {
+    align-items: center;
+}
+
+.transform-card {
+    background-color: #fff7ed;
+    border-radius: 12px;
+    padding: 14px 18px;
+    transform: scale(1, 1);
+    transition: transform 400ms linear;
+}
+
+.transform-card:hover {
+    transform: rotate(-4deg) scale(1.06, 0.96);
+}
+
+.hover-card:hover {
+    background-color: #a5b4fc;
+}
+
+.list {
+    background-color: #f8fafc;
+    border-radius: 10px;
+    padding: 6px;
+}
+
+.list > .row {
+    padding: 7px 10px;
+    border-radius: 6px;
+    transition: background-color 200ms linear;
+}
+
+.list .row-label {
+    color: #334155;
+}
+
+.list > .row:first-child {
+    background-color: #eff6ff;
+}
+
+.list > .row:first-child .row-label {
+    color: #1d4ed8;
+}
+
+.list > .row:hover {
+    background-color: #dbeafe;
+}
+
+.list > .row:last-child {
+    opacity: 0.55;
+}
+
+.accent {
+    background-color: var(--accent);
+    color: #ffffff;
+    padding: 10px 16px;
+    border-radius: 10px;
+}
+
+.fallback {
+    background-color: var(--missing, #db2777);
+    color: #ffffff;
+    padding: 10px 16px;
+    border-radius: 10px;
+}
+
+.badge {
+    background-color: #0f172a;
+    color: #f8fafc;
+    padding: 4px 8px;
+    border-radius: 6px;
+}
+
+.pass-through {
+    pointer-events: none;
+}
+
+.cursor-text {
+    cursor: text;
+}
+
+.cursor-move {
+    cursor: move;
+}
+
+@media (prefers-color-scheme: dark) {
+    .demo-shell { background-color: #0b1220; color: #e2e8f0; }
+    .text-input {
+        background-color: #0f172a;
+        color: #e2e8f0;
+        border-color: #475569;
+    }
+
+    .text-input:focus {
+        background-color: #1e293b;
+        border-color: var(--accent);
+    }
+
+    .input-value {
+        color: #94a3b8;
+    }
+    .page {
+        background-color: #0b1220;
+    }
+
+    .card {
+        background-color: #151d2d;
+    }
+
+    .card-title {
+        color: #e2e8f0;
+    }
+
+    .muted {
+        color: #94a3b8;
+    }
+
+    .framed {
+        background-color: #1e293b;
+        color: #94a3b8;
+    }
+
+    .inset {
+        background-color: #0f172a;
+    }
+
+    .list {
+        background-color: #111827;
+    }
+
+    .list > .row {
+        background-color: transparent;
+    }
+
+    .list > .row:first-child {
+        background-color: #172554;
+    }
+
+    .list > .row:first-child .row-label {
+        color: #93c5fd;
+    }
+
+    .list .row-label {
+        color: #cbd5e1;
+    }
+
+    .list > .row:hover {
+        background-color: #1e3a8a;
+    }
+
+    .hover-card {
+        background-color: #312e81;
+        color: #e0e7ff;
+    }
+
+    .hover-card:hover {
+        background-color: #4338ca;
+    }
+
+    .transform-card {
+        background-color: #2a2115;
+    }
+}

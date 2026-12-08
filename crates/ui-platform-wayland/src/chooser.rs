@@ -138,7 +138,8 @@ impl PortalChooser {
             .and_then(|proxy| proxy.get_property::<u32>("version"))
             .map_err(|error| format!("the FileChooser portal is unavailable: {error}"))?;
             if version < MIN_VERSION {
-                let reason = format!("the FileChooser portal is version {version}, need {MIN_VERSION}");
+                let reason =
+                    format!("the FileChooser portal is version {version}, need {MIN_VERSION}");
                 self.unavailable = Some(reason.clone());
                 return Err(reason);
             }
@@ -168,16 +169,16 @@ fn run(
     let body = ("", title.as_str(), &options);
 
     let request_proxy = request_proxy(connection, request_path(connection, token))?;
-    let mut response = request_proxy
-        .receive_signal("Response")
-        .map_err(|error| ChooserError::Failed(format!("cannot watch the portal request: {error}")))?;
+    let mut response = request_proxy.receive_signal("Response").map_err(|error| {
+        ChooserError::Failed(format!("cannot watch the portal request: {error}"))
+    })?;
     portal_proxy(connection)?
         .call_noreply(method, &body)
         .map_err(start_error)?;
 
-    let message = response.next().ok_or_else(|| {
-        ChooserError::Failed("the portal request stream closed".to_string())
-    })?;
+    let message = response
+        .next()
+        .ok_or_else(|| ChooserError::Failed("the portal request stream closed".to_string()))?;
     let (code, results): (u32, HashMap<String, OwnedValue>) = message
         .body()
         .deserialize()
@@ -206,7 +207,9 @@ fn selection_from(
     let mut paths = Vec::with_capacity(uris.len());
     for uri in uris {
         let path = file_uri_to_path(&uri).ok_or_else(|| {
-            ChooserError::Failed(format!("the portal answered a URI this chooser cannot use: {uri}"))
+            ChooserError::Failed(format!(
+                "the portal answered a URI this chooser cannot use: {uri}"
+            ))
         })?;
         paths.push(path);
     }
@@ -216,7 +219,12 @@ fn selection_from(
     let filter = results
         .get("current_filter")
         .and_then(structure_name)
-        .and_then(|label| request.filters.iter().position(|filter| filter.label == label));
+        .and_then(|label| {
+            request
+                .filters
+                .iter()
+                .position(|filter| filter.label == label)
+        });
     Ok(ChooserSelection {
         paths,
         filter,
@@ -360,13 +368,8 @@ fn request_proxy(
     connection: &zbus::blocking::Connection,
     path: String,
 ) -> Result<zbus::blocking::Proxy<'static>, ChooserError> {
-    zbus::blocking::Proxy::new_owned(
-        connection.clone(),
-        DESKTOP_DEST,
-        path,
-        REQUEST_IFACE,
-    )
-    .map_err(start_error)
+    zbus::blocking::Proxy::new_owned(connection.clone(), DESKTOP_DEST, path, REQUEST_IFACE)
+        .map_err(start_error)
 }
 
 fn start_error(error: zbus::Error) -> ChooserError {

@@ -48,7 +48,7 @@ fn taskbar_edge(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<u32>
 
 #[cfg(windows)]
 fn windows_main() -> Result<(), String> {
-    use ui_core::geom::{Insets, Rect};
+    use ui_core::foundation::geom::{Insets, Rect};
     use ui_platform::window::{
         Anchor, AutoHide, ExclusiveZone, KeyboardMode, Layer, LayerSpec, SurfaceSpec,
     };
@@ -78,8 +78,8 @@ fn windows_main() -> Result<(), String> {
     // A window the manager places, opened first: it is what makes the process per-monitor
     // DPI aware before the monitor is read, and it gives click-through somewhere to land.
     let mut window = Win32Window::new(SurfaceSpec::window(
-        "crabsnap-win32-layers",
-        "crabsnap — layers probe",
+        "ui-win32-layers",
+        "ui — layers probe",
         (360, 240),
     ))
     .map_err(|error| error.to_string())?;
@@ -114,7 +114,7 @@ fn windows_main() -> Result<(), String> {
 
     // A toolbar-shaped layer: top-left, a fixed size, and a margin that is its position.
     let mut toolbar = Win32Window::new(SurfaceSpec::layer(
-        "crabsnap-win32-layers",
+        "ui-win32-layers",
         "probe.toolbar",
         LayerSpec {
             output: None,
@@ -195,7 +195,7 @@ fn windows_main() -> Result<(), String> {
         ),
     ] {
         let placed = Win32Window::new(SurfaceSpec::layer(
-            "crabsnap-win32-layers",
+            "ui-win32-layers",
             "probe.output",
             LayerSpec {
                 output: Some(output),
@@ -213,7 +213,7 @@ fn windows_main() -> Result<(), String> {
     // A surface whose picture is the screen asks for the whole monitor: two rows short would
     // squeeze that picture, and a pointer would name a pixel it is not over.
     let covering = Win32Window::new(SurfaceSpec::layer(
-        "crabsnap-win32-layers",
+        "ui-win32-layers",
         "probe.covering",
         LayerSpec {
             auto_hide: AutoHide::Cover,
@@ -308,7 +308,7 @@ fn windows_main() -> Result<(), String> {
 
     // An exclusive layer asks for the keyboard and activates on a click anywhere.
     let exclusive = Win32Window::new(SurfaceSpec::layer(
-        "crabsnap-win32-layers",
+        "ui-win32-layers",
         "probe.overlay",
         LayerSpec {
             level: Layer::Overlay,
@@ -360,7 +360,7 @@ fn windows_main() -> Result<(), String> {
     // The one thing a pointer-following surface cannot get from the engine: a still pointer
     // builds no frame, so the hand-back has to happen where the window sees the leave.
     let mut following = Win32Window::new(SurfaceSpec::layer(
-        "crabsnap-win32-layers",
+        "ui-win32-layers",
         "probe.follow",
         LayerSpec {
             output: None,

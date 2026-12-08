@@ -20,12 +20,12 @@ fn main() {
 fn windows_main() -> Result<(), String> {
     use std::time::Duration;
 
-    use ui_core::geom::{Color, Corners};
+    use ui_core::foundation::geom::{Color, Corners};
     use ui_core::{Id, NodeKind, SizeClass};
+    use ui_platform::Container;
     use ui_platform::app::{
         App, AppCtx, AppOptions, Root, Script, WindowCtx, WindowId, WindowOptions,
     };
-    use ui_platform::Container;
     use ui_platform_win32::Win32Backend;
 
     /// One app, one scene per window: each window gets a colour of its own and a bar that
@@ -82,8 +82,8 @@ fn windows_main() -> Result<(), String> {
         .and_then(|value| value.parse::<f32>().ok())
         .unwrap_or(5.0);
     let options = AppOptions::new(WindowOptions::window(
-        "crabsnap-two-windows",
-        "crabsnap — first window",
+        "ui-two-windows",
+        "ui — first window",
         (640, 400),
     ))
     .with_script(Script {
@@ -91,24 +91,20 @@ fn windows_main() -> Result<(), String> {
         heartbeat: true,
         ..Script::default()
     });
-    ui_platform::runner::run(
-        Box::new(Win32Backend::new()),
-        options,
-        |ctx| {
-            let first = ctx
-                .windows()
-                .first()
-                .copied()
-                .ok_or("the first window was not opened")?;
-            let second = ctx
-                .open_window(WindowOptions::window(
-                    "crabsnap-two-windows",
-                    "crabsnap — second window",
-                    (420, 320),
-                ))
-                .id();
-            println!("opened windows {first:?} and {second:?}");
-            Ok(Pulse { first })
-        },
-    )
+    ui_platform::runner::run(Box::new(Win32Backend::new()), options, |ctx| {
+        let first = ctx
+            .windows()
+            .first()
+            .copied()
+            .ok_or("the first window was not opened")?;
+        let second = ctx
+            .open_window(WindowOptions::window(
+                "ui-two-windows",
+                "ui — second window",
+                (420, 320),
+            ))
+            .id();
+        println!("opened windows {first:?} and {second:?}");
+        Ok(Pulse { first })
+    })
 }

@@ -91,8 +91,9 @@ const RECT_ATTRS: &[(&str, i32)] = &[
     ("a_stops", 4),
     ("a_extent", 2),
     ("a_border_w", 1),
-    ("a_notch", 2),
-    ("a_flip", 2),
+    ("a_ranges", 4),
+    ("a_m", 4),
+    ("a_t", 2),
 ];
 
 impl ProgramKey {
@@ -152,7 +153,14 @@ impl ProgramKey {
                 required: CLIP,
             },
             Self::Sectors => ProgramSpec {
-                attributes: &[("a_centre", 2), ("a_geom", 4), ("a_fill", 4), ("a_caps", 1)],
+                attributes: &[
+                    ("a_centre", 2),
+                    ("a_geom", 4),
+                    ("a_fill", 4),
+                    ("a_caps", 1),
+                    ("a_m", 4),
+                    ("a_t", 2),
+                ],
                 required: CLIP,
             },
             Self::Ellipses => ProgramSpec {
@@ -162,15 +170,31 @@ impl ProgramKey {
                     ("a_width", 1),
                     ("a_fill", 4),
                     ("a_stroke", 4),
+                    ("a_m", 4),
+                    ("a_t", 2),
                 ],
                 required: CLIP,
             },
             Self::Lines => ProgramSpec {
-                attributes: &[("a_from", 2), ("a_to", 2), ("a_width", 1), ("a_fill", 4)],
+                attributes: &[
+                    ("a_from", 2),
+                    ("a_to", 2),
+                    ("a_width", 1),
+                    ("a_fill", 4),
+                    ("a_m", 4),
+                    ("a_t", 2),
+                ],
                 required: CLIP,
             },
             Self::Glyphs => ProgramSpec {
-                attributes: &[("a_rect", 4), ("a_atlas", 4), ("a_color", 4), ("a_kind", 1)],
+                attributes: &[
+                    ("a_rect", 4),
+                    ("a_atlas", 4),
+                    ("a_color", 4),
+                    ("a_kind", 1),
+                    ("a_m", 4),
+                    ("a_t", 2),
+                ],
                 required: &[
                     "u_viewport",
                     "u_atlas_size",
@@ -188,16 +212,27 @@ impl ProgramKey {
                     ("a_rect", 4),
                     ("a_radius", 4),
                     ("a_colour", 4),
-                    ("a_soft", 2),
+                    ("a_blur", 1),
+                    ("a_offset", 2),
                     ("a_shape", 1),
                     ("a_ring", 1),
                     ("a_cut", 4),
+                    ("a_cut_radius", 4),
                     ("a_inset", 1),
+                    ("a_m", 4),
+                    ("a_t", 2),
                 ],
                 required: CLIP,
             },
             Self::Images => ProgramSpec {
-                attributes: &[("a_rect", 4), ("a_radius", 4), ("a_uv", 4), ("a_shape", 1)],
+                attributes: &[
+                    ("a_rect", 4),
+                    ("a_radius", 4),
+                    ("a_uv", 4),
+                    ("a_shape", 1),
+                    ("a_m", 4),
+                    ("a_t", 2),
+                ],
                 required: &[
                     "u_viewport",
                     "u_image",
@@ -353,4 +388,23 @@ pub(crate) fn new_program(device: &mut dyn Device, key: ProgramKey) -> Result<Pr
         id,
         uniforms: Uniforms::query(device, id),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_program_fits_the_vertex_attribute_limit() {
+        // OpenGL guarantees sixteen vertex attributes. `a_unit` takes one, so an
+        // instance layout may declare at most fifteen. A seventeenth attribute makes
+        // Mesa reuse a location and the program fails to link instead of drawing.
+        for key in ProgramKey::ALL {
+            let attributes = key.spec().attributes.len() + 1;
+            assert!(
+                attributes <= 16,
+                "{key:?} needs {attributes} vertex attributes; the guaranteed limit is 16"
+            );
+        }
+    }
 }

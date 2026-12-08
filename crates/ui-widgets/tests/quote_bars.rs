@@ -6,8 +6,8 @@
 //! the real bar one column right, and rounded the ends of both where the run broke.
 
 use ui_core::Id;
-use ui_core::draw::Shape;
-use ui_core::geom::{Color, Corners, Rect};
+use ui_core::foundation::geom::{Color, Corners, Rect};
+use ui_core::render::draw::Shape;
 use ui_platform::{App, AppLoop, Element};
 
 const DOC: Id = Id::str("quote-bars");

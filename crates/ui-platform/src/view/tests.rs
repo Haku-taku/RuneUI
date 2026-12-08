@@ -4,7 +4,7 @@ mod contracts {
     use crate::present::OffscreenTarget;
     use crate::view::*;
     use ui_core::Decl;
-    use ui_core::geom::{Color, Corners};
+    use ui_core::foundation::geom::{Color, Corners};
     use ui_core::layout::{AxisSize, Grow, SizeClass};
 
     /// Records which node the keyboard activated.
@@ -24,8 +24,8 @@ mod contracts {
             }
             .view(f)
         }
-        fn changed(&mut self, id: Id, change: ui_core::change::Change) -> bool {
-            use ui_core::change::Change as C;
+        fn changed(&mut self, id: Id, change: ui_core::input::change::Change) -> bool {
+            use ui_core::input::change::Change as C;
             match change {
                 C::Activated => self.activated.push(id),
                 C::Value(v) => self.scrolled.push((id, -v as f32)),
@@ -55,8 +55,9 @@ mod contracts {
             &self,
             state: &crate::WidgetState,
             _bounds: Rect,
-        ) -> Option<ui_core::change::Change> {
-            (state.activation() && !state.disabled).then_some(ui_core::change::Change::Activated)
+        ) -> Option<ui_core::input::change::Change> {
+            (state.activation() && !state.disabled)
+                .then_some(ui_core::input::change::Change::Activated)
         }
     }
 
@@ -64,9 +65,9 @@ mod contracts {
         Decl {
             id: Id::str("bar"),
             kind: NodeKind::Box,
-            shapes: vec![ui_core::draw::Shape::Box {
-                corners: ui_core::geom::Corners::ZERO,
-                fill: ui_core::geom::Color::WHITE,
+            shapes: vec![ui_core::render::draw::Shape::Box {
+                corners: ui_core::foundation::geom::Corners::ZERO,
+                fill: ui_core::foundation::geom::Color::WHITE,
                 gradient: None,
                 border: None,
                 shadow: None,
@@ -81,7 +82,7 @@ mod contracts {
             },
             ink_margin: Insets::ZERO,
             box_model: Default::default(),
-            offset: ui_core::geom::Point::new(0.0, 0.0),
+            offset: ui_core::foundation::geom::Point::new(0.0, 0.0),
             paint: ui_core::tree::PaintDecl::NONE,
             transitions: ui_core::tree::PaintTransitions::NONE,
             cursor: None,
@@ -117,9 +118,9 @@ mod contracts {
                 root = root.child_decl(Decl {
                     id: Id::str("extra"),
                     kind: NodeKind::Box,
-                    shapes: vec![ui_core::draw::Shape::Box {
-                        corners: ui_core::geom::Corners::ZERO,
-                        fill: ui_core::geom::Color::WHITE,
+                    shapes: vec![ui_core::render::draw::Shape::Box {
+                        corners: ui_core::foundation::geom::Corners::ZERO,
+                        fill: ui_core::foundation::geom::Color::WHITE,
                         gradient: None,
                         border: None,
                         shadow: None,
@@ -129,7 +130,7 @@ mod contracts {
                     size_class: SizeClass::fixed(50.0, 30.0),
                     ink_margin: Insets::ZERO,
                     box_model: Default::default(),
-                    offset: ui_core::geom::Point::new(0.0, 0.0),
+                    offset: ui_core::foundation::geom::Point::new(0.0, 0.0),
                     paint: ui_core::tree::PaintDecl::NONE,
                     transitions: ui_core::tree::PaintTransitions::NONE,
                     cursor: None,
@@ -167,8 +168,8 @@ mod contracts {
             )
         }
 
-        fn changed(&mut self, _id: Id, change: ui_core::change::Change) -> bool {
-            if let ui_core::change::Change::Text(next) = change {
+        fn changed(&mut self, _id: Id, change: ui_core::input::change::Change) -> bool {
+            if let ui_core::input::change::Change::Text(next) = change {
                 self.seen.borrow_mut().push(next.clone());
                 self.text = next;
             }
@@ -230,7 +231,7 @@ mod contracts {
         });
         let mut target = OffscreenTarget::new(200, 120);
         lp.frame(&mut target, None);
-        let pos = ui_core::geom::Point::new(20.0, 20.0);
+        let pos = ui_core::foundation::geom::Point::new(20.0, 20.0);
         lp.dispatch(ui_core::Event::PointerPressed {
             pos,
             button: ui_core::PointerButton::Primary,
@@ -270,14 +271,14 @@ mod contracts {
                 let mut root = Decl::container(Id::str("root"), NodeKind::Box)
                     .size(SizeClass::fixed(200.0, 120.0))
                     .sense(ui_core::Sense::CLICK)
-                    .background(ui_core::geom::Color::WHITE, Corners::ZERO);
+                    .background(ui_core::foundation::geom::Color::WHITE, Corners::ZERO);
                 if self.open {
                     root = root.child(
                         Decl::container(Id::str("field"), NodeKind::Row)
                             .size(SizeClass::fixed(100.0, 40.0))
                             .sense(ui_core::Sense::CLICK | ui_core::Sense::FOCUSABLE)
                             .background(
-                                ui_core::geom::Color::from_rgba8(20, 20, 20, 255),
+                                ui_core::foundation::geom::Color::from_rgba8(20, 20, 20, 255),
                                 Corners::ZERO,
                             )
                             .text_input(self.text.clone()),
@@ -290,10 +291,10 @@ mod contracts {
                 &self,
                 state: &crate::WidgetState,
                 _bounds: Rect,
-            ) -> Option<ui_core::change::Change> {
+            ) -> Option<ui_core::input::change::Change> {
                 state
                     .activation()
-                    .then_some(ui_core::change::Change::Activated)
+                    .then_some(ui_core::input::change::Change::Activated)
             }
         }
         impl App for Opening {
@@ -307,10 +308,10 @@ mod contracts {
                 })
             }
 
-            fn changed(&mut self, _id: Id, change: ui_core::change::Change) -> bool {
+            fn changed(&mut self, _id: Id, change: ui_core::input::change::Change) -> bool {
                 match change {
-                    ui_core::change::Change::Activated => self.open = true,
-                    ui_core::change::Change::Text(next) => {
+                    ui_core::input::change::Change::Activated => self.open = true,
+                    ui_core::input::change::Change::Text(next) => {
                         self.seen.borrow_mut().push(next.clone());
                         self.text = next;
                     }
@@ -330,7 +331,7 @@ mod contracts {
         lp.frame(&mut target, None);
         assert_eq!(lp.focused(), None, "nothing has a field yet");
 
-        let pos = ui_core::geom::Point::new(20.0, 20.0);
+        let pos = ui_core::foundation::geom::Point::new(20.0, 20.0);
         let button = ui_core::PointerButton::Primary;
         lp.dispatch(ui_core::Event::PointerPressed { pos, button });
         lp.dispatch(ui_core::Event::PointerReleased { pos, button });
@@ -361,7 +362,7 @@ mod contracts {
         });
         let mut target = OffscreenTarget::new(200, 120);
         lp.frame(&mut target, None);
-        let pos = ui_core::geom::Point::new(20.0, 20.0);
+        let pos = ui_core::foundation::geom::Point::new(20.0, 20.0);
         let button = ui_core::PointerButton::Primary;
         lp.dispatch(ui_core::Event::PointerPressed { pos, button });
         lp.dispatch(ui_core::Event::PointerReleased { pos, button });
@@ -585,6 +586,8 @@ mod contracts {
             data: NodeData::Text {
                 ink: Color::BLACK,
                 block: std::sync::Arc::new(ui_core::TextBlock {
+                    overflow_wrap: Default::default(),
+                    base_style: None,
                     runs: vec![ui_core::TextRun::new(
                         "drag across this paragraph to select it",
                         ui_core::TextStyle::new(14.0),
@@ -598,6 +601,7 @@ mod contracts {
                     input_base: None,
                     line_numbers: None,
                     structures: Vec::new(),
+                    decorations: Default::default(),
                 }),
                 caret: None,
                 selection: None,
@@ -614,10 +618,10 @@ mod contracts {
             },
             ink_margin: Insets::ZERO,
             box_model: ui_core::layout::BoxModel {
-                padding: Insets::all(pad),
+                padding: Insets::all(pad).into(),
                 ..ui_core::layout::BoxModel::default()
             },
-            offset: ui_core::geom::Point::new(0.0, 0.0),
+            offset: ui_core::foundation::geom::Point::new(0.0, 0.0),
             paint: ui_core::tree::PaintDecl::NONE,
             transitions: ui_core::tree::PaintTransitions::NONE,
             cursor: None,
@@ -660,8 +664,8 @@ mod contracts {
         let mut lp = AppLoop::new(TwoParagraphs);
         let mut target = OffscreenTarget::new(600, 120);
         lp.frame(&mut target, None);
-        let from = ui_core::geom::Point::new(120.0, 10.0);
-        let to = ui_core::geom::Point::new(120.0, 38.0);
+        let from = ui_core::foundation::geom::Point::new(120.0, 10.0);
+        let to = ui_core::foundation::geom::Point::new(120.0, 38.0);
         lp.dispatch(ui_core::Event::PointerPressed {
             pos: from,
             button: ui_core::PointerButton::Primary,
@@ -749,19 +753,19 @@ mod contracts {
         let mut lp = AppLoop::new(TextInBox);
         lp.frame(&mut target, None);
 
-        let over_text = ui_core::geom::Point::new(30.0, 10.0);
+        let over_text = ui_core::foundation::geom::Point::new(30.0, 10.0);
         lp.dispatch(ui_core::Event::PointerMoved { pos: over_text });
         let out = lp.frame_with_dt(&mut target, Some(over_text), 0.0);
         assert_eq!(
             out.cursor,
-            ui_core::CursorShape::Text,
+            ui_core::CursorIcon::Shape(ui_core::CursorShape::Text),
             "a selectable paragraph answers with the text cursor on its own"
         );
 
         // Same hovered node, different shape: only the shape comparison can demand this.
         // The flag survives a frame, so what the hover move set is taken and dropped first.
         let _ = lp.take_dispatched();
-        let over_box = ui_core::geom::Point::new(300.0, 80.0);
+        let over_box = ui_core::foundation::geom::Point::new(300.0, 80.0);
         lp.dispatch(ui_core::Event::PointerMoved { pos: over_box });
         assert!(
             lp.take_dispatched(),
@@ -770,7 +774,7 @@ mod contracts {
         let out = lp.frame_with_dt(&mut target, Some(over_box), 0.0);
         assert_eq!(
             out.cursor,
-            ui_core::CursorShape::Arrow,
+            ui_core::CursorIcon::Shape(ui_core::CursorShape::Arrow),
             "off the text the box's own shape applies"
         );
     }
@@ -782,7 +786,7 @@ mod contracts {
         let mut lp = AppLoop::new(TwoParagraphs);
         let mut target = OffscreenTarget::new(600, 120);
         lp.frame(&mut target, None);
-        let from = ui_core::geom::Point::new(120.0, 10.0);
+        let from = ui_core::foundation::geom::Point::new(120.0, 10.0);
         lp.dispatch(ui_core::Event::PointerPressed {
             pos: from,
             button: ui_core::PointerButton::Primary,
@@ -797,7 +801,7 @@ mod contracts {
         }));
         // Inside the second paragraph's middle, not its start (a range with an empty head
         // block is dropped) nor its bottom edge where the offset clamps to the end.
-        let to = ui_core::geom::Point::new(560.0, 36.0);
+        let to = ui_core::foundation::geom::Point::new(560.0, 36.0);
         lp.dispatch(ui_core::Event::PointerMoved { pos: to });
         assert!(
             lp.dispatch(ui_core::Event::PointerPressed {
@@ -832,20 +836,20 @@ mod contracts {
         let mut target = OffscreenTarget::new(600, 120);
         lp.frame(&mut target, None);
         lp.dispatch(ui_core::Event::PointerPressed {
-            pos: ui_core::geom::Point::new(1.0, y),
+            pos: ui_core::foundation::geom::Point::new(1.0, y),
             button,
         });
         lp.dispatch(ui_core::Event::PointerMoved {
-            pos: ui_core::geom::Point::new(220.0, y),
+            pos: ui_core::foundation::geom::Point::new(220.0, y),
         });
         lp.dispatch(ui_core::Event::PointerReleased {
-            pos: ui_core::geom::Point::new(220.0, y),
+            pos: ui_core::foundation::geom::Point::new(220.0, y),
             button,
         });
         let selected = lp.selected_text().expect("the drag selected text");
         let ends = lp.selection().expect("the selection survives the release");
 
-        let inside = ui_core::geom::Point::new(60.0, y);
+        let inside = ui_core::foundation::geom::Point::new(60.0, y);
         lp.dispatch(ui_core::Event::PointerMoved { pos: inside });
         lp.dispatch(ui_core::Event::PointerPressed {
             pos: inside,
@@ -857,7 +861,7 @@ mod contracts {
             "a press inside the selection leaves it alone"
         );
         lp.dispatch(ui_core::Event::PointerMoved {
-            pos: ui_core::geom::Point::new(inside.x + 40.0, y),
+            pos: ui_core::foundation::geom::Point::new(inside.x + 40.0, y),
         });
         let drag = lp
             .take_native_drag()
@@ -887,7 +891,7 @@ mod contracts {
         let mut lp = AppLoop::new(Selectable);
         let mut target = OffscreenTarget::new(600, 120);
         lp.frame(&mut target, None);
-        let at = ui_core::geom::Point::new(60.0, y);
+        let at = ui_core::foundation::geom::Point::new(60.0, y);
         lp.dispatch(ui_core::Event::PointerPressed { pos: at, button });
         lp.dispatch(ui_core::Event::PointerReleased { pos: at, button });
         let start = lp.selection().expect("the click placed a caret");
@@ -905,7 +909,7 @@ mod contracts {
         let range = after.1.range();
         let (from, to) = (range.start, range.end);
         assert_eq!(
-            to, start.1.caret,
+            to, start.1.caret.offset,
             "the click stays at one end of the new range: {after:?}"
         );
         assert!(from < to, "the range reaches left of the click: {after:?}");
@@ -938,7 +942,7 @@ mod contracts {
         let all = lp.selection().expect("select all leaves a range");
         assert!(!all.1.is_collapsed(), "everything is selected");
         lp.dispatch(ui_core::Event::PointerMoved {
-            pos: ui_core::geom::Point::new(10.0, 60.0),
+            pos: ui_core::foundation::geom::Point::new(10.0, 60.0),
         });
         assert_eq!(
             lp.selection(),
@@ -955,15 +959,21 @@ mod contracts {
         // came up.
         let mut lp = AppLoop::new(Selectable);
         let mut target = OffscreenTarget::new(600, 120);
-        lp.frame(&mut target, Some(ui_core::geom::Point::new(500.0, 100.0)));
+        lp.frame(
+            &mut target,
+            Some(ui_core::foundation::geom::Point::new(500.0, 100.0)),
+        );
         lp.dispatch(ui_core::Event::PointerPressed {
-            pos: ui_core::geom::Point::new(1.0, 8.0),
+            pos: ui_core::foundation::geom::Point::new(1.0, 8.0),
             button: ui_core::PointerButton::Primary,
         });
         assert!(lp.take_dispatched(), "the press itself wants a frame");
-        lp.frame(&mut target, Some(ui_core::geom::Point::new(1.0, 8.0)));
+        lp.frame(
+            &mut target,
+            Some(ui_core::foundation::geom::Point::new(1.0, 8.0)),
+        );
         lp.dispatch(ui_core::Event::PointerMoved {
-            pos: ui_core::geom::Point::new(120.0, 8.0),
+            pos: ui_core::foundation::geom::Point::new(120.0, 8.0),
         });
         assert!(
             lp.take_dispatched(),
@@ -994,13 +1004,13 @@ mod contracts {
             )
         }
 
-        fn changed(&mut self, id: Id, change: ui_core::change::Change) -> bool {
+        fn changed(&mut self, id: Id, change: ui_core::input::change::Change) -> bool {
             match change {
-                ui_core::change::Change::Text(next) => {
+                ui_core::input::change::Change::Text(next) => {
                     self.seen.borrow_mut().push(next.clone());
                     self.text = next;
                 }
-                ui_core::change::Change::Activated => self.activated.push(id),
+                ui_core::input::change::Change::Activated => self.activated.push(id),
                 _ => {}
             }
             true
@@ -1046,7 +1056,7 @@ mod contracts {
         });
         let mut target = OffscreenTarget::new(300, 120);
         lp.frame(&mut target, None);
-        let near = ui_core::geom::Point::new(8.0, 20.0);
+        let near = ui_core::foundation::geom::Point::new(8.0, 20.0);
         lp.dispatch(ui_core::Event::PointerPressed {
             pos: near,
             button: ui_core::PointerButton::Primary,
@@ -1057,7 +1067,7 @@ mod contracts {
         });
         let (_, first) = lp.selection().expect("the press left a caret");
         assert!(
-            first.caret < 8,
+            first.caret.offset < 8,
             "the first press sits near the start, got {first:?}"
         );
         // A shift press in the middle of the field extends from the anchor: a text view
@@ -1066,7 +1076,7 @@ mod contracts {
             shift: true,
             ..Default::default()
         }));
-        let far = ui_core::geom::Point::new(120.0, 20.0);
+        let far = ui_core::foundation::geom::Point::new(120.0, 20.0);
         lp.dispatch(ui_core::Event::PointerMoved { pos: far });
         assert!(
             lp.dispatch(ui_core::Event::PointerPressed {
@@ -1082,7 +1092,7 @@ mod contracts {
             "the anchor is where the caret was"
         );
         assert!(
-            !selection.is_collapsed() && selection.caret > selection.anchor,
+            !selection.is_collapsed() && selection.caret.offset > selection.anchor.offset,
             "the head moves to the line end, got {selection:?}"
         );
     }
@@ -1145,7 +1155,7 @@ mod contracts {
         });
         let mut target = OffscreenTarget::new(300, 120);
         lp.frame(&mut target, None);
-        let near = ui_core::geom::Point::new(8.0, 20.0);
+        let near = ui_core::foundation::geom::Point::new(8.0, 20.0);
         lp.dispatch(ui_core::Event::PointerPressed {
             pos: near,
             button: ui_core::PointerButton::Primary,
@@ -1173,7 +1183,7 @@ mod contracts {
         );
 
         // A press during the composition moves the caret, which is where the preedit sits.
-        let far = ui_core::geom::Point::new(120.0, 20.0);
+        let far = ui_core::foundation::geom::Point::new(120.0, 20.0);
         lp.dispatch(ui_core::Event::PointerMoved { pos: far });
         lp.dispatch(ui_core::Event::PointerPressed {
             pos: far,
@@ -1213,7 +1223,7 @@ mod contracts {
         });
         let mut target = OffscreenTarget::new(200, 120);
         lp.frame(&mut target, None);
-        let pos = ui_core::geom::Point::new(20.0, 20.0);
+        let pos = ui_core::foundation::geom::Point::new(20.0, 20.0);
         lp.dispatch(ui_core::Event::PointerPressed {
             pos,
             button: ui_core::PointerButton::Primary,
@@ -1261,9 +1271,9 @@ mod contracts {
                 ink: Color::WHITE,
                 block: std::sync::Arc::new(ui_core::TextBlock {
                     runs: vec![
-                        ui_core::TextRun::new("**", style).hidden(),
-                        ui_core::TextRun::new("bold", style),
-                        ui_core::TextRun::new("**", style).hidden(),
+                        ui_core::TextRun::new("**", style.clone()).hidden(),
+                        ui_core::TextRun::new("bold", style.clone()),
+                        ui_core::TextRun::new("**", style.clone()).hidden(),
                     ],
                     ..Default::default()
                 }),
@@ -1283,8 +1293,8 @@ mod contracts {
             )
         }
 
-        fn changed(&mut self, _id: Id, change: ui_core::change::Change) -> bool {
-            if let ui_core::change::Change::Text(next) = change {
+        fn changed(&mut self, _id: Id, change: ui_core::input::change::Change) -> bool {
+            if let ui_core::input::change::Change::Text(next) = change {
                 self.seen.borrow_mut().push(next.clone());
                 self.text = next;
             }
@@ -1305,13 +1315,13 @@ mod contracts {
         lp.frame(&mut target, None);
         // Below the text line: the press focuses the field without placing the caret at a
         // point, so focus leaves it at the end of the buffer.
-        let pos = ui_core::geom::Point::new(170.0, 36.0);
+        let pos = ui_core::foundation::geom::Point::new(170.0, 36.0);
         let button = ui_core::PointerButton::Primary;
         lp.dispatch(ui_core::Event::PointerMoved { pos });
         lp.dispatch(ui_core::Event::PointerPressed { pos, button });
         lp.dispatch(ui_core::Event::PointerReleased { pos, button });
         lp.frame(&mut target, None);
-        let caret = |lp: &AppLoop<Marked>| lp.editing.map(|(_, sel)| sel.caret);
+        let caret = |lp: &AppLoop<Marked>| lp.editing.map(|(_, sel)| sel.caret.offset);
         let left = |lp: &mut AppLoop<Marked>| {
             lp.dispatch(ui_core::Event::KeyPressed {
                 key: ui_core::Key::Left,
@@ -1417,8 +1427,8 @@ mod contracts {
             )
         }
 
-        fn changed(&mut self, _id: Id, change: ui_core::change::Change) -> bool {
-            if let ui_core::change::Change::Text(next) = change {
+        fn changed(&mut self, _id: Id, change: ui_core::input::change::Change) -> bool {
+            if let ui_core::input::change::Change::Text(next) = change {
                 self.seen.borrow_mut().push(next.clone());
                 self.text = next;
             }
@@ -1445,9 +1455,12 @@ mod contracts {
                 .expect("the view lays out");
             lp.tree().get(nid).expect("the view exists").visual_rect()
         };
-        let caret = |lp: &AppLoop<Pages>| lp.editing.map(|(_, sel)| sel.caret);
+        let caret = |lp: &AppLoop<Pages>| lp.editing.map(|(_, sel)| sel.caret.offset);
         let at = |rect: Rect, x: f32| {
-            ui_core::geom::Point::new(rect.origin.x + x, rect.origin.y + rect.size.h * 0.5)
+            ui_core::foundation::geom::Point::new(
+                rect.origin.x + x,
+                rect.origin.y + rect.size.h * 0.5,
+            )
         };
         let button = ui_core::PointerButton::Primary;
 
@@ -1550,14 +1563,17 @@ mod contracts {
             .find_by_id(Id::str("two"))
             .expect("the second view lays out");
         let rect = lp.tree().get(nid).expect("the view exists").visual_rect();
-        let pos = ui_core::geom::Point::new(rect.origin.x + 1.0, rect.origin.y + rect.size.h * 0.5);
+        let pos = ui_core::foundation::geom::Point::new(
+            rect.origin.x + 1.0,
+            rect.origin.y + rect.size.h * 0.5,
+        );
         let button = ui_core::PointerButton::Primary;
         lp.dispatch(ui_core::Event::PointerMoved { pos });
         lp.dispatch(ui_core::Event::PointerPressed { pos, button });
         lp.dispatch(ui_core::Event::PointerReleased { pos, button });
         lp.frame(&mut target, None);
         assert_eq!(
-            lp.editing.map(|(_, sel)| sel.caret),
+            lp.editing.map(|(_, sel)| sel.caret.offset),
             Some(2),
             "the press lands on the boundary itself"
         );
@@ -1601,7 +1617,7 @@ mod contracts {
         };
         let tail = rect(&lp, "tail");
         // The far right, so the column held by Up is past the end of the line above.
-        let pos = ui_core::geom::Point::new(
+        let pos = ui_core::foundation::geom::Point::new(
             tail.origin.x + tail.size.w - 2.0,
             tail.origin.y + tail.size.h * 0.5,
         );
@@ -1609,7 +1625,7 @@ mod contracts {
         lp.dispatch(ui_core::Event::PointerMoved { pos });
         lp.dispatch(ui_core::Event::PointerPressed { pos, button });
         lp.dispatch(ui_core::Event::PointerReleased { pos, button });
-        let caret = |lp: &AppLoop<Ends>| lp.editing.map(|(_, sel)| sel.caret);
+        let caret = |lp: &AppLoop<Ends>| lp.editing.map(|(_, sel)| sel.caret.offset);
         assert_eq!(caret(&lp), Some(3), "the empty last line is offset three");
 
         lp.dispatch(ui_core::Event::KeyPressed {
@@ -1637,7 +1653,7 @@ mod contracts {
             });
             let mut target = OffscreenTarget::new(200, 120);
             lp.frame(&mut target, None);
-            let pos = ui_core::geom::Point::new(20.0, 20.0);
+            let pos = ui_core::foundation::geom::Point::new(20.0, 20.0);
             lp.dispatch(ui_core::Event::PointerPressed {
                 pos,
                 button: ui_core::PointerButton::Primary,
@@ -1647,7 +1663,7 @@ mod contracts {
                 button: ui_core::PointerButton::Primary,
             });
             lp.dispatch(ui_core::Event::Paste(
-                ui_core::clipboard::ClipboardContent::Text("a\r\nb".to_owned()),
+                ui_core::input::clipboard::ClipboardContent::Text("a\r\nb".to_owned()),
             ));
             seen.borrow().clone()
         };
@@ -1703,8 +1719,8 @@ mod contracts {
                 )
             }
 
-            fn changed(&mut self, id: Id, change: ui_core::change::Change) -> bool {
-                if let ui_core::change::Change::Shortcut(shortcut) = change {
+            fn changed(&mut self, id: Id, change: ui_core::input::change::Change) -> bool {
+                if let ui_core::input::change::Change::Shortcut(shortcut) = change {
                     self.log.borrow_mut().push((Some(id), shortcut.0));
                 }
                 true
@@ -1726,10 +1742,10 @@ mod contracts {
 
         let press = |lp: &mut AppLoop<Layered>, x: f32| {
             lp.dispatch(ui_core::Event::PointerMoved {
-                pos: ui_core::geom::Point::new(x, 10.0),
+                pos: ui_core::foundation::geom::Point::new(x, 10.0),
             });
             lp.dispatch(ui_core::Event::PointerPressed {
-                pos: ui_core::geom::Point::new(x, 10.0),
+                pos: ui_core::foundation::geom::Point::new(x, 10.0),
                 button: ui_core::PointerButton::Primary,
             });
         };
@@ -1746,7 +1762,7 @@ mod contracts {
         // Focus on `a`, pointer over `b`: the focused node wins over the hit chain.
         press(&mut lp, 40.0);
         lp.dispatch(ui_core::Event::PointerMoved {
-            pos: ui_core::geom::Point::new(140.0, 10.0),
+            pos: ui_core::foundation::geom::Point::new(140.0, 10.0),
         });
         chord(&mut lp, 'k');
         assert_eq!(
@@ -1781,8 +1797,8 @@ mod contracts {
             {
                 let (start, end) = match cx.shortcut_selection(id) {
                     Some(selection) => (
-                        selection.anchor.min(selection.caret),
-                        selection.anchor.max(selection.caret),
+                        selection.anchor.offset.min(selection.caret.offset),
+                        selection.anchor.offset.max(selection.caret.offset),
                     ),
                     None => match cx.caret_for(id) {
                         Some(at) => (at, at),
@@ -1795,8 +1811,8 @@ mod contracts {
                 } else {
                     "  "
                 };
-                let (rest, at) = ui_core::text_input::delete_range(&source, start..end);
-                let (_, caret) = ui_core::text_input::insert(&rest, at, insert);
+                let (rest, at) = ui_core::text::text_input::delete_range(&source, start..end);
+                let (_, caret) = ui_core::text::text_input::insert(&rest, at, insert);
                 cx.edit_input(id, start..end, insert, caret);
             }
             crate::from_decl(
@@ -1816,8 +1832,8 @@ mod contracts {
             )
         }
 
-        fn changed(&mut self, _id: Id, change: ui_core::change::Change) -> bool {
-            if let ui_core::change::Change::Text(next) = change {
+        fn changed(&mut self, _id: Id, change: ui_core::input::change::Change) -> bool {
+            if let ui_core::input::change::Change::Text(next) = change {
                 self.seen.borrow_mut().push(next.clone());
                 self.text = next;
             }
@@ -1836,7 +1852,7 @@ mod contracts {
         });
         let mut target = OffscreenTarget::new(240, 120);
         lp.frame(&mut target, None);
-        let pos = ui_core::geom::Point::new(20.0, 20.0);
+        let pos = ui_core::foundation::geom::Point::new(20.0, 20.0);
         lp.dispatch(ui_core::Event::PointerPressed {
             pos,
             button: ui_core::PointerButton::Primary,
@@ -1920,7 +1936,7 @@ mod contracts {
         let mut target = OffscreenTarget::new(320, 100);
         lp.frame(&mut target, None);
         let press = |lp: &mut AppLoop<Inset>, target: &mut OffscreenTarget, x: f32| {
-            let pos = ui_core::geom::Point::new(x, 12.0);
+            let pos = ui_core::foundation::geom::Point::new(x, 12.0);
             lp.dispatch(ui_core::Event::PointerMoved { pos });
             lp.frame(target, Some(pos));
             lp.dispatch(ui_core::Event::PointerPressed {
@@ -1974,8 +1990,8 @@ mod contracts {
             )
         }
 
-        fn changed(&mut self, id: Id, change: ui_core::change::Change) -> bool {
-            if let ui_core::change::Change::Text(next) = change {
+        fn changed(&mut self, id: Id, change: ui_core::input::change::Change) -> bool {
+            if let ui_core::input::change::Change::Text(next) = change {
                 if id == Id::str("doc") {
                     self.seen.borrow_mut().push(next.clone());
                     self.doc = next;
@@ -2000,7 +2016,7 @@ mod contracts {
         let mut target = OffscreenTarget::new(320, 120);
         lp.frame(&mut target, None);
         // The caret lives in the second input; the first one is nobody's.
-        let pos = ui_core::geom::Point::new(20.0, 60.0);
+        let pos = ui_core::foundation::geom::Point::new(20.0, 60.0);
         lp.dispatch(ui_core::Event::PointerMoved { pos });
         lp.frame(&mut target, Some(pos));
         lp.dispatch(ui_core::Event::PointerPressed {
@@ -2038,7 +2054,7 @@ mod contracts {
 
         // With the caret in the edited input, the edit shifts it by what it did and no more:
         // two bytes in, one out, so everything after the byte it replaced moves one right.
-        let pos = ui_core::geom::Point::new(20.0, 20.0);
+        let pos = ui_core::foundation::geom::Point::new(20.0, 20.0);
         lp.dispatch(ui_core::Event::PointerMoved { pos });
         lp.frame(&mut target, Some(pos));
         lp.dispatch(ui_core::Event::PointerPressed {
@@ -2061,7 +2077,7 @@ mod contracts {
             lp.editing,
             Some((
                 placed.0,
-                ui_core::TextSelection::collapsed(placed.1.caret + 1)
+                ui_core::TextSelection::collapsed(placed.1.caret.offset + 1)
             )),
             "the caret follows its own bytes, not the edit"
         );
@@ -2087,7 +2103,7 @@ mod contracts {
         });
         let mut target = OffscreenTarget::new(200, 120);
         lp.frame(&mut target, None);
-        let pos = ui_core::geom::Point::new(20.0, 20.0);
+        let pos = ui_core::foundation::geom::Point::new(20.0, 20.0);
         lp.dispatch(ui_core::Event::PointerPressed {
             pos,
             button: ui_core::PointerButton::Primary,
@@ -2146,7 +2162,7 @@ mod contracts {
             "the engine asks for the text instead of reading it"
         );
         lp.dispatch(ui_core::Event::Paste(
-            ui_core::clipboard::ClipboardContent::Text("al".to_string()),
+            ui_core::input::clipboard::ClipboardContent::Text("al".to_string()),
         ));
         assert_eq!(
             seen.borrow().last().map(String::as_str),
@@ -2159,7 +2175,7 @@ mod contracts {
             key: ui_core::Key::End,
         });
         lp.dispatch(ui_core::Event::Paste(
-            ui_core::clipboard::ClipboardContent::Text("\r\nb".to_string()),
+            ui_core::input::clipboard::ClipboardContent::Text("\r\nb".to_string()),
         ));
         assert_eq!(
             seen.borrow().last().map(String::as_str),
@@ -2172,7 +2188,7 @@ mod contracts {
     /// declared none says `Normal`.
     #[test]
     fn a_time_input_tells_the_ime_what_it_is_for() {
-        struct Field(ui_core::ime::ContentPurpose);
+        struct Field(ui_core::input::ime::ContentPurpose);
         impl App for Field {
             fn view(&mut self, _f: &mut ui_core::cx::Cx<'_>) -> Box<dyn crate::Element> {
                 crate::from_decl(
@@ -2188,7 +2204,7 @@ mod contracts {
             let mut lp = AppLoop::new(Field(purpose));
             let mut target = OffscreenTarget::new(200, 120);
             lp.frame(&mut target, None);
-            let pos = ui_core::geom::Point::new(20.0, 20.0);
+            let pos = ui_core::foundation::geom::Point::new(20.0, 20.0);
             lp.dispatch(ui_core::Event::PointerPressed {
                 pos,
                 button: ui_core::PointerButton::Primary,
@@ -2201,12 +2217,12 @@ mod contracts {
             lp.ime_state().purpose
         };
         assert_eq!(
-            focused(ui_core::ime::ContentPurpose::Time),
-            ui_core::ime::ContentPurpose::Time
+            focused(ui_core::input::ime::ContentPurpose::Time),
+            ui_core::input::ime::ContentPurpose::Time
         );
         assert_eq!(
-            focused(ui_core::ime::ContentPurpose::Normal),
-            ui_core::ime::ContentPurpose::Normal
+            focused(ui_core::input::ime::ContentPurpose::Normal),
+            ui_core::input::ime::ContentPurpose::Normal
         );
     }
 
@@ -2220,7 +2236,7 @@ mod contracts {
         });
         let mut target = OffscreenTarget::new(200, 120);
         lp.frame(&mut target, None);
-        let pos = ui_core::geom::Point::new(20.0, 20.0);
+        let pos = ui_core::foundation::geom::Point::new(20.0, 20.0);
         lp.dispatch(ui_core::Event::PointerPressed {
             pos,
             button: ui_core::PointerButton::Primary,
@@ -2284,6 +2300,9 @@ mod contracts {
     }
 
     impl PresentTarget for CountingTarget {
+        fn acquire_frame(&mut self) -> Option<crate::present::FramePermit> {
+            Some(crate::present::FramePermit::offscreen())
+        }
         fn kind(&self) -> crate::present::SurfaceKind {
             self.inner.kind()
         }
@@ -2361,20 +2380,27 @@ mod contracts {
         size: (u32, u32),
         presents: usize,
         owes: bool,
+        fail: bool,
     }
 
     impl crate::present::SceneTarget for CommitTarget {
+        fn acquire_frame(&mut self) -> Option<crate::present::FramePermit> {
+            Some(crate::present::FramePermit::offscreen())
+        }
         fn size(&self) -> (u32, u32) {
             self.size
         }
 
         fn present_scene(
             &mut self,
-            _scene: &ui_core::draw::DrawList,
+            _scene: &ui_core::render::draw::DrawList,
             _text: &crate::text_pass::TextPass,
             _damage: &ui_core::Damage,
             _canvases: &[crate::present::CanvasFrame],
         ) -> Result<crate::present::PresentStats, String> {
+            if self.fail {
+                return Err("injected scene failure".into());
+            }
             self.presents += 1;
             Ok(crate::present::PresentStats {
                 draw_calls: 1,
@@ -2396,6 +2422,7 @@ mod contracts {
             size: (120, 120),
             presents: 0,
             owes: false,
+            fail: false,
         };
         let mut lp = AppLoop::new(Still);
         let first = lp.frame_scene(&mut target, None).expect("a frame");
@@ -2415,6 +2442,16 @@ mod contracts {
             owed.presented.is_some(),
             "a frame that owes a commit must reach the target"
         );
+        target.owes = false;
+        target.size = (160, 120);
+        target.fail = true;
+        assert!(lp.frame_scene(&mut target, None).is_err());
+        target.fail = false;
+        let retry = lp.frame_scene(&mut target, None).unwrap();
+        assert!(
+            retry.presented.is_some() && retry.outcome.damage.is_full(),
+            "a failed resized scene retains damage until successful submission"
+        );
     }
 
     /// A target that records the rect primitives a list carried and who owns them.
@@ -2424,13 +2461,16 @@ mod contracts {
     }
 
     impl crate::present::SceneTarget for RectTarget {
+        fn acquire_frame(&mut self) -> Option<crate::present::FramePermit> {
+            Some(crate::present::FramePermit::offscreen())
+        }
         fn size(&self) -> (u32, u32) {
             (400, 400)
         }
 
         fn present_scene(
             &mut self,
-            scene: &ui_core::draw::DrawList,
+            scene: &ui_core::render::draw::DrawList,
             _text: &crate::text_pass::TextPass,
             _damage: &ui_core::Damage,
             _canvases: &[crate::present::CanvasFrame],
@@ -2491,8 +2531,20 @@ mod contracts {
             parent.rects.iter().all(|(owner, _)| *owner != panel),
             "a panel the host has not placed yet is held back, not painted in the window"
         );
+        assert!(
+            lp.take_dispatched(),
+            "the first frame consumed its build demand"
+        );
+        assert!(
+            !lp.frame_due(),
+            "the first frame settled before the host answers"
+        );
         // The host's answer, which it gives right after the build that declared the panel.
         lp.set_panel_presentation(panel, true);
+        assert!(
+            lp.frame_due(),
+            "binding a panel asks for the frame that paints its new surface"
+        );
         lp.frame_scene(&mut parent, None).expect("a frame");
         assert!(
             parent.rects.iter().all(|(owner, _)| *owner != panel),
@@ -2591,7 +2643,7 @@ mod contracts {
         lp.frame(&mut target, None);
         assert!(lp.open_menu_at(
             Id::str("row"),
-            ui_core::geom::Point::new(20.0, 20.0),
+            ui_core::foundation::geom::Point::new(20.0, 20.0),
             vec![ui_core::menu::MenuItem::new(Id::str("copy"), "Copy")],
         ));
         lp.frame(&mut target, None);
@@ -2635,7 +2687,7 @@ mod contracts {
 
         // Two seconds pass with no frame built: the wall moves, `frame_now` does not.
         lp.clock.advance_by(2.0);
-        let at = ui_core::geom::Point::new(100.0, 100.0);
+        let at = ui_core::foundation::geom::Point::new(100.0, 100.0);
         let button = ui_core::PointerButton::Secondary;
         lp.dispatch(ui_core::Event::PointerPressed { pos: at, button });
         lp.dispatch(ui_core::Event::PointerReleased { pos: at, button });
@@ -2652,7 +2704,7 @@ mod contracts {
             .map(|node| node.rect)
             .expect("the menu panel is laid out in the clicking frame");
         assert!(
-            panel.contains(ui_core::geom::Point::new(x as f32, y as f32)),
+            panel.contains(ui_core::foundation::geom::Point::new(x as f32, y as f32)),
             "the sampled point is on the menu: {panel:?}"
         );
         assert_eq!(
@@ -2696,8 +2748,8 @@ mod contracts {
             )
         }
 
-        fn changed(&mut self, id: Id, change: ui_core::change::Change) -> bool {
-            if let ui_core::change::Change::Secondary { down, .. } = change {
+        fn changed(&mut self, id: Id, change: ui_core::input::change::Change) -> bool {
+            if let ui_core::input::change::Change::Secondary { down, .. } = change {
                 self.seen.push((id, down));
                 return true;
             }
@@ -2715,7 +2767,7 @@ mod contracts {
     #[test]
     fn a_secondary_press_reaches_the_node_that_asked_and_a_tap_still_opens_its_menu() {
         let (mut lp, mut target) = secondary_panel();
-        let at = ui_core::geom::Point::new(100.0, 100.0);
+        let at = ui_core::foundation::geom::Point::new(100.0, 100.0);
         let button = ui_core::PointerButton::Secondary;
         lp.dispatch(ui_core::Event::PointerPressed { pos: at, button });
         lp.dispatch(ui_core::Event::PointerReleased { pos: at, button });
@@ -2758,8 +2810,8 @@ mod contracts {
             )
         }
 
-        fn changed(&mut self, _id: Id, change: ui_core::change::Change) -> bool {
-            if let ui_core::change::Change::MenuItem(item) = change {
+        fn changed(&mut self, _id: Id, change: ui_core::input::change::Change) -> bool {
+            if let ui_core::input::change::Change::MenuItem(item) = change {
                 self.picked.push(item);
             }
             true
@@ -2781,7 +2833,7 @@ mod contracts {
         press_ctrl(&mut lp, 'c', ctrl);
         assert!(lp.app_mut().picked.is_empty(), "no menu, no row to pick");
 
-        let at = ui_core::geom::Point::new(100.0, 100.0);
+        let at = ui_core::foundation::geom::Point::new(100.0, 100.0);
         let button = ui_core::PointerButton::Secondary;
         lp.dispatch(ui_core::Event::PointerPressed { pos: at, button });
         lp.dispatch(ui_core::Event::PointerReleased { pos: at, button });
@@ -2802,7 +2854,7 @@ mod contracts {
     #[test]
     fn a_held_secondary_press_reports_the_button_and_withholds_the_menu() {
         let (mut lp, mut target) = secondary_panel();
-        let at = ui_core::geom::Point::new(100.0, 100.0);
+        let at = ui_core::foundation::geom::Point::new(100.0, 100.0);
         let button = ui_core::PointerButton::Secondary;
         lp.dispatch(ui_core::Event::PointerPressed { pos: at, button });
         // Longer than the tap window: this press means the tool, not the menu.
@@ -2828,6 +2880,9 @@ mod contracts {
     }
 
     impl crate::present::PresentTarget for RegionTarget {
+        fn acquire_frame(&mut self) -> Option<crate::present::FramePermit> {
+            Some(crate::present::FramePermit::offscreen())
+        }
         fn kind(&self) -> crate::present::SurfaceKind {
             self.inner.kind()
         }
@@ -2866,8 +2921,8 @@ mod contracts {
             )
         }
 
-        fn changed(&mut self, _id: Id, change: ui_core::change::Change) -> bool {
-            if let ui_core::change::Change::MenuItem(item) = change {
+        fn changed(&mut self, _id: Id, change: ui_core::input::change::Change) -> bool {
+            if let ui_core::input::change::Change::MenuItem(item) = change {
                 self.picked.push(item);
             }
             true
@@ -2887,7 +2942,7 @@ mod contracts {
         lp.frame(&mut target, None);
 
         // Near the panel's bottom edge, so the panel — 200 units tall — cannot hold the menu.
-        let at = ui_core::geom::Point::new(50.0, 190.0);
+        let at = ui_core::foundation::geom::Point::new(50.0, 190.0);
         let button = ui_core::PointerButton::Secondary;
         lp.dispatch(ui_core::Event::PointerPressed { pos: at, button });
         lp.dispatch(ui_core::Event::PointerReleased { pos: at, button });
@@ -2953,10 +3008,10 @@ mod contracts {
             )
         }
 
-        fn changed(&mut self, id: Id, change: ui_core::change::Change) -> bool {
+        fn changed(&mut self, id: Id, change: ui_core::input::change::Change) -> bool {
             match change {
-                ui_core::change::Change::MenuItem(item) => self.picked.push(item),
-                ui_core::change::Change::MenuClosed => self.closed.push(id),
+                ui_core::input::change::Change::MenuItem(item) => self.picked.push(item),
+                ui_core::input::change::Change::MenuClosed => self.closed.push(id),
                 _ => {}
             }
             true
@@ -2987,18 +3042,21 @@ mod contracts {
     #[test]
     fn a_menu_anchored_between_pixels_gets_a_surface_on_the_pixel_grid() {
         struct SurfaceTarget {
-            glyphs: Vec<ui_core::geom::Rect>,
-            rects: Vec<ui_core::geom::Rect>,
-            canvas: ui_core::geom::Rect,
+            glyphs: Vec<ui_core::foundation::geom::Rect>,
+            rects: Vec<ui_core::foundation::geom::Rect>,
+            canvas: ui_core::foundation::geom::Rect,
         }
         impl crate::present::SceneTarget for SurfaceTarget {
+            fn acquire_frame(&mut self) -> Option<crate::present::FramePermit> {
+                Some(crate::present::FramePermit::offscreen())
+            }
             fn size(&self) -> (u32, u32) {
                 (400, 300)
             }
 
             fn present_scene(
                 &mut self,
-                scene: &ui_core::draw::DrawList,
+                scene: &ui_core::render::draw::DrawList,
                 _text: &crate::text_pass::TextPass,
                 _damage: &ui_core::Damage,
                 _canvases: &[crate::present::CanvasFrame],
@@ -3021,7 +3079,7 @@ mod contracts {
         lp.frame(&mut target, None);
         assert!(lp.open_menu_at(
             Id::str("row"),
-            ui_core::geom::Point::new(20.5, 20.5),
+            ui_core::foundation::geom::Point::new(20.5, 20.5),
             vec![
                 ui_core::menu::MenuItem::new(Id::str("copy"), "Copy"),
                 ui_core::menu::MenuItem::new(Id::str("paste"), "Paste"),
@@ -3038,7 +3096,7 @@ mod contracts {
         let mut own = SurfaceTarget {
             glyphs: Vec::new(),
             rects: Vec::new(),
-            canvas: ui_core::geom::Rect::ZERO,
+            canvas: ui_core::foundation::geom::Rect::ZERO,
         };
         lp.present_panel(panel, &mut own).expect("the panel's list");
         assert!(!own.glyphs.is_empty(), "the menu painted its labels");
@@ -3087,7 +3145,7 @@ mod contracts {
         let chord = ui_core::KeyChord::new(ui_core::Key::Char('n'), ctrl_shift);
         assert!(lp.open_menu_at(
             Id::str("row"),
-            ui_core::geom::Point::new(20.0, 20.0),
+            ui_core::foundation::geom::Point::new(20.0, 20.0),
             vec![
                 ui_core::menu::MenuItem::new(Id::str("a"), "Create Hard Link")
                     .with_chord(chord, "Ctrl+Shift+N"),
@@ -3128,7 +3186,7 @@ mod contracts {
         );
         assert!(lp.open_menu_at(
             Id::str("row"),
-            ui_core::geom::Point::new(20.0, 20.0),
+            ui_core::foundation::geom::Point::new(20.0, 20.0),
             vec![
                 ui_core::menu::MenuItem::new(Id::str("cut"), "Cut").compact(mark),
                 ui_core::menu::MenuItem::new(Id::str("copy"), "Copy").compact(mark),
@@ -3179,7 +3237,7 @@ mod contracts {
         let (mut lp, mut target) = menu_sink();
         assert!(lp.open_menu_at(
             Id::str("row"),
-            ui_core::geom::Point::new(20.0, 20.0),
+            ui_core::foundation::geom::Point::new(20.0, 20.0),
             vec![ui_core::menu::MenuItem::submenu(
                 Id::str("more"),
                 "A label long enough to want the whole panel for itself",
@@ -3214,7 +3272,7 @@ mod contracts {
         let (mut lp, mut target) = menu_sink();
         assert!(lp.open_menu_at(
             Id::str("row"),
-            ui_core::geom::Point::new(20.0, 20.0),
+            ui_core::foundation::geom::Point::new(20.0, 20.0),
             vec![
                 ui_core::menu::MenuItem::new(Id::str("copy"), "Copy"),
                 ui_core::menu::MenuItem::submenu(
@@ -3255,11 +3313,11 @@ mod contracts {
         let owner = Id::str("row");
         assert!(lp.open_menu_at(
             owner,
-            ui_core::geom::Point::new(20.0, 20.0),
+            ui_core::foundation::geom::Point::new(20.0, 20.0),
             vec![ui_core::menu::MenuItem::new(Id::str("copy"), "Copy")],
         ));
         lp.frame(&mut target, None);
-        let outside = ui_core::geom::Point::new(350.0, 250.0);
+        let outside = ui_core::foundation::geom::Point::new(350.0, 250.0);
         lp.dispatch(ui_core::Event::PointerPressed {
             pos: outside,
             button: ui_core::PointerButton::Primary,
@@ -3285,7 +3343,7 @@ mod contracts {
         let (mut lp, mut target) = menu_sink();
         assert!(lp.open_menu_at(
             Id::str("row"),
-            ui_core::geom::Point::new(20.0, 20.0),
+            ui_core::foundation::geom::Point::new(20.0, 20.0),
             vec![
                 ui_core::menu::MenuItem::new(Id::str("a"), "A"),
                 ui_core::menu::MenuItem::separator(),
@@ -3323,7 +3381,7 @@ mod contracts {
         let (mut lp, _target) = menu_sink();
         assert!(lp.open_menu_at(
             Id::str("row"),
-            ui_core::geom::Point::new(20.0, 20.0),
+            ui_core::foundation::geom::Point::new(20.0, 20.0),
             vec![
                 ui_core::menu::MenuItem::new(Id::str("copy"), "Copy"),
                 ui_core::menu::MenuItem::submenu(
@@ -3357,7 +3415,7 @@ mod contracts {
         let (mut lp, mut target) = menu_sink();
         assert!(lp.open_menu_at(
             Id::str("row"),
-            ui_core::geom::Point::new(20.0, 20.0),
+            ui_core::foundation::geom::Point::new(20.0, 20.0),
             vec![
                 ui_core::menu::MenuItem::new(Id::str("copy"), "Copy"),
                 ui_core::menu::MenuItem::submenu(
@@ -3431,7 +3489,7 @@ mod contracts {
         let (mut lp, _target) = menu_sink();
         assert!(lp.open_menu_at(
             Id::str("row"),
-            ui_core::geom::Point::new(20.0, 20.0),
+            ui_core::foundation::geom::Point::new(20.0, 20.0),
             vec![
                 ui_core::menu::MenuItem::new(Id::str("a"), "A"),
                 ui_core::menu::MenuItem::new(Id::str("b"), "B").disabled_because("not now"),
@@ -3451,7 +3509,7 @@ mod contracts {
 
     /// Records clipboard payloads no editor took.
     struct PasteSink {
-        pastes: Vec<(Id, ui_core::clipboard::ClipboardContent)>,
+        pastes: Vec<(Id, ui_core::input::clipboard::ClipboardContent)>,
     }
 
     impl App for PasteSink {
@@ -3464,8 +3522,8 @@ mod contracts {
             )
         }
 
-        fn changed(&mut self, id: Id, change: ui_core::change::Change) -> bool {
-            if let ui_core::change::Change::Paste(content) = change {
+        fn changed(&mut self, id: Id, change: ui_core::input::change::Change) -> bool {
+            if let ui_core::input::change::Change::Paste(content) = change {
                 self.pastes.push((id, content));
             }
             true
@@ -3495,7 +3553,7 @@ mod contracts {
             lp.take_clipboard_commands().last(),
             Some(crate::clipboard::ClipboardCommand::RequestPaste { .. })
         ));
-        let files = ui_core::clipboard::ClipboardContent::Files {
+        let files = ui_core::input::clipboard::ClipboardContent::Files {
             paths: vec![std::path::PathBuf::from("a.txt")],
             effect: ui_core::DropEffect::Copy,
         };
@@ -3504,7 +3562,7 @@ mod contracts {
 
         let (mut lp, seen) = focused_typing("");
         assert!(lp.dispatch(ui_core::Event::Paste(
-            ui_core::clipboard::ClipboardContent::Text("hi".to_string())
+            ui_core::input::clipboard::ClipboardContent::Text("hi".to_string())
         )));
         assert_eq!(
             seen.borrow().as_slice(),
@@ -3521,7 +3579,7 @@ mod contracts {
     fn a_caret_open_elsewhere_does_not_swallow_a_file_paste() {
         struct CaretAndFiles {
             text: String,
-            pastes: Vec<(Id, ui_core::clipboard::ClipboardContent)>,
+            pastes: Vec<(Id, ui_core::input::clipboard::ClipboardContent)>,
         }
 
         impl App for CaretAndFiles {
@@ -3534,10 +3592,12 @@ mod contracts {
                 )
             }
 
-            fn changed(&mut self, id: Id, change: ui_core::change::Change) -> bool {
+            fn changed(&mut self, id: Id, change: ui_core::input::change::Change) -> bool {
                 match change {
-                    ui_core::change::Change::Text(next) => self.text = next,
-                    ui_core::change::Change::Paste(content) => self.pastes.push((id, content)),
+                    ui_core::input::change::Change::Text(next) => self.text = next,
+                    ui_core::input::change::Change::Paste(content) => {
+                        self.pastes.push((id, content))
+                    }
                     _ => {}
                 }
                 true
@@ -3550,7 +3610,7 @@ mod contracts {
             pastes: Vec::new(),
         });
         lp.frame(&mut target, None);
-        let pos = ui_core::geom::Point::new(20.0, 20.0);
+        let pos = ui_core::foundation::geom::Point::new(20.0, 20.0);
         let button = ui_core::PointerButton::Primary;
         lp.dispatch(ui_core::Event::PointerPressed { pos, button });
         lp.dispatch(ui_core::Event::PointerReleased { pos, button });
@@ -3564,7 +3624,7 @@ mod contracts {
                 ..ui_core::Modifiers::default()
             },
         ));
-        let files = ui_core::clipboard::ClipboardContent::Files {
+        let files = ui_core::input::clipboard::ClipboardContent::Files {
             paths: vec![std::path::PathBuf::from("/tmp/a.txt")],
             effect: ui_core::DropEffect::Copy,
         };
@@ -3584,7 +3644,7 @@ mod contracts {
     /// An app whose node declares no menu and opens its own from the press point.
     #[derive(Default)]
     struct RequestedMenu {
-        open_at: Option<ui_core::geom::Point>,
+        open_at: Option<ui_core::foundation::geom::Point>,
         picked: Vec<Id>,
         closed: Vec<Id>,
     }
@@ -3612,11 +3672,11 @@ mod contracts {
             )
         }
 
-        fn changed(&mut self, id: Id, change: ui_core::change::Change) -> bool {
+        fn changed(&mut self, id: Id, change: ui_core::input::change::Change) -> bool {
             match change {
-                ui_core::change::Change::MenuRequested(at) => self.open_at = Some(at),
-                ui_core::change::Change::MenuItem(item) => self.picked.push(item),
-                ui_core::change::Change::MenuClosed => self.closed.push(id),
+                ui_core::input::change::Change::MenuRequested(at) => self.open_at = Some(at),
+                ui_core::input::change::Change::MenuItem(item) => self.picked.push(item),
+                ui_core::input::change::Change::MenuClosed => self.closed.push(id),
                 _ => {}
             }
             true
@@ -3630,7 +3690,7 @@ mod contracts {
         let mut target = OffscreenTarget::new(300, 300);
         let mut lp = AppLoop::new(RequestedMenu::default());
         lp.frame(&mut target, None);
-        let at = ui_core::geom::Point::new(50.0, 60.0);
+        let at = ui_core::foundation::geom::Point::new(50.0, 60.0);
         let button = ui_core::PointerButton::Secondary;
 
         // The row carries a payload, so a press cannot know yet whether the gesture is a
@@ -3642,7 +3702,7 @@ mod contracts {
             None,
             "the press alone must not ask for a menu a drag would leave behind"
         );
-        let away = ui_core::geom::Point::new(at.x + 60.0, at.y);
+        let away = ui_core::foundation::geom::Point::new(at.x + 60.0, at.y);
         lp.dispatch(ui_core::Event::PointerMoved { pos: away });
         lp.dispatch(ui_core::Event::PointerReleased { pos: away, button });
         assert_eq!(
@@ -3681,7 +3741,7 @@ mod contracts {
     /// An app with no caret can still start the clipboard read from a build.
     struct AskingPaste {
         ask: bool,
-        pastes: Vec<(Id, ui_core::clipboard::ClipboardContent)>,
+        pastes: Vec<(Id, ui_core::input::clipboard::ClipboardContent)>,
     }
 
     impl App for AskingPaste {
@@ -3697,8 +3757,8 @@ mod contracts {
             )
         }
 
-        fn changed(&mut self, id: Id, change: ui_core::change::Change) -> bool {
-            if let ui_core::change::Change::Paste(content) = change {
+        fn changed(&mut self, id: Id, change: ui_core::input::change::Change) -> bool {
+            if let ui_core::input::change::Change::Paste(content) = change {
                 self.pastes.push((id, content));
             }
             true
@@ -3719,7 +3779,7 @@ mod contracts {
             Some(crate::clipboard::ClipboardCommand::RequestPaste { .. })
         ));
 
-        let files = ui_core::clipboard::ClipboardContent::Files {
+        let files = ui_core::input::clipboard::ClipboardContent::Files {
             paths: vec![std::path::PathBuf::from("a.txt")],
             effect: ui_core::DropEffect::Copy,
         };
@@ -3729,7 +3789,7 @@ mod contracts {
 
     /// An app that asks the host for the platform's own menu from one build.
     struct AskingShellMenu {
-        ask: Option<(Vec<std::path::PathBuf>, ui_core::geom::Point)>,
+        ask: Option<(Vec<std::path::PathBuf>, ui_core::foundation::geom::Point)>,
     }
 
     impl App for AskingShellMenu {
@@ -3744,7 +3804,7 @@ mod contracts {
             )
         }
 
-        fn changed(&mut self, _id: Id, _change: ui_core::change::Change) -> bool {
+        fn changed(&mut self, _id: Id, _change: ui_core::input::change::Change) -> bool {
             false
         }
     }
@@ -3761,7 +3821,7 @@ mod contracts {
         assert!(lp.take_shell_menu().is_none(), "no build asked for a menu");
 
         let paths = vec![std::path::PathBuf::from("a.txt")];
-        let at = ui_core::geom::Point::new(12.0, 34.0);
+        let at = ui_core::foundation::geom::Point::new(12.0, 34.0);
         lp.app_mut().ask = Some((paths.clone(), at));
         lp.frame(&mut target, None);
         let request = lp
@@ -3777,7 +3837,7 @@ mod contracts {
 
     /// Records drag events and accepts drops on a zone that contains a child.
     struct Dragging {
-        seen: Vec<(Id, ui_core::change::Change)>,
+        seen: Vec<(Id, ui_core::input::change::Change)>,
         /// Whether the declaration subscribes to drags; the only routing input.
         declare_in_tree: bool,
     }
@@ -3823,14 +3883,14 @@ mod contracts {
             };
             crate::from_decl(decl)
         }
-        fn changed(&mut self, id: Id, change: ui_core::change::Change) -> bool {
+        fn changed(&mut self, id: Id, change: ui_core::input::change::Change) -> bool {
             // Only drag transitions count as "a drag happened"; a click is not one.
             if matches!(
                 change,
-                ui_core::change::Change::DragStarted
-                    | ui_core::change::Change::Moved { .. }
-                    | ui_core::change::Change::Dropped { .. }
-                    | ui_core::change::Change::Cancelled
+                ui_core::input::change::Change::DragStarted
+                    | ui_core::input::change::Change::Moved { .. }
+                    | ui_core::input::change::Change::Dropped { .. }
+                    | ui_core::input::change::Change::Cancelled
             ) {
                 self.seen.push((id, change));
             }
@@ -3848,14 +3908,14 @@ mod contracts {
             declare_in_tree: true,
         });
         lp.frame(&mut target, None);
-        let from = ui_core::geom::Point::new(20.0, 20.0);
+        let from = ui_core::foundation::geom::Point::new(20.0, 20.0);
         lp.dispatch(ui_core::Event::PointerMoved { pos: from });
         lp.dispatch(ui_core::Event::PointerPressed {
             pos: from,
             button: ui_core::PointerButton::Primary,
         });
         lp.dispatch(ui_core::Event::PointerMoved {
-            pos: ui_core::geom::Point::new(50.0, 20.0),
+            pos: ui_core::foundation::geom::Point::new(50.0, 20.0),
         });
         let started = lp.app_mut().seen.first().map(|(id, _)| *id);
         assert_eq!(
@@ -3867,7 +3927,7 @@ mod contracts {
 
     /// A source carrying `text/plain`, and a zone that takes what `accepts` names.
     struct Carrying {
-        seen: Vec<(Id, ui_core::change::Change)>,
+        seen: Vec<(Id, ui_core::input::change::Change)>,
         accepts: &'static [&'static str],
     }
 
@@ -3893,14 +3953,14 @@ mod contracts {
             crate::from_decl(decl)
         }
 
-        fn changed(&mut self, id: Id, change: ui_core::change::Change) -> bool {
+        fn changed(&mut self, id: Id, change: ui_core::input::change::Change) -> bool {
             self.seen.push((id, change));
             true
         }
     }
 
-    fn drag_across(lp: &mut AppLoop<Carrying>, to: ui_core::geom::Point) {
-        let from = ui_core::geom::Point::new(20.0, 20.0);
+    fn drag_across(lp: &mut AppLoop<Carrying>, to: ui_core::foundation::geom::Point) {
+        let from = ui_core::foundation::geom::Point::new(20.0, 20.0);
         lp.dispatch(ui_core::Event::PointerMoved { pos: from });
         lp.dispatch(ui_core::Event::PointerPressed {
             pos: from,
@@ -3920,13 +3980,13 @@ mod contracts {
             accepts: &["text/plain"],
         });
         lp.frame(&mut target, None);
-        drag_across(&mut lp, ui_core::geom::Point::new(50.0, 80.0));
+        drag_across(&mut lp, ui_core::foundation::geom::Point::new(50.0, 80.0));
         let entered = lp
             .app_mut()
             .seen
             .iter()
             .find_map(|(id, change)| match change {
-                ui_core::change::Change::DragEntered { types } => Some((*id, types.clone())),
+                ui_core::input::change::Change::DragEntered { types } => Some((*id, types.clone())),
                 _ => None,
             });
         assert_eq!(
@@ -3935,7 +3995,7 @@ mod contracts {
             "the zone under the pointer hears what it is about to receive"
         );
 
-        let at = ui_core::geom::Point::new(50.0, 80.0);
+        let at = ui_core::foundation::geom::Point::new(50.0, 80.0);
         lp.dispatch(ui_core::Event::PointerReleased {
             pos: at,
             button: ui_core::PointerButton::Primary,
@@ -3945,7 +4005,7 @@ mod contracts {
             .seen
             .iter()
             .find_map(|(id, change)| match change {
-                ui_core::change::Change::DroppedOn(data) => Some((*id, data.clone())),
+                ui_core::input::change::Change::DroppedOn(data) => Some((*id, data.clone())),
                 _ => None,
             });
         assert_eq!(
@@ -3960,7 +4020,7 @@ mod contracts {
         );
         assert!(
             lp.app_mut().seen.iter().any(|(id, change)| *id == Id::str("source")
-                && matches!(change, ui_core::change::Change::Dropped { target: Some(zone), .. } if *zone == Id::str("zone"))),
+                && matches!(change, ui_core::input::change::Change::Dropped { target: Some(zone), .. } if *zone == Id::str("zone"))),
             "the source learns where its payload went"
         );
     }
@@ -3975,7 +4035,7 @@ mod contracts {
             accepts: &["text/plain"],
         });
         lp.frame(&mut target, None);
-        drag_across(&mut lp, ui_core::geom::Point::new(50.0, 80.0));
+        drag_across(&mut lp, ui_core::foundation::geom::Point::new(50.0, 80.0));
         let _ = lp.frame(&mut target, None);
         assert_eq!(
             lp.drag_path.last(),
@@ -3995,8 +4055,8 @@ mod contracts {
             accepts: &["image/png"],
         });
         lp.frame(&mut target, None);
-        drag_across(&mut lp, ui_core::geom::Point::new(50.0, 80.0));
-        let at = ui_core::geom::Point::new(50.0, 80.0);
+        drag_across(&mut lp, ui_core::foundation::geom::Point::new(50.0, 80.0));
+        let at = ui_core::foundation::geom::Point::new(50.0, 80.0);
         lp.dispatch(ui_core::Event::PointerReleased {
             pos: at,
             button: ui_core::PointerButton::Primary,
@@ -4004,7 +4064,8 @@ mod contracts {
         assert!(
             !lp.app_mut().seen.iter().any(|(_, change)| matches!(
                 change,
-                ui_core::change::Change::DragEntered { .. } | ui_core::change::Change::DroppedOn(_)
+                ui_core::input::change::Change::DragEntered { .. }
+                    | ui_core::input::change::Change::DroppedOn(_)
             )),
             "no highlight, no payload: {:?}",
             lp.app_mut()
@@ -4020,7 +4081,7 @@ mod contracts {
                 .any(|(id, change)| *id == Id::str("source")
                     && matches!(
                         change,
-                        ui_core::change::Change::Dropped { target: None, .. }
+                        ui_core::input::change::Change::Dropped { target: None, .. }
                     )),
             "the source hears that its payload landed nowhere"
         );
@@ -4034,16 +4095,16 @@ mod contracts {
             accepts: &["text/plain"],
         });
         lp.frame(&mut target, None);
-        drag_across(&mut lp, ui_core::geom::Point::new(50.0, 80.0));
+        drag_across(&mut lp, ui_core::foundation::geom::Point::new(50.0, 80.0));
         lp.dispatch(ui_core::Event::PointerMoved {
-            pos: ui_core::geom::Point::new(400.0, 400.0),
+            pos: ui_core::foundation::geom::Point::new(400.0, 400.0),
         });
         assert!(
             lp.app_mut()
                 .seen
                 .iter()
                 .any(|(id, change)| *id == Id::str("zone")
-                    && matches!(change, ui_core::change::Change::DragExited)),
+                    && matches!(change, ui_core::input::change::Change::DragExited)),
             "leaving the zone ends its hover"
         );
     }
@@ -4058,7 +4119,7 @@ mod contracts {
             accepts: &["text/*"],
         });
         lp.frame(&mut target, None);
-        let at = ui_core::geom::Point::new(50.0, 80.0);
+        let at = ui_core::foundation::geom::Point::new(50.0, 80.0);
         lp.dispatch(ui_core::Event::Dnd(ui_core::DndEvent::Entered {
             pos: at,
             types: vec!["text/plain".to_string()],
@@ -4078,12 +4139,12 @@ mod contracts {
             .collect();
         assert!(
             seen.iter().any(|(id, change)| *id == Id::str("zone")
-                && matches!(change, ui_core::change::Change::DragEntered { .. })),
+                && matches!(change, ui_core::input::change::Change::DragEntered { .. })),
             "the system drag highlights the zone: {seen:?}"
         );
         assert!(
             seen.iter().any(|(id, change)| *id == Id::str("zone")
-                && matches!(change, ui_core::change::Change::DroppedOn(data)
+                && matches!(change, ui_core::input::change::Change::DroppedOn(data)
                     if data.data.text() == Some("from elsewhere"))),
             "the payload decoded by the platform arrives at the drop: {seen:?}"
         );
@@ -4101,16 +4162,16 @@ mod contracts {
                         Decl::container(Id::str("under"), NodeKind::Box)
                             .size(ui_core::layout::SizeClass::fixed(200.0, 200.0))
                             .background(
-                                ui_core::geom::Color::rgb(0.0, 0.0, 1.0),
-                                ui_core::geom::Corners::ZERO,
+                                ui_core::foundation::geom::Color::rgb(0.0, 0.0, 1.0),
+                                ui_core::foundation::geom::Corners::ZERO,
                             ),
                     )
                     .child(
                         Decl::container(Id::str("source"), NodeKind::Box)
                             .size(ui_core::layout::SizeClass::fixed(120.0, 80.0))
                             .background(
-                                ui_core::geom::Color::rgb(1.0, 0.0, 0.0),
-                                ui_core::geom::Corners::all(20.0),
+                                ui_core::foundation::geom::Color::rgb(1.0, 0.0, 0.0),
+                                ui_core::foundation::geom::Corners::all(20.0),
                             )
                             .drag_data(ui_core::DragData::bytes("text/plain", b"card".to_vec()))
                             .drag_out(),
@@ -4136,14 +4197,14 @@ mod contracts {
             .get(nid)
             .expect("the source has a node")
             .visual_rect();
-        let at = ui_core::geom::Point::new(rect.origin.x + 60.0, rect.origin.y + 40.0);
+        let at = ui_core::foundation::geom::Point::new(rect.origin.x + 60.0, rect.origin.y + 40.0);
         lp.dispatch(ui_core::Event::PointerMoved { pos: at });
         lp.dispatch(ui_core::Event::PointerPressed {
             pos: at,
             button: ui_core::PointerButton::Primary,
         });
         lp.dispatch(ui_core::Event::PointerMoved {
-            pos: ui_core::geom::Point::new(at.x + 60.0, at.y),
+            pos: ui_core::foundation::geom::Point::new(at.x + 60.0, at.y),
         });
         let drag = lp
             .take_native_drag()
@@ -4191,7 +4252,7 @@ mod contracts {
             .get(nid)
             .expect("the source has a node")
             .visual_rect();
-        let at = ui_core::geom::Point::new(rect.origin.x + 60.0, rect.origin.y + 40.0);
+        let at = ui_core::foundation::geom::Point::new(rect.origin.x + 60.0, rect.origin.y + 40.0);
         lp.dispatch(ui_core::Event::PointerMoved { pos: at });
         lp.dispatch(ui_core::Event::PointerPressed {
             pos: at,
@@ -4211,7 +4272,7 @@ mod contracts {
             button: ui_core::PointerButton::Secondary,
         });
         lp.dispatch(ui_core::Event::PointerMoved {
-            pos: ui_core::geom::Point::new(at.x + 60.0, at.y),
+            pos: ui_core::foundation::geom::Point::new(at.x + 60.0, at.y),
         });
         let drag = lp
             .take_native_drag()
@@ -4238,7 +4299,7 @@ mod contracts {
             )
         }
 
-        fn changed(&mut self, _id: Id, _change: ui_core::change::Change) -> bool {
+        fn changed(&mut self, _id: Id, _change: ui_core::input::change::Change) -> bool {
             false
         }
     }
@@ -4253,7 +4314,7 @@ mod contracts {
         lp.frame(&mut target, None);
         assert!(
             lp.dispatch(ui_core::Event::Dnd(ui_core::DndEvent::Entered {
-                pos: ui_core::geom::Point::new(20.0, 20.0),
+                pos: ui_core::foundation::geom::Point::new(20.0, 20.0),
                 types: vec!["text/plain".to_string()],
                 effects: ui_core::DropEffects::COPY,
             })),
@@ -4322,10 +4383,10 @@ mod contracts {
         let rects = out.damage.rects(Rect::new(0.0, 0.0, 200.0, 200.0));
         let covers_old = rects
             .iter()
-            .any(|r| r.contains(ui_core::geom::Point::new(20.0, 20.0)));
+            .any(|r| r.contains(ui_core::foundation::geom::Point::new(20.0, 20.0)));
         let covers_new = rects
             .iter()
-            .any(|r| r.contains(ui_core::geom::Point::new(100.0, 20.0)));
+            .any(|r| r.contains(ui_core::foundation::geom::Point::new(100.0, 20.0)));
         assert!(covers_old, "the vacated blur must be repainted: {rects:?}");
         assert!(covers_new, "the moved frost must be repainted: {rects:?}");
     }
@@ -4375,7 +4436,7 @@ mod contracts {
         assert!(
             rects
                 .iter()
-                .any(|r| r.contains(ui_core::geom::Point::new(10.0, 10.0))),
+                .any(|r| r.contains(ui_core::foundation::geom::Point::new(10.0, 10.0))),
             "the frost must repaint its whole area: {rects:?}"
         );
     }
@@ -4403,13 +4464,13 @@ mod contracts {
         // Re-registering an id with a new buffer changes no primitive's geometry, so the
         // fingerprint has to name the buffer or the frame reports nothing and the old
         // picture stays on screen.
-        let image = |data: Vec<u8>| ui_core::draw::ImageEntry {
+        let image = |data: Vec<u8>| ui_core::render::draw::ImageEntry {
             id: 3,
             width: 1,
             height: 1,
-            source: ui_core::draw::ImageSource::Pixels(std::sync::Arc::new(data)),
-            colour: ui_core::colour::ContentColour::SDR,
-            sampling: ui_core::draw::Sampling::Smooth,
+            source: ui_core::render::draw::ImageSource::Pixels(std::sync::Arc::new(data)),
+            colour: ui_core::foundation::colour::ContentColour::SDR,
+            sampling: ui_core::render::draw::Sampling::Smooth,
         };
         let mut target = OffscreenTarget::new(100, 100);
         let mut lp = AppLoop::new(Picture);
@@ -4421,7 +4482,7 @@ mod contracts {
         assert!(
             rects
                 .iter()
-                .any(|r| r.contains(ui_core::geom::Point::new(20.0, 20.0))),
+                .any(|r| r.contains(ui_core::foundation::geom::Point::new(20.0, 20.0))),
             "a replaced texture must repaint its node, got {rects:?}"
         );
     }
@@ -4437,15 +4498,15 @@ mod contracts {
             fn view(&mut self, cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn crate::Element> {
                 let id = self.0;
                 self.0 += 1;
-                cx.register_image(ui_core::draw::ImageEntry {
+                cx.register_image(ui_core::render::draw::ImageEntry {
                     id,
                     width: 1,
                     height: 1,
-                    source: ui_core::draw::ImageSource::Pixels(std::sync::Arc::new(vec![
+                    source: ui_core::render::draw::ImageSource::Pixels(std::sync::Arc::new(vec![
                         0, 0, 0, 255,
                     ])),
-                    colour: ui_core::colour::ContentColour::SDR,
-                    sampling: ui_core::draw::Sampling::Smooth,
+                    colour: ui_core::foundation::colour::ContentColour::SDR,
+                    sampling: ui_core::render::draw::Sampling::Smooth,
                 });
                 crate::from_decl(
                     Decl::container(Id::str("pic"), NodeKind::Box)
@@ -4455,13 +4516,15 @@ mod contracts {
             }
         }
 
-        let texture = |id: u64| ui_core::draw::ImageEntry {
+        let texture = |id: u64| ui_core::render::draw::ImageEntry {
             id,
             width: 1,
             height: 1,
-            source: ui_core::draw::ImageSource::Pixels(std::sync::Arc::new(vec![0, 0, 0, 255])),
-            colour: ui_core::colour::ContentColour::SDR,
-            sampling: ui_core::draw::Sampling::Smooth,
+            source: ui_core::render::draw::ImageSource::Pixels(std::sync::Arc::new(vec![
+                0, 0, 0, 255,
+            ])),
+            colour: ui_core::foundation::colour::ContentColour::SDR,
+            sampling: ui_core::render::draw::Sampling::Smooth,
         };
         let mut target = OffscreenTarget::new(100, 100);
         let mut lp = AppLoop::new(EachFrame(10));
@@ -4487,12 +4550,12 @@ mod contracts {
         declare: bool,
     }
 
-    const CANVAS: ui_core::draw::CanvasId = ui_core::draw::CanvasId(9);
+    const CANVAS: ui_core::render::draw::CanvasId = ui_core::render::draw::CanvasId(9);
 
     impl App for CanvasPicture {
         fn view(&mut self, cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn crate::Element> {
-            let mut list = ui_core::draw::DrawList::new(Rect::new(0.0, 0.0, 2.0, 2.0));
-            let column = |x: f32, fill: Color| ui_core::draw::RectPrim {
+            let mut list = ui_core::render::draw::DrawList::new(Rect::new(0.0, 0.0, 2.0, 2.0));
+            let column = |x: f32, fill: Color| ui_core::render::draw::RectPrim {
                 rect: Rect::new(x, 0.0, 1.0, 2.0),
                 radius: Corners::ZERO,
                 fill,
@@ -4506,32 +4569,35 @@ mod contracts {
             } else {
                 Color::from_rgba8(255, 0, 0, 255)
             };
-            list.push_rect(ui_core::draw::DrawList::canvas_owner(), column(0.0, lit));
             list.push_rect(
-                ui_core::draw::DrawList::canvas_owner(),
+                ui_core::render::draw::DrawList::canvas_owner(),
+                column(0.0, lit),
+            );
+            list.push_rect(
+                ui_core::render::draw::DrawList::canvas_owner(),
                 column(1.0, Color::from_rgba8(0, 255, 0, 255)),
             );
             if self.declare {
-                cx.canvas(ui_core::draw::Canvas {
+                cx.canvas(ui_core::render::draw::Canvas {
                     id: CANVAS,
                     size: (2, 2),
                     version: self.version,
                     list,
                 });
-                cx.register_image(ui_core::draw::ImageEntry {
+                cx.register_image(ui_core::render::draw::ImageEntry {
                     id: 3,
                     width: 2,
                     height: 2,
-                    source: ui_core::draw::ImageSource::Canvas(CANVAS),
-                    colour: ui_core::colour::ContentColour::SDR,
-                    sampling: ui_core::draw::Sampling::Pixelated,
+                    source: ui_core::render::draw::ImageSource::Canvas(CANVAS),
+                    colour: ui_core::foundation::colour::ContentColour::SDR,
+                    sampling: ui_core::render::draw::Sampling::Pixelated,
                 });
             }
             crate::from_decl(
                 Decl::container(Id::str("root"), NodeKind::Box)
                     .size(ui_core::layout::SizeClass::fixed(8.0, 8.0))
                     .background_image(3, ui_core::tree::ImageFit::Fill)
-                    .image_sampling(ui_core::draw::Sampling::Pixelated),
+                    .image_sampling(ui_core::render::draw::Sampling::Pixelated),
             )
         }
     }
@@ -4692,10 +4758,10 @@ mod contracts {
         let rects = out.damage.rects(Rect::new(0.0, 0.0, 200.0, 200.0));
         let covers_old = rects
             .iter()
-            .any(|r| r.contains(ui_core::geom::Point::new(20.0, 20.0)));
+            .any(|r| r.contains(ui_core::foundation::geom::Point::new(20.0, 20.0)));
         let covers_new = rects
             .iter()
-            .any(|r| r.contains(ui_core::geom::Point::new(100.0, 20.0)));
+            .any(|r| r.contains(ui_core::foundation::geom::Point::new(100.0, 20.0)));
         assert!(covers_old, "the vacated area must be damaged: {rects:?}");
         assert!(
             covers_new,
@@ -4818,7 +4884,7 @@ mod contracts {
 
         lp.app_mut().extra = true;
         // The app changed state outside a control, which the declaration cache cannot see.
-        lp.invalidate_decls();
+        lp.invalidate_build();
         // The row's frame lays out with the old extent: the new one is a measurement.
         lp.frame_with_dt(&mut target, None, 0.0);
         assert_eq!(
@@ -4843,7 +4909,7 @@ mod contracts {
         );
 
         lp.app_mut().extra = false;
-        lp.invalidate_decls();
+        lp.invalidate_build();
         lp.frame_with_dt(&mut target, None, 0.0);
         assert_eq!(hug_height(&lp), 80.0, "a shrunk card does not snap");
         lp.frame_with_dt(&mut target, None, 0.0);
@@ -4945,7 +5011,7 @@ mod contracts {
             enter: Some(ui_core::tree::Presence::slide(
                 ui_core::AnimSpec::new(0.1, ui_core::Easing::Linear),
                 1.0,
-                ui_core::geom::Point::new(40.0, 0.0),
+                ui_core::foundation::geom::Point::new(40.0, 0.0),
             )),
             exit: None,
         });
@@ -4971,7 +5037,7 @@ mod contracts {
             "layout ignored the offset"
         );
 
-        let painted = ui_core::geom::Point::new(70.0, 20.0);
+        let painted = ui_core::foundation::geom::Point::new(70.0, 20.0);
         lp.dispatch(ui_core::Event::PointerMoved { pos: painted });
         lp.frame_with_dt(&mut target, Some(painted), 0.0);
         assert_eq!(
@@ -4980,7 +5046,7 @@ mod contracts {
             "the pointer resting where the card is drawn is over it"
         );
 
-        let laid_out = ui_core::geom::Point::new(30.0, 20.0);
+        let laid_out = ui_core::foundation::geom::Point::new(30.0, 20.0);
         lp.dispatch(ui_core::Event::PointerMoved { pos: laid_out });
         lp.frame_with_dt(&mut target, Some(laid_out), 0.0);
         assert_ne!(
@@ -5015,7 +5081,7 @@ mod contracts {
                                 .enter(ui_core::tree::Presence::slide(
                                     ui_core::AnimSpec::new(1.0, ui_core::Easing::Linear),
                                     1.0,
-                                    ui_core::geom::Point::new(0.0, 40.0),
+                                    ui_core::foundation::geom::Point::new(0.0, 40.0),
                                 ))
                                 .child(Box::new(
                                     crate::Container::new(Id::str("row"), NodeKind::Row)
@@ -5100,7 +5166,7 @@ mod contracts {
             "and it no longer reaches the corner: the scale is about the centre"
         );
 
-        let painted = ui_core::geom::Point::new(40.0, 25.0);
+        let painted = ui_core::foundation::geom::Point::new(40.0, 25.0);
         lp.dispatch(ui_core::Event::PointerMoved { pos: painted });
         lp.frame_with_dt(&mut target, Some(painted), 0.0);
         assert_eq!(
@@ -5109,7 +5175,7 @@ mod contracts {
             "the pointer over the drawn card is over it"
         );
 
-        let outside = ui_core::geom::Point::new(5.0, 5.0);
+        let outside = ui_core::foundation::geom::Point::new(5.0, 5.0);
         lp.dispatch(ui_core::Event::PointerMoved { pos: outside });
         lp.frame_with_dt(&mut target, Some(outside), 0.0);
         assert_ne!(
@@ -5169,7 +5235,7 @@ mod contracts {
             "layout keeps the size it was given"
         );
 
-        let over = ui_core::geom::Point::new(130.0, 90.0);
+        let over = ui_core::foundation::geom::Point::new(130.0, 90.0);
         lp.dispatch(ui_core::Event::PointerMoved { pos: over });
         lp.frame_with_dt(&mut target, Some(over), 0.0);
         assert_eq!(
@@ -5177,7 +5243,7 @@ mod contracts {
             Some(Id::str("card")),
             "the pointer over the drawn card is over it"
         );
-        let past = ui_core::geom::Point::new(150.0, 110.0);
+        let past = ui_core::foundation::geom::Point::new(150.0, 110.0);
         lp.dispatch(ui_core::Event::PointerMoved { pos: past });
         lp.frame_with_dt(&mut target, Some(past), 0.0);
         assert_ne!(
@@ -5263,7 +5329,7 @@ mod contracts {
         );
         assert_eq!(
             card.rect.size,
-            ui_core::geom::Size::new(40.0, 40.0),
+            ui_core::foundation::geom::Size::new(40.0, 40.0),
             "a paint property never changes layout"
         );
 
@@ -5293,7 +5359,7 @@ mod contracts {
 
     /// A page whose box slides visually, with a child inside it.
     struct Sliding {
-        shift: ui_core::geom::Point,
+        shift: ui_core::foundation::geom::Point,
     }
 
     impl App for Sliding {
@@ -5320,7 +5386,7 @@ mod contracts {
     fn a_travelling_translate_moves_the_child_without_reflow() {
         let mut target = OffscreenTarget::new(120, 120);
         let mut lp = AppLoop::new(Sliding {
-            shift: ui_core::geom::Point::ZERO,
+            shift: ui_core::foundation::geom::Point::ZERO,
         });
         lp.frame_with_dt(&mut target, None, 0.0);
         let inner_id = Id::str("inner");
@@ -5330,7 +5396,7 @@ mod contracts {
             .expect("inner")
             .rect;
 
-        lp.app_mut().shift = ui_core::geom::Point::new(12.0, 6.0);
+        lp.app_mut().shift = ui_core::foundation::geom::Point::new(12.0, 6.0);
         lp.frame_with_dt(&mut target, None, 0.0);
         lp.frame_with_dt(&mut target, None, 0.1);
         let inner = lp
@@ -5354,7 +5420,7 @@ mod contracts {
             .expect("inner");
         assert_eq!(
             inner.visual_rect().origin - inner.rect.origin,
-            ui_core::geom::Point::new(12.0, 6.0),
+            ui_core::foundation::geom::Point::new(12.0, 6.0),
             "hit testing and damage read the settled offset"
         );
     }
@@ -5518,13 +5584,13 @@ mod contracts {
         // The scrim's own rect never moved and its contents never changed, so the 20 px
         // surface inside it is all the damage a per-primitive pass can find. The far corner
         // is what only the dropped layer accounts for.
-        let canvas = ui_core::geom::Rect::new(0.0, 0.0, 120.0, 120.0);
+        let canvas = ui_core::foundation::geom::Rect::new(0.0, 0.0, 120.0, 120.0);
         assert!(
             landing
                 .damage
                 .rects(canvas)
                 .iter()
-                .any(|r| r.contains(ui_core::geom::Point::new(100.0, 100.0))),
+                .any(|r| r.contains(ui_core::foundation::geom::Point::new(100.0, 100.0))),
             "the frame that dropped the layer must damage what the layer covered"
         );
         assert_eq!(
@@ -5783,7 +5849,7 @@ mod contracts {
     }
 
     fn dragged(lp: &mut AppLoop<Tall>, from: f32, to: f32) {
-        let at = |y: f32| ui_core::geom::Point::new(100.0, y);
+        let at = |y: f32| ui_core::foundation::geom::Point::new(100.0, y);
         lp.dispatch(ui_core::Event::PointerPressed {
             pos: at(from),
             button: ui_core::PointerButton::Primary,
@@ -5820,7 +5886,7 @@ mod contracts {
         let (mut lp, mut target) = tall(false, 90);
         dragged(&mut lp, 100.0, 180.0);
         lp.dispatch(ui_core::Event::PointerReleased {
-            pos: ui_core::geom::Point::new(100.0, 180.0),
+            pos: ui_core::foundation::geom::Point::new(100.0, 180.0),
             button: ui_core::PointerButton::Primary,
         });
         assert!(
@@ -5865,7 +5931,7 @@ mod contracts {
         });
         lp.frame(&mut target, None);
 
-        let on_bar = ui_core::geom::Point::new(50.0, 30.0);
+        let on_bar = ui_core::foundation::geom::Point::new(50.0, 30.0);
         lp.dispatch(ui_core::Event::PointerPressed {
             pos: on_bar,
             button: ui_core::PointerButton::Primary,
@@ -5874,7 +5940,7 @@ mod contracts {
         assert!(*lp.app_mut().dragging.last().unwrap(), "pressed");
 
         // Far outside the bar, still holding the button: the gesture is still the bar's.
-        let outside = ui_core::geom::Point::new(190.0, 110.0);
+        let outside = ui_core::foundation::geom::Point::new(190.0, 110.0);
         lp.dispatch(ui_core::Event::PointerMoved { pos: outside });
         lp.frame(&mut target, Some(outside));
         assert!(
@@ -5910,7 +5976,7 @@ mod contracts {
         });
         lp.frame(&mut target, None);
 
-        let on_bar = ui_core::geom::Point::new(50.0, 30.0);
+        let on_bar = ui_core::foundation::geom::Point::new(50.0, 30.0);
         lp.dispatch(ui_core::Event::PointerPressed {
             pos: on_bar,
             button: ui_core::PointerButton::Primary,
@@ -5925,7 +5991,7 @@ mod contracts {
             "a press alone is a tap"
         );
 
-        let moved = ui_core::geom::Point::new(on_bar.x + 20.0, on_bar.y);
+        let moved = ui_core::foundation::geom::Point::new(on_bar.x + 20.0, on_bar.y);
         lp.dispatch(ui_core::Event::PointerMoved { pos: moved });
         lp.frame(&mut target, Some(moved));
         assert!(
@@ -5958,8 +6024,8 @@ mod contracts {
         });
         lp.frame(&mut target, None);
 
-        let on_bar = ui_core::geom::Point::new(50.0, 30.0);
-        let moved = ui_core::geom::Point::new(90.0, 30.0);
+        let on_bar = ui_core::foundation::geom::Point::new(50.0, 30.0);
+        let moved = ui_core::foundation::geom::Point::new(90.0, 30.0);
         lp.dispatch(ui_core::Event::PointerPressed {
             pos: on_bar,
             button: ui_core::PointerButton::Primary,
@@ -5984,7 +6050,7 @@ mod contracts {
         // Several motion events can land between frames; a control accumulates `drag_step`,
         // so a frame must see their sum, not only the last slice.
         struct Watch {
-            steps: Vec<Option<ui_core::geom::Point>>,
+            steps: Vec<Option<ui_core::foundation::geom::Point>>,
         }
         impl App for Watch {
             fn view(&mut self, f: &mut ui_core::cx::Cx<'_>) -> Box<dyn crate::Element> {
@@ -6002,23 +6068,26 @@ mod contracts {
         lp.frame(&mut target, None);
 
         lp.dispatch(ui_core::Event::PointerPressed {
-            pos: ui_core::geom::Point::new(20.0, 30.0),
+            pos: ui_core::foundation::geom::Point::new(20.0, 30.0),
             button: ui_core::PointerButton::Primary,
         });
         // The first move past the threshold starts the drag and carries no step.
         lp.dispatch(ui_core::Event::PointerMoved {
-            pos: ui_core::geom::Point::new(40.0, 30.0),
+            pos: ui_core::foundation::geom::Point::new(40.0, 30.0),
         });
         lp.dispatch(ui_core::Event::PointerMoved {
-            pos: ui_core::geom::Point::new(60.0, 30.0),
+            pos: ui_core::foundation::geom::Point::new(60.0, 30.0),
         });
         lp.dispatch(ui_core::Event::PointerMoved {
-            pos: ui_core::geom::Point::new(70.0, 30.0),
+            pos: ui_core::foundation::geom::Point::new(70.0, 30.0),
         });
-        lp.frame(&mut target, Some(ui_core::geom::Point::new(70.0, 30.0)));
+        lp.frame(
+            &mut target,
+            Some(ui_core::foundation::geom::Point::new(70.0, 30.0)),
+        );
         assert_eq!(
             *lp.app_mut().steps.last().unwrap(),
-            Some(ui_core::geom::Point::new(30.0, 0.0)),
+            Some(ui_core::foundation::geom::Point::new(30.0, 0.0)),
             "40 -> 60 -> 70 is one frame's worth of movement"
         );
     }
@@ -6036,7 +6105,7 @@ mod contracts {
         lp.clock = FrameClock::scripted(vec![0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]);
         let mut target = OffscreenTarget::new(200, 120);
         lp.frame(&mut target, None);
-        let at = ui_core::geom::Point::new(20.0, 20.0);
+        let at = ui_core::foundation::geom::Point::new(20.0, 20.0);
         lp.dispatch(ui_core::Event::PointerPressed {
             pos: at,
             button: ui_core::PointerButton::Primary,
@@ -6058,7 +6127,7 @@ mod contracts {
         }
         assert!(
             lp.editing
-                .is_some_and(|(_, selection)| selection.caret < start.1.caret),
+                .is_some_and(|(_, selection)| selection.caret.offset < start.1.caret.offset),
             "the keys walked the caret, so the cycle was under a moving caret"
         );
         // Seven tenths past the first frame that held the caret: the lit half is over.
@@ -6074,12 +6143,14 @@ mod contracts {
     fn a_platform_panel_unfolds_inside_the_output() {
         let (mut lp, mut target) = menu_sink();
         lp.set_panel_surfaces(true);
-        lp.set_output_bounds(Some(ui_core::geom::Rect::new(0.0, 0.0, 400.0, 200.0)));
+        lp.set_output_bounds(Some(ui_core::foundation::geom::Rect::new(
+            0.0, 0.0, 400.0, 200.0,
+        )));
         lp.frame(&mut target, None);
         // The anchor sits at the output's bottom, so below it there is no room.
         assert!(lp.open_menu_at(
             Id::str("row"),
-            ui_core::geom::Point::new(20.0, 180.0),
+            ui_core::foundation::geom::Point::new(20.0, 180.0),
             vec![
                 ui_core::menu::MenuItem::new(Id::str("copy"), "Copy"),
                 ui_core::menu::MenuItem::new(Id::str("paste"), "Paste"),
@@ -6102,16 +6173,16 @@ mod layer_emission_tests {
     use crate::present::OffscreenTarget;
     use crate::view::*;
     use ui_core::Decl;
-    use ui_core::geom::{Color, Insets as InsetsT};
+    use ui_core::foundation::geom::{Color, Insets as InsetsT};
     use ui_core::layout::{AxisSize, Grow, SizeClass};
 
     fn white_box(id: &'static str) -> Decl {
         Decl {
             id: Id::str(id),
             kind: NodeKind::Box,
-            shapes: vec![ui_core::draw::Shape::Box {
-                corners: ui_core::geom::Corners::ZERO,
-                fill: ui_core::geom::Color::WHITE,
+            shapes: vec![ui_core::render::draw::Shape::Box {
+                corners: ui_core::foundation::geom::Corners::ZERO,
+                fill: ui_core::foundation::geom::Color::WHITE,
                 gradient: None,
                 border: None,
                 shadow: None,
@@ -6126,7 +6197,7 @@ mod layer_emission_tests {
             },
             ink_margin: InsetsT::ZERO,
             box_model: Default::default(),
-            offset: ui_core::geom::Point::new(0.0, 0.0),
+            offset: ui_core::foundation::geom::Point::new(0.0, 0.0),
             paint: ui_core::tree::PaintDecl::NONE,
             transitions: ui_core::tree::PaintTransitions::NONE,
             cursor: None,
@@ -6185,7 +6256,10 @@ mod layer_emission_tests {
     impl App for Entering {
         fn view(&mut self, _f: &mut ui_core::cx::Cx<'_>) -> Box<dyn crate::Element> {
             use ui_core::tree::Presence;
-            let spec = ui_core::anim::AnimSpec::new(200.0, ui_core::anim::Easing::Linear);
+            let spec = ui_core::reactive::anim::AnimSpec::new(
+                200.0,
+                ui_core::reactive::anim::Easing::Linear,
+            );
             let decl = {
                 Decl::container(Id::str("root"), NodeKind::Column)
                     .size(ui_core::layout::SizeClass::fixed(60.0, 60.0))
@@ -6280,7 +6354,7 @@ mod layer_emission_tests {
 
     impl App for Ringed {
         fn view(&mut self, _f: &mut ui_core::cx::Cx<'_>) -> Box<dyn crate::Element> {
-            let ring = ui_core::draw::FocusVisual {
+            let ring = ui_core::render::draw::FocusVisual {
                 outer: Color::WHITE,
                 outer_width: 2.0,
                 inner: Color::TRANSPARENT,
@@ -6329,7 +6403,7 @@ mod layer_emission_tests {
 mod sense_subscription_tests {
     use crate::OffscreenTarget;
     use crate::view::*;
-    use ui_core::geom::Color;
+    use ui_core::foundation::geom::Color;
     use ui_core::layout::SizeClass;
     use ui_core::{Decl, Id, NodeData, NodeKind, Sense};
 
@@ -6349,11 +6423,11 @@ mod sense_subscription_tests {
         fn view(&mut self, _f: &mut ui_core::cx::Cx<'_>) -> Box<dyn crate::Element> {
             crate::from_decl(self.decl.clone())
         }
-        fn changed(&mut self, id: Id, change: ui_core::change::Change) -> bool {
+        fn changed(&mut self, id: Id, change: ui_core::input::change::Change) -> bool {
             let mut rec = self.rec.borrow_mut();
             match change {
-                ui_core::change::Change::Activated => rec.activated.push(id),
-                ui_core::change::Change::Value(v) => rec.scrolled.push((id, v as f32)),
+                ui_core::input::change::Change::Activated => rec.activated.push(id),
+                ui_core::input::change::Change::Value(v) => rec.scrolled.push((id, v as f32)),
                 _ => {}
             }
             true
@@ -6364,9 +6438,9 @@ mod sense_subscription_tests {
         Decl {
             id,
             kind: NodeKind::Box,
-            shapes: vec![ui_core::draw::Shape::Box {
-                corners: ui_core::geom::Corners::ZERO,
-                fill: ui_core::geom::Color::WHITE,
+            shapes: vec![ui_core::render::draw::Shape::Box {
+                corners: ui_core::foundation::geom::Corners::ZERO,
+                fill: ui_core::foundation::geom::Color::WHITE,
                 gradient: None,
                 border: None,
                 shadow: None,
@@ -6376,7 +6450,7 @@ mod sense_subscription_tests {
             size_class: SizeClass::fixed(w, h),
             ink_margin: Insets::ZERO,
             box_model: Default::default(),
-            offset: ui_core::geom::Point::new(x, y),
+            offset: ui_core::foundation::geom::Point::new(x, y),
             paint: ui_core::tree::PaintDecl::NONE,
             transitions: ui_core::tree::PaintTransitions::NONE,
             cursor: None,
@@ -6415,8 +6489,8 @@ mod sense_subscription_tests {
             &self,
             state: &crate::WidgetState,
             _bounds: Rect,
-        ) -> Option<ui_core::change::Change> {
-            (state.clicked && !state.disabled).then_some(ui_core::change::Change::Activated)
+        ) -> Option<ui_core::input::change::Change> {
+            (state.clicked && !state.disabled).then_some(ui_core::input::change::Change::Activated)
         }
     }
 
@@ -6435,8 +6509,8 @@ mod sense_subscription_tests {
             )
         }
 
-        fn changed(&mut self, id: Id, change: ui_core::change::Change) -> bool {
-            if let ui_core::change::Change::Activated = change {
+        fn changed(&mut self, id: Id, change: ui_core::input::change::Change) -> bool {
+            if let ui_core::input::change::Change::Activated = change {
                 self.rec.borrow_mut().activated.push(id);
             }
             true
@@ -6448,10 +6522,11 @@ mod sense_subscription_tests {
     /// scroll target, and a wheel over it is not a semantic change at all.
     #[test]
     fn a_wheel_reports_a_value_only_to_the_node_that_asked_for_it() {
-        let at = ui_core::geom::Point::new(100.0, 100.0);
+        let at = ui_core::foundation::geom::Point::new(100.0, 100.0);
         let wheel = || ui_core::Event::Scroll {
             pos: at,
-            delta: ui_core::geom::Point::new(0.0, 30.0),
+            delta: ui_core::foundation::geom::Point::new(0.0, 30.0),
+            input: Default::default(),
         };
         let mut target = OffscreenTarget::new(200, 200);
 
@@ -6494,7 +6569,7 @@ mod sense_subscription_tests {
     #[test]
     fn a_change_applied_mid_frame_asks_for_the_frame_that_shows_it() {
         let mut target = OffscreenTarget::new(200, 120);
-        let at = ui_core::geom::Point::new(20.0, 20.0);
+        let at = ui_core::foundation::geom::Point::new(20.0, 20.0);
         let rec = std::rc::Rc::new(std::cell::RefCell::new(Recorder::default()));
         let mut lp = AppLoop::new(Clicks {
             sense: Sense::HOVER | Sense::CLICK,
@@ -6536,16 +6611,18 @@ mod sense_subscription_tests {
     const INK: Id = Id::str("ink");
 
     /// The clip entry in force where the splat is painted, rect and curve together.
-    fn splat_clip_entry(lp: &AppLoop<One>) -> Option<ui_core::draw::ClipEntry> {
+    fn splat_clip_entry(lp: &AppLoop<One>) -> Option<ui_core::render::draw::ClipEntry> {
         let list = &lp.resolved;
         let mut clips = Vec::new();
         for op in &list.ops {
             match op {
-                ui_core::draw::Op::PushClip(i) => clips.push(*list.clips.get(*i as usize)?),
-                ui_core::draw::Op::PopClip => {
+                ui_core::render::draw::Op::PushClip(i) => clips.push(*list.clips.get(*i as usize)?),
+                ui_core::render::draw::Op::PopClip => {
                     clips.pop()?;
                 }
-                ui_core::draw::Op::Prim(prim) if prim.kind == ui_core::draw::PrimKind::Rect => {
+                ui_core::render::draw::Op::Prim(prim)
+                    if prim.kind == ui_core::render::draw::PrimKind::Rect =>
+                {
                     let p = &list.prims.rects[prim.index as usize];
                     let black = p.fill.r == 0.0 && p.fill.g == 0.0 && p.fill.b == 0.0;
                     // The node's own box is white, so anything dark here is the splat.
@@ -6590,10 +6667,10 @@ mod sense_subscription_tests {
         let (mut lp, _rec) = run(ink_clipped_to_indicator());
         let mut target = OffscreenTarget::new(200, 120);
         lp.frame(&mut target, None);
-        press(&mut lp, ui_core::geom::Point::new(80.0, 20.0));
+        press(&mut lp, ui_core::foundation::geom::Point::new(80.0, 20.0));
         lp.build_with_dt(
             (200, 120),
-            Some(ui_core::geom::Point::new(80.0, 20.0)),
+            Some(ui_core::foundation::geom::Point::new(80.0, 20.0)),
             0.30,
         );
         let entry = splat_clip_entry(&lp).expect("the ink is clipped");
@@ -6677,7 +6754,7 @@ mod sense_subscription_tests {
         );
     }
 
-    fn press(lp: &mut AppLoop<One>, at: ui_core::geom::Point) {
+    fn press(lp: &mut AppLoop<One>, at: ui_core::foundation::geom::Point) {
         lp.dispatch(ui_core::Event::PointerPressed {
             button: ui_core::PointerButton::Primary,
             pos: at,
@@ -6689,7 +6766,7 @@ mod decl_cache_tests {
     use crate::present::OffscreenTarget;
     use crate::view::*;
     use ui_core::Decl;
-    use ui_core::geom::Color;
+    use ui_core::foundation::geom::Color;
     use ui_core::layout::{AxisSize, Grow, SizeClass};
 
     /// Counts builds and depends on its own hover and an animation it drives.
@@ -6721,11 +6798,11 @@ mod decl_cache_tests {
                 .size(SizeClass::fixed(80.0, 40.0))
                 .sense(ui_core::Sense::HOVER | ui_core::Sense::CLICK)
                 .offset(a * 10.0, 0.0)
-                .background(self.tint, ui_core::geom::Corners::ZERO)
+                .background(self.tint, ui_core::foundation::geom::Corners::ZERO)
         }
 
-        fn cache_key(&self) -> Option<ui_core::memo::CachedKey> {
-            Some(ui_core::memo::CachedKey::new(
+        fn cache_key(&self) -> Option<ui_core::reactive::memo::CachedKey> {
+            Some(ui_core::reactive::memo::CachedKey::new(
                 Id::str("tally"),
                 tint_fp(self.tint),
             ))
@@ -6736,7 +6813,9 @@ mod decl_cache_tests {
             state: &crate::state::WidgetState,
             _bounds: Rect,
         ) -> Option<ui_core::Change> {
-            state.clicked.then_some(ui_core::change::Change::Activated)
+            state
+                .clicked
+                .then_some(ui_core::input::change::Change::Activated)
         }
     }
 
@@ -6754,11 +6833,11 @@ mod decl_cache_tests {
         fn decl(&self, _cx: &mut ui_core::cx::Cx<'_>) -> Decl {
             Decl::container(Id::str("swatch"), NodeKind::Box)
                 .size(SizeClass::fixed(40.0, 40.0))
-                .background(self.tint, ui_core::geom::Corners::ZERO)
+                .background(self.tint, ui_core::foundation::geom::Corners::ZERO)
         }
 
-        fn cache_key(&self) -> Option<ui_core::memo::CachedKey> {
-            Some(ui_core::memo::CachedKey::new(
+        fn cache_key(&self) -> Option<ui_core::reactive::memo::CachedKey> {
+            Some(ui_core::reactive::memo::CachedKey::new(
                 Id::str("swatch"),
                 tint_fp(self.tint),
             ))
@@ -6775,9 +6854,9 @@ mod decl_cache_tests {
                 .sense(ui_core::Sense::CLICK)
         }
 
-        fn cache_key(&self) -> Option<ui_core::memo::CachedKey> {
+        fn cache_key(&self) -> Option<ui_core::reactive::memo::CachedKey> {
             // No inputs at all: a constant fingerprint is the whole truth.
-            Some(ui_core::memo::CachedKey::new(Id::str("knob"), 0))
+            Some(ui_core::reactive::memo::CachedKey::new(Id::str("knob"), 0))
         }
 
         fn change(
@@ -6785,7 +6864,9 @@ mod decl_cache_tests {
             state: &crate::state::WidgetState,
             _bounds: Rect,
         ) -> Option<ui_core::Change> {
-            state.clicked.then_some(ui_core::change::Change::Activated)
+            state
+                .clicked
+                .then_some(ui_core::input::change::Change::Activated)
         }
     }
 
@@ -6802,7 +6883,7 @@ mod decl_cache_tests {
             )
         }
 
-        fn changed(&mut self, _id: Id, _change: ui_core::change::Change) -> bool {
+        fn changed(&mut self, _id: Id, _change: ui_core::input::change::Change) -> bool {
             self.tint = if self.tint == Color::from_rgba8(200, 60, 60, 255) {
                 Color::from_rgba8(60, 60, 200, 255)
             } else {
@@ -6847,14 +6928,14 @@ mod decl_cache_tests {
                 decl = decl.child(
                     Decl::container(Id::of(("stack/cell", at)), NodeKind::Box)
                         .size(SizeClass::fixed(40.0, 20.0))
-                        .background(Color::BLACK, ui_core::geom::Corners::ZERO),
+                        .background(Color::BLACK, ui_core::foundation::geom::Corners::ZERO),
                 );
             }
             decl
         }
 
-        fn cache_key(&self) -> Option<ui_core::memo::CachedKey> {
-            Some(ui_core::memo::CachedKey::new(Id::str("stack"), 0))
+        fn cache_key(&self) -> Option<ui_core::reactive::memo::CachedKey> {
+            Some(ui_core::reactive::memo::CachedKey::new(Id::str("stack"), 0))
         }
     }
 
@@ -6904,8 +6985,8 @@ mod decl_cache_tests {
                 .text_input("seed")
         }
 
-        fn cache_key(&self) -> Option<ui_core::memo::CachedKey> {
-            Some(ui_core::memo::CachedKey::new(Id::str("field"), 0))
+        fn cache_key(&self) -> Option<ui_core::reactive::memo::CachedKey> {
+            Some(ui_core::reactive::memo::CachedKey::new(Id::str("field"), 0))
         }
     }
 
@@ -6967,8 +7048,8 @@ mod decl_cache_tests {
             decl
         }
 
-        fn cache_key(&self) -> Option<ui_core::memo::CachedKey> {
-            Some(ui_core::memo::CachedKey::new(Id::str("host"), 0))
+        fn cache_key(&self) -> Option<ui_core::reactive::memo::CachedKey> {
+            Some(ui_core::reactive::memo::CachedKey::new(Id::str("host"), 0))
         }
     }
 
@@ -7008,7 +7089,7 @@ mod decl_cache_tests {
         let mut target = OffscreenTarget::new(200, 120);
         lp.frame(&mut target, None);
         lp.dispatch(ui_core::Event::PointerMoved {
-            pos: ui_core::geom::Point::new(40.0, 20.0),
+            pos: ui_core::foundation::geom::Point::new(40.0, 20.0),
         });
         lp.frame(&mut target, None);
         assert_eq!(builds.get(), 2, "the hovered fact it read changed");
@@ -7082,11 +7163,14 @@ mod decl_cache_tests {
                 .origin
         };
         lp.frame(&mut target, None);
-        assert_eq!(origin(&lp), ui_core::geom::Point::new(100.0, 50.0));
+        assert_eq!(
+            origin(&lp),
+            ui_core::foundation::geom::Point::new(100.0, 50.0)
+        );
         lp.frame(&mut target, None);
         assert_eq!(
             origin(&lp),
-            ui_core::geom::Point::new(100.0, 50.0),
+            ui_core::foundation::geom::Point::new(100.0, 50.0),
             "the cached card must not move when a sibling dirties the layout"
         );
     }
@@ -7096,7 +7180,7 @@ mod popup_scope_tests {
     use crate::present::OffscreenTarget;
     use crate::view::*;
     use ui_core::Decl;
-    use ui_core::geom::{Color, Corners};
+    use ui_core::foundation::geom::{Color, Corners};
     use ui_core::layout::SizeClass;
 
     /// A page with one focusable box and, when open, a panel that asks for the keyboard.
@@ -7134,7 +7218,9 @@ mod popup_scope_tests {
                 .size(SizeClass::fixed(100.0, 60.0))
                 .background(Color::WHITE, Corners::ZERO)
                 .overlay(ui_core::layout::OverlayPlacement::below(
-                    ui_core::layout::Anchor::Point(ui_core::geom::Point::new(180.0, 10.0)),
+                    ui_core::layout::Anchor::Point(ui_core::foundation::geom::Point::new(
+                        180.0, 10.0,
+                    )),
                 ))
                 .sense(ui_core::Sense::FOCUSABLE)
                 .child(rows);
@@ -7148,10 +7234,10 @@ mod popup_scope_tests {
             &self,
             state: &crate::WidgetState,
             _bounds: Rect,
-        ) -> Option<ui_core::change::Change> {
+        ) -> Option<ui_core::input::change::Change> {
             state
                 .dismissed
-                .then_some(ui_core::change::Change::Dismissed)
+                .then_some(ui_core::input::change::Change::Dismissed)
         }
     }
 
@@ -7175,8 +7261,8 @@ mod popup_scope_tests {
             Box::new(root)
         }
 
-        fn changed(&mut self, id: Id, change: ui_core::change::Change) -> bool {
-            if matches!(change, ui_core::change::Change::Dismissed) {
+        fn changed(&mut self, id: Id, change: ui_core::input::change::Change) -> bool {
+            if matches!(change, ui_core::input::change::Change::Dismissed) {
                 self.dismissed.borrow_mut().push(id);
             }
             true
@@ -7200,7 +7286,7 @@ mod popup_scope_tests {
     fn a_press_outside_the_open_panel_asks_that_panel_to_close() {
         // The page behind is a click target too; only the panel hears "you were dismissed".
         let (mut lp, log, mut target) = flyout(true);
-        let at = ui_core::geom::Point::new(20.0, 20.0);
+        let at = ui_core::foundation::geom::Point::new(20.0, 20.0);
         lp.dispatch(ui_core::Event::PointerMoved { pos: at });
         lp.dispatch(ui_core::Event::PointerPressed {
             pos: at,
@@ -7217,7 +7303,7 @@ mod nested_popup_tests {
     use crate::present::OffscreenTarget;
     use crate::view::*;
     use ui_core::Decl;
-    use ui_core::geom::{Color, Corners, Point};
+    use ui_core::foundation::geom::{Color, Corners, Point};
     use ui_core::layout::{Anchor, OverlayPlacement, SizeClass};
 
     /// A 100×60 panel of two focusable rows, floating below its anchor.
@@ -7249,10 +7335,10 @@ mod nested_popup_tests {
             &self,
             state: &crate::WidgetState,
             _bounds: Rect,
-        ) -> Option<ui_core::change::Change> {
+        ) -> Option<ui_core::input::change::Change> {
             state
                 .dismissed
-                .then_some(ui_core::change::Change::Dismissed)
+                .then_some(ui_core::input::change::Change::Dismissed)
         }
     }
 
@@ -7285,8 +7371,8 @@ mod nested_popup_tests {
             Box::new(root)
         }
 
-        fn changed(&mut self, id: Id, change: ui_core::change::Change) -> bool {
-            if matches!(change, ui_core::change::Change::Dismissed) {
+        fn changed(&mut self, id: Id, change: ui_core::input::change::Change) -> bool {
+            if matches!(change, ui_core::input::change::Change::Dismissed) {
                 self.log.borrow_mut().push(id);
                 if id == Id::str("inner") {
                     self.inner_open = false;
@@ -7312,10 +7398,10 @@ mod nested_popup_tests {
         let list = lp.draw_list();
         let mut order = Vec::new();
         for op in &list.ops {
-            let ui_core::draw::Op::Prim(prim) = op else {
+            let ui_core::render::draw::Op::Prim(prim) = op else {
                 continue;
             };
-            if prim.kind != ui_core::draw::PrimKind::Rect {
+            if prim.kind != ui_core::render::draw::PrimKind::Rect {
                 continue;
             }
             if let Some(nid) = list.owners.rects.get(prim.index as usize).copied()
@@ -7528,10 +7614,10 @@ mod scrollbar_fade_tests {
                     vertical: Some(ui_core::ScrollbarBar {
                         thumb: Rect::new(96.0, 0.0, 4.0, 33.0),
                         track: Rect::new(96.0, 0.0, 4.0, 100.0),
-                        track_fill: ui_core::geom::Color::TRANSPARENT,
-                        thumb_fill: ui_core::geom::Color::from_rgba8(0, 0, 0, 255),
-                        track_corners: ui_core::geom::Corners::ZERO,
-                        thumb_corners: ui_core::geom::Corners::ZERO,
+                        track_fill: ui_core::foundation::geom::Color::TRANSPARENT,
+                        thumb_fill: ui_core::foundation::geom::Color::from_rgba8(0, 0, 0, 255),
+                        track_corners: ui_core::foundation::geom::Corners::ZERO,
+                        thumb_corners: ui_core::foundation::geom::Corners::ZERO,
                     }),
                     horizontal: None,
                     fade: true,
@@ -7561,7 +7647,7 @@ mod scrollbar_fade_tests {
         lp: &mut AppLoop<Barred>,
         target: &mut OffscreenTarget,
         count: usize,
-        pointer: ui_core::geom::Point,
+        pointer: ui_core::foundation::geom::Point,
     ) -> bool {
         let mut animating = false;
         for _ in 0..count {
@@ -7573,11 +7659,11 @@ mod scrollbar_fade_tests {
     #[test]
     fn an_auto_scrollbar_holds_after_the_wheel_then_fades_out_and_lets_the_loop_idle() {
         let (mut lp, mut target) = barred(300);
-        let away = ui_core::geom::Point::new(500.0, 500.0);
+        let away = ui_core::foundation::geom::Point::new(500.0, 500.0);
         // A scroller that has existed for a frame but saw nothing is not showing a bar.
         step(&mut lp, &mut target, 1, away);
         assert_eq!(bar(&lp), 0.0, "a bar nobody touched is not shown");
-        let pos = ui_core::geom::Point::new(50.0, 50.0);
+        let pos = ui_core::foundation::geom::Point::new(50.0, 50.0);
         lp.dispatch(ui_core::Event::PointerMoved { pos });
         lp.dispatch(ui_core::Event::wheel(pos, 30.0));
         step(&mut lp, &mut target, 12, pos);
@@ -7618,12 +7704,12 @@ mod scrollbar_fade_tests {
             &mut lp,
             &mut target,
             1,
-            ui_core::geom::Point::new(500.0, 500.0),
+            ui_core::foundation::geom::Point::new(500.0, 500.0),
         );
         // The scroller is at the top and the pointer is over the content: a press here is a
         // content press either way, so the scroller's offset is what tells them apart. A
         // press on the bar's track jumps the thumb; a press on the content does not.
-        let on_bar = ui_core::geom::Point::new(98.0, 50.0);
+        let on_bar = ui_core::foundation::geom::Point::new(98.0, 50.0);
         lp.dispatch(ui_core::Event::PointerPressed {
             pos: on_bar,
             button: ui_core::PointerButton::Primary,
@@ -7751,6 +7837,26 @@ mod windowed_list_tests {
     }
 
     #[test]
+    fn a_wheel_burst_is_built_once_at_the_frame() {
+        let (mut lp, mut target) = listing(4000.0);
+        lp.frame(&mut target, None);
+        let built = lp.app_mut().views;
+        let point = ui_core::foundation::geom::Point::new(50.0, 50.0);
+        for _ in 0..8 {
+            assert!(lp.dispatch(ui_core::Event::wheel(point, 40.0)));
+        }
+        assert_eq!(
+            lp.app_mut().views,
+            built,
+            "input accumulates the offset; the frame answers the burst"
+        );
+        assert!(lp.frame_due(), "the burst owes one frame");
+        lp.frame(&mut target, None);
+        assert_eq!(lp.app_mut().views, built + 1);
+        assert!(offset(&lp) > 0.0, "the coalesced burst moved the list");
+    }
+
+    #[test]
     fn a_shrunken_list_owes_the_frame_that_rewindows_it() {
         let (mut lp, mut target) = listed(Some(195));
         lp.frame(&mut target, None);
@@ -7858,8 +7964,8 @@ mod pan_chain_tests {
     fn drag(
         lp: &mut AppLoop<Nested>,
         target: &mut OffscreenTarget,
-        from: ui_core::geom::Point,
-        to: ui_core::geom::Point,
+        from: ui_core::foundation::geom::Point,
+        to: ui_core::foundation::geom::Point,
     ) {
         lp.dispatch(ui_core::Event::PointerPressed {
             pos: from,
@@ -7877,7 +7983,7 @@ mod pan_chain_tests {
             }
         };
         lp.dispatch(ui_core::Event::PointerMoved {
-            pos: ui_core::geom::Point::new(step(from.x, to.x), step(from.y, to.y)),
+            pos: ui_core::foundation::geom::Point::new(step(from.x, to.x), step(from.y, to.y)),
         });
         lp.dispatch(ui_core::Event::PointerMoved { pos: to });
         lp.frame(target, None);
@@ -7896,8 +8002,8 @@ mod pan_chain_tests {
         drag(
             &mut lp,
             &mut target,
-            ui_core::geom::Point::new(100.0, 120.0),
-            ui_core::geom::Point::new(100.0, 40.0),
+            ui_core::foundation::geom::Point::new(100.0, 120.0),
+            ui_core::foundation::geom::Point::new(100.0, 40.0),
         );
         let (strip_x, strip_y) = offset(&lp, Id::str("strip"));
         let (page_x, page_y) = offset(&lp, Id::str("page"));
@@ -7918,8 +8024,8 @@ mod pan_chain_tests {
         drag(
             &mut lp,
             &mut target,
-            ui_core::geom::Point::new(100.0, 120.0),
-            ui_core::geom::Point::new(40.0, 120.0),
+            ui_core::foundation::geom::Point::new(100.0, 120.0),
+            ui_core::foundation::geom::Point::new(40.0, 120.0),
         );
         let (strip_x, _) = offset(&lp, Id::str("strip"));
         let (_, page_y) = offset(&lp, Id::str("page"));
@@ -7952,10 +8058,10 @@ mod scrollbar_axis_tests {
             let bar = |thumb: Rect, track: Rect| ui_core::ScrollbarBar {
                 thumb,
                 track,
-                track_fill: ui_core::geom::Color::TRANSPARENT,
-                thumb_fill: ui_core::geom::Color::from_rgba8(0, 0, 0, 255),
-                track_corners: ui_core::geom::Corners::ZERO,
-                thumb_corners: ui_core::geom::Corners::ZERO,
+                track_fill: ui_core::foundation::geom::Color::TRANSPARENT,
+                thumb_fill: ui_core::foundation::geom::Color::from_rgba8(0, 0, 0, 255),
+                track_corners: ui_core::foundation::geom::Corners::ZERO,
+                thumb_corners: ui_core::foundation::geom::Corners::ZERO,
             };
             if let Some(params) = decl.data.params_mut() {
                 params.scrollbar = Some(ui_core::Scrollbar {
@@ -7982,11 +8088,11 @@ mod scrollbar_axis_tests {
         lp.frame(&mut target, None);
         // Right of the thumb: the press jumps it there, and the drag then carries it on.
         lp.dispatch(ui_core::Event::PointerPressed {
-            pos: ui_core::geom::Point::new(100.0, 98.0),
+            pos: ui_core::foundation::geom::Point::new(100.0, 98.0),
             button: ui_core::PointerButton::Primary,
         });
         lp.dispatch(ui_core::Event::PointerMoved {
-            pos: ui_core::geom::Point::new(120.0, 98.0),
+            pos: ui_core::foundation::geom::Point::new(120.0, 98.0),
         });
         lp.frame(&mut target, None);
         let offset = lp.scroll_offset(Id::str("scroller")).unwrap_or_default();
@@ -8063,7 +8169,7 @@ mod cursor_command_tests {
 
     use crate::view::*;
     use crate::{Container, OffscreenTarget};
-    use ui_core::geom::Point;
+    use ui_core::foundation::geom::Point;
     use ui_core::layout::SizeClass;
     use ui_core::{
         Event, Id, Key, KeyChord, Modifiers, NodeKind, PointerButton, Sense, ShortcutId,
@@ -8089,8 +8195,8 @@ mod cursor_command_tests {
             )
         }
 
-        fn changed(&mut self, id: Id, change: ui_core::change::Change) -> bool {
-            if let ui_core::change::Change::Middle { down, .. } = change {
+        fn changed(&mut self, id: Id, change: ui_core::input::change::Change) -> bool {
+            if let ui_core::input::change::Change::Middle { down, .. } = change {
                 self.seen.borrow_mut().push((id, down));
                 return true;
             }
@@ -8213,7 +8319,7 @@ mod press_burst_tests {
     use std::rc::Rc;
     use ui_core::Decl;
     use ui_core::Sense;
-    use ui_core::geom::Point;
+    use ui_core::foundation::geom::Point;
     use ui_core::layout::SizeClass;
 
     /// One row's view of the burst: every completed primary click and the count it carried.
@@ -8232,8 +8338,8 @@ mod press_burst_tests {
         fn change(
             &self,
             state: &crate::WidgetState,
-            _bounds: ui_core::geom::Rect,
-        ) -> Option<ui_core::change::Change> {
+            _bounds: ui_core::foundation::geom::Rect,
+        ) -> Option<ui_core::input::change::Change> {
             if state.clicked {
                 self.clicks.borrow_mut().push(state.clicks);
             }
@@ -8255,8 +8361,8 @@ mod press_burst_tests {
             })
         }
 
-        fn changed(&mut self, _id: Id, change: ui_core::change::Change) -> bool {
-            if let ui_core::change::Change::Secondary { down: true, clicks } = change {
+        fn changed(&mut self, _id: Id, change: ui_core::input::change::Change) -> bool {
+            if let ui_core::input::change::Change::Secondary { down: true, clicks } = change {
                 self.secondary.borrow_mut().push(clicks);
             }
             true
@@ -8327,11 +8433,14 @@ mod template_lane {
     use crate::app::Root;
     use crate::present::OffscreenTarget;
     use crate::view::*;
-    use ui_core::geom::{Corners, Insets};
+    use ui_core::foundation::geom::{Corners, Insets};
     use ui_core::layout::SizeClass;
+    use ui_core::view::View;
     use ui_core::{
         Color, Signal, SignalStore, TextBlock, TextRun, TextStyle, Weight, div, span, text,
     };
+    use ui_core::{Interactive, NodeElement, ParentElement, Styled};
+    use ui_css::StyleEnv;
 
     const FIRST: Color = Color::from_rgba8(0x20, 0x40, 0x80, 0xff);
     const SECOND: Color = Color::from_rgba8(0x80, 0x40, 0x20, 0xff);
@@ -8348,10 +8457,14 @@ mod template_lane {
 
         fn root(&mut self, _cx: &mut ui_core::cx::Cx<'_>) -> Root {
             let fill = if self.count.get() == 0 { FIRST } else { SECOND };
-            Root::template(
+            Root::view(
                 div()
                     .size(SizeClass::fixed(200.0, 100.0))
-                    .background_color(fill),
+                    .background_color(fill)
+                    .on(ui_core::input::handlers::EventKind::Click, {
+                        let count = self.count.clone();
+                        move |_| count.set(0)
+                    }),
             )
         }
     }
@@ -8364,13 +8477,16 @@ mod template_lane {
     }
 
     impl crate::present::SceneTarget for FillTarget {
+        fn acquire_frame(&mut self) -> Option<crate::present::FramePermit> {
+            Some(crate::present::FramePermit::offscreen())
+        }
         fn size(&self) -> (u32, u32) {
             (200, 120)
         }
 
         fn present_scene(
             &mut self,
-            scene: &ui_core::draw::DrawList,
+            scene: &ui_core::render::draw::DrawList,
             _text: &crate::text_pass::TextPass,
             _damage: &ui_core::Damage,
             _canvases: &[crate::present::CanvasFrame],
@@ -8420,6 +8536,559 @@ mod template_lane {
             "the build saw the signal's new value"
         );
         assert!(!lp.frame_due(), "the write was answered by that frame");
+        for event in [
+            ui_core::Event::PointerPressed {
+                pos: ui_core::Point::new(20.0, 20.0),
+                button: ui_core::PointerButton::Primary,
+            },
+            ui_core::Event::PointerReleased {
+                pos: ui_core::Point::new(20.0, 20.0),
+                button: ui_core::PointerButton::Primary,
+            },
+        ] {
+            lp.dispatch(event);
+        }
+        let runtime = lp.template.as_ref().unwrap();
+        assert_eq!(
+            lp.app.count.get(),
+            0,
+            "the handler commits its model before dependent input"
+        );
+        assert_eq!(
+            runtime.frame().surface().resolved().prims.rects[0].fill,
+            SECOND,
+            "input settlement must leave the previously produced scene intact"
+        );
+        assert_eq!(target.presents, 2, "input commits do not present");
+        assert!(
+            lp.frame_due(),
+            "the committed scene still owes presentation"
+        );
+        let clicked = lp.frame_scene(&mut target, None).unwrap();
+        assert!(clicked.presented.is_some());
+        assert_eq!(target.fills, [FIRST]);
+    }
+
+    /// A click handled by one component changes a signal a sibling reads. The frame that
+    /// shows the new page must be owed even though the click's own component and the page
+    /// owner are different scopes.
+    #[test]
+    fn a_component_click_switches_the_page_it_reads_on_the_next_frame() {
+        use ui_core::{Component, Identity, RootAttributes};
+
+        #[derive(PartialEq, ui_core::Component)]
+        struct NavButton {
+            #[ui(root)]
+            root: RootAttributes,
+            #[ui(key)]
+            identity: Identity,
+            page: Signal<u32>,
+        }
+
+        impl Component for NavButton {
+            fn view(&self, _cx: &mut ui_core::Cx<'_>) -> impl Into<View> {
+                let page = self.page.clone();
+                let next = if self.page.get() == 0 { 1 } else { 0 };
+                View::row()
+                    .size(SizeClass::fixed(200.0, 40.0))
+                    .background_color(Color::WHITE)
+                    .on_click(move || page.set(next))
+            }
+        }
+
+        #[derive(PartialEq, ui_core::Component)]
+        struct Body {
+            #[ui(root)]
+            root: RootAttributes,
+            #[ui(key)]
+            identity: Identity,
+            page: Signal<u32>,
+        }
+
+        impl Component for Body {
+            fn view(&self, _cx: &mut ui_core::Cx<'_>) -> impl Into<View> {
+                let fill = if self.page.get() == 0 { FIRST } else { SECOND };
+                View::column()
+                    .size(SizeClass::fixed(200.0, 60.0))
+                    .background_color(fill)
+            }
+        }
+
+        struct Shell {
+            page: Signal<u32>,
+        }
+
+        impl App for Shell {
+            fn view(&mut self, _cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn crate::Element> {
+                unreachable!("the template lane never asks for an element")
+            }
+
+            fn root(&mut self, _cx: &mut ui_core::cx::Cx<'_>) -> Root {
+                Root::view(
+                    View::column()
+                        .size(SizeClass::fixed(200.0, 100.0))
+                        .child(NavButton {
+                            root: RootAttributes::default(),
+                            identity: Identity::default(),
+                            page: self.page.clone(),
+                        })
+                        .child(Body {
+                            root: RootAttributes::default(),
+                            identity: Identity::default(),
+                            page: self.page.clone(),
+                        }),
+                )
+            }
+        }
+
+        let signals = SignalStore::shared();
+        let page = Signal::new(&signals, Id::str("page"), || 0u32);
+        let mut lp = AppLoop::new(Shell { page: page.clone() });
+        lp.enable_template(std::rc::Rc::clone(&signals));
+
+        let mut target = FillTarget::default();
+        lp.frame_scene(&mut target, None).expect("the first frame");
+        assert_eq!(target.fills, [Color::WHITE, FIRST]);
+
+        let at = ui_core::Point::new(20.0, 20.0);
+        lp.dispatch(ui_core::Event::PointerMoved { pos: at });
+        lp.dispatch(ui_core::Event::PointerPressed {
+            pos: at,
+            button: ui_core::PointerButton::Primary,
+        });
+        lp.dispatch(ui_core::Event::PointerReleased {
+            pos: at,
+            button: ui_core::PointerButton::Primary,
+        });
+        assert_eq!(page.get(), 1, "the click wrote the page signal");
+        assert!(
+            lp.frame_due(),
+            "the changed page must owe the frame that shows it"
+        );
+
+        let shown = lp.frame_scene(&mut target, None).expect("the next frame");
+        assert!(shown.presented.is_some(), "the switched page is presented");
+        assert_eq!(
+            target.fills,
+            [Color::WHITE, SECOND],
+            "the sibling that read the signal shows the new page"
+        );
+        assert!(!lp.frame_due(), "that frame answered the click");
+    }
+
+    struct CursorPage;
+
+    impl App for CursorPage {
+        fn view(&mut self, _cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn crate::Element> {
+            unreachable!("the template lane never asks for an element")
+        }
+
+        fn root(&mut self, _cx: &mut ui_core::cx::Cx<'_>) -> Root {
+            let page = View::column()
+                .fill()
+                .child(View::text("text").class("text").height(40.0))
+                .child(View::text("move").class("move").height(40.0))
+                .into();
+            Root::View(page)
+        }
+    }
+
+    /// Two cursor-only labels change no route, but the shape still reaches the target.
+    #[test]
+    fn a_shape_only_move_owes_the_frame_that_carries_it() {
+        let signals = SignalStore::shared();
+        let mut lp = AppLoop::new(CursorPage);
+        lp.enable_template(std::rc::Rc::clone(&signals));
+        let style = StyleEnv::parse(".text { cursor: text; } .move { cursor: move; }")
+            .expect("the fixture is in the subset");
+        lp.template_mut().expect("template lane").set_style_pass(
+            Some(std::rc::Rc::new(crate::CssStyleResolver::new())),
+            Some(crate::root_style_env(None, Some(&style))),
+        );
+
+        let mut target = FillTarget::default();
+        let over_text = ui_core::Point::new(10.0, 10.0);
+        let first = lp
+            .frame_scene(&mut target, Some(over_text))
+            .expect("a frame");
+        assert_eq!(
+            first.outcome.cursor,
+            ui_core::CursorIcon::Shape(ui_core::CursorShape::Text)
+        );
+
+        let over_move = ui_core::Point::new(10.0, 50.0);
+        lp.dispatch(ui_core::Event::PointerMoved { pos: over_move });
+        assert!(
+            lp.take_dispatched(),
+            "the shape change must ask for the frame that sends it"
+        );
+        let moved = lp
+            .frame_scene(&mut target, Some(over_move))
+            .expect("a frame");
+        assert_eq!(
+            moved.outcome.cursor,
+            ui_core::CursorIcon::Shape(ui_core::CursorShape::Move)
+        );
+    }
+
+    const GHOST_RESTING: Color = Color::from_rgba8(0x22, 0x33, 0x44, 0xff);
+    const GHOST_ACTIVE: Color = Color::from_rgba8(0x44, 0x55, 0x66, 0xff);
+    const PRIMARY_RESTING: Color = Color::from_rgba8(0x33, 0x44, 0x55, 0xff);
+    const PRIMARY_ACTIVE: Color = Color::from_rgba8(0x55, 0x66, 0x77, 0xff);
+
+    struct ActivePage;
+
+    impl App for ActivePage {
+        fn view(&mut self, _cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn crate::Element> {
+            unreachable!("the template lane never asks for an element")
+        }
+
+        fn root(&mut self, _cx: &mut ui_core::cx::Cx<'_>) -> Root {
+            let page = View::column()
+                .child(
+                    View::row()
+                        .role(ui_core::view::Role::BUTTON)
+                        .class("ghost")
+                        .child(View::text("ghost"))
+                        .height(40.0)
+                        .on_click(|| {}),
+                )
+                .child(
+                    View::row()
+                        .role(ui_core::view::Role::BUTTON)
+                        .class("primary")
+                        .child(View::text("primary"))
+                        .height(40.0)
+                        .on_click(|| {}),
+                )
+                .into();
+            Root::View(page)
+        }
+    }
+
+    /// A live press reaches the style pass as `:active`, and only the pressed variant changes.
+    #[test]
+    fn a_live_press_applies_the_active_style() {
+        let signals = SignalStore::shared();
+        let mut lp = AppLoop::new(ActivePage);
+        lp.enable_template(std::rc::Rc::clone(&signals));
+        let style = StyleEnv::parse(
+            "@button { background-color: #112233; } \
+             @button.ghost { background-color: #223344; } \
+             @button.primary { background-color: #334455; } \
+             @button.ghost:active { background-color: #445566; } \
+             @button.primary:active { background-color: #556677; }",
+        )
+        .expect("the fixture is in the subset");
+        lp.template_mut().expect("template lane").set_style_pass(
+            Some(std::rc::Rc::new(crate::CssStyleResolver::new())),
+            Some(crate::root_style_env(None, Some(&style))),
+        );
+
+        let mut target = FillTarget::default();
+        lp.frame_scene(&mut target, None).expect("a frame");
+        assert_eq!(
+            target.fills,
+            [GHOST_RESTING, PRIMARY_RESTING],
+            "each variant starts with its own resting fill"
+        );
+
+        let ghost = ui_core::foundation::geom::Point::new(10.0, 10.0);
+        lp.dispatch(ui_core::Event::PointerPressed {
+            pos: ghost,
+            button: ui_core::PointerButton::Primary,
+        });
+        assert!(lp.frame_due(), "the press changed a state the sheet names");
+        lp.frame_scene(&mut target, None).expect("a frame");
+        assert_eq!(
+            target.fills,
+            [GHOST_ACTIVE, PRIMARY_RESTING],
+            "only the pressed ghost takes its active rule"
+        );
+
+        lp.dispatch(ui_core::Event::PointerReleased {
+            pos: ghost,
+            button: ui_core::PointerButton::Primary,
+        });
+        lp.frame_scene(&mut target, None).expect("a frame");
+        assert_eq!(
+            target.fills,
+            [GHOST_RESTING, PRIMARY_RESTING],
+            "the release returns the ghost fill"
+        );
+
+        let primary = ui_core::foundation::geom::Point::new(10.0, 50.0);
+        lp.dispatch(ui_core::Event::PointerPressed {
+            pos: primary,
+            button: ui_core::PointerButton::Primary,
+        });
+        lp.frame_scene(&mut target, None).expect("a frame");
+        assert_eq!(
+            target.fills,
+            [GHOST_RESTING, PRIMARY_ACTIVE],
+            "pressing primary leaves the ghost variant alone"
+        );
+
+        lp.dispatch(ui_core::Event::PointerReleased {
+            pos: primary,
+            button: ui_core::PointerButton::Primary,
+        });
+        lp.frame_scene(&mut target, None).expect("a frame");
+        assert_eq!(
+            target.fills,
+            [GHOST_RESTING, PRIMARY_RESTING],
+            "releasing primary returns its resting fill"
+        );
+    }
+
+    struct NodeStylePage {
+        input: Signal<ui_css::InlineStyle>,
+        built: bool,
+    }
+
+    fn custom_color(color: &'static str) -> ui_css::InlineStyle {
+        ui_css::InlineStyle::new(vec![ui_css::Declaration::Custom(
+            ui_css::CustomPropertyDeclaration::new(
+                "--base".into(),
+                ui_css::CustomPropertyValue::Tokens(
+                    ui_css::TokenList::parse(color).expect("color tokens"),
+                ),
+            ),
+        )])
+    }
+
+    impl App for NodeStylePage {
+        fn view(&mut self, _cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn crate::Element> {
+            unreachable!("template lane")
+        }
+
+        fn root(&mut self, _cx: &mut ui_core::cx::Cx<'_>) -> Root {
+            use crate::CssViewExt;
+            assert!(
+                !self.built,
+                "node inputs must update without rebuilding the view"
+            );
+            self.built = true;
+            let leaf = || View::column().class("leaf").width(100.0).height(40.0);
+            Root::View(
+                View::column()
+                    .class("root")
+                    .fill()
+                    .child(
+                        View::column()
+                            .width(200.0)
+                            .height(120.0)
+                            .css(custom_color("blue"))
+                            .css_signal(self.input.clone())
+                            .child(leaf())
+                            .child(leaf().css(custom_color("blue"))),
+                    )
+                    .child(
+                        View::column()
+                            .width(200.0)
+                            .height(80.0)
+                            .css_signal(self.input.clone())
+                            .css(custom_color("blue"))
+                            .child(leaf()),
+                    )
+                    .child(leaf())
+                    .into(),
+            )
+        }
+    }
+
+    #[test]
+    fn live_node_inputs_are_isolated_and_replacement_reveals_inherited_values() {
+        let signals = SignalStore::shared();
+        let input = Signal::new(&signals, Id::str("node-input"), || custom_color("green"));
+        let mut lp = AppLoop::new(NodeStylePage {
+            input: input.clone(),
+            built: false,
+        });
+        lp.enable_template(std::rc::Rc::clone(&signals));
+        let styles =
+            StyleEnv::parse(".root { --base: red; } .leaf { background-color: var(--base); }")
+                .expect("sheet");
+        lp.template_mut().expect("template lane").set_style_pass(
+            Some(std::rc::Rc::new(crate::CssStyleResolver::new())),
+            Some(crate::root_style_env(None, Some(&styles))),
+        );
+        let blue = Color::rgb(0.0, 0.0, 1.0);
+        let red = Color::rgb(1.0, 0.0, 0.0);
+        let mut target = FillTarget::default();
+        lp.frame_scene(&mut target, None).expect("initial frame");
+        assert_eq!(
+            target.fills,
+            [Color::from_rgba8(0, 128, 0, 255), blue, blue, red]
+        );
+
+        for (block, expected) in [
+            (custom_color("yellow"), Color::rgb(1.0, 1.0, 0.0)),
+            (ui_css::InlineStyle::default(), red),
+        ] {
+            input.set(block);
+            assert!(lp.frame_due(), "a node signal write requests its own frame");
+            let mut target = FillTarget::default();
+            lp.frame_scene(&mut target, None).expect("style-only frame");
+            assert_eq!(target.fills, [expected, blue, blue, red]);
+        }
+    }
+
+    struct ReplacedStylePage {
+        styles: Signal<StyleEnv>,
+        built: bool,
+    }
+
+    impl App for ReplacedStylePage {
+        fn view(&mut self, _cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn crate::Element> {
+            unreachable!("the template lane never asks for an element")
+        }
+
+        fn root(&mut self, _cx: &mut ui_core::cx::Cx<'_>) -> Root {
+            assert!(!self.built, "replacing sheets must not rebuild the view");
+            self.built = true;
+            let id = self.styles.id();
+            let mut props = ui_core::Props::new();
+            props.set(self.styles.clone());
+            let provider = ui_core::view::Provider::new(ui_core::Env::with_props(None, (), props))
+                .with_invalidates([id]);
+            Root::View(
+                View::provide(
+                    provider,
+                    View::column().class("root").fill().child(
+                        View::column()
+                            .class("middle")
+                            .width(200.0)
+                            .height(100.0)
+                            .child(View::column().class("leaf").width(200.0).height(100.0)),
+                    ),
+                )
+                .into(),
+            )
+        }
+    }
+
+    /// A parsed replacement enters the same cascade path as the initial sheet.
+    #[test]
+    fn a_replaced_parsed_sheet_restyles_without_rebuilding_the_view() {
+        let signals = SignalStore::shared();
+        let first = StyleEnv::parse(
+            ".root { --base: #ff0000; --alias: var(--base); } \
+             .middle { --base: #0000ff; } \
+             .leaf { background-color: var(--alias, #000000); }",
+        )
+        .expect("the first sheet is in the subset");
+        let second = StyleEnv::parse(
+            ".root { --base: #00ff00; --alias: var(--base); } \
+             .middle { --base: #0000ff; } \
+             .leaf { background-color: var(--alias, #000000); }",
+        )
+        .expect("the second sheet is in the subset");
+        let styles = Signal::new(&signals, Id::str("styles"), || first);
+        let mut lp = AppLoop::new(ReplacedStylePage {
+            styles: styles.clone(),
+            built: false,
+        });
+        lp.enable_template(std::rc::Rc::clone(&signals));
+        lp.template_mut().expect("template lane").set_style_pass(
+            Some(std::rc::Rc::new(crate::CssStyleResolver::new())),
+            Some(ui_core::Env::root()),
+        );
+
+        let mut target = FillTarget::default();
+        lp.frame_scene(&mut target, None).expect("a frame");
+        assert_eq!(target.fills, [Color::from_rgba8(0xff, 0, 0, 0xff)]);
+
+        styles.set(second);
+        assert!(lp.frame_due(), "the stylesheet write asks for a frame");
+        let mut target = FillTarget::default();
+        lp.frame_scene(&mut target, None).expect("a frame");
+        assert_eq!(
+            target.fills,
+            [Color::from_rgba8(0, 0xff, 0, 0xff)],
+            "the replacement sheet is parsed and used"
+        );
+        styles.set(
+            StyleEnv::parse(
+                ".root { --base: #ff0000; } \
+             .leaf { background-color: var(--alias, #000000); }",
+            )
+            .expect("removing the alias is valid"),
+        );
+        assert!(lp.frame_due());
+        let mut target = FillTarget::default();
+        lp.frame_scene(&mut target, None).expect("a frame");
+        assert_eq!(
+            target.fills,
+            [Color::BLACK],
+            "removed aliases must not survive the sheet replacement"
+        );
+    }
+
+    struct RebuildRequestPage {
+        styles: Signal<StyleEnv>,
+        builds: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl App for RebuildRequestPage {
+        fn view(&mut self, _cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn crate::Element> {
+            unreachable!("the template lane never asks for an element")
+        }
+
+        fn root(&mut self, _cx: &mut ui_core::cx::Cx<'_>) -> Root {
+            self.builds.set(self.builds.get() + 1);
+            let id = self.styles.id();
+            let mut props = ui_core::Props::new();
+            props.set(self.styles.clone());
+            let provider = ui_core::view::Provider::new(ui_core::Env::with_props(None, (), props))
+                .with_invalidates([id]);
+            Root::View(
+                View::provide(
+                    provider,
+                    View::column()
+                        .class("root")
+                        .fill()
+                        .child(View::column().class("leaf").width(200.0).height(100.0)),
+                )
+                .into(),
+            )
+        }
+    }
+
+    /// A stylesheet can be answered by restyling alone, but an out-of-tree rebuild request
+    /// is a demand for the declaration itself and must not be swallowed by that pass.
+    #[test]
+    fn an_explicit_rebuild_is_not_answered_by_the_style_pass() {
+        let signals = SignalStore::shared();
+        let styles = Signal::new(&signals, Id::str("styles"), || {
+            StyleEnv::parse(".root { background-color: #ff0000; }").expect("sheet")
+        });
+        let builds = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut lp = AppLoop::new(RebuildRequestPage {
+            styles: styles.clone(),
+            builds: std::rc::Rc::clone(&builds),
+        });
+        lp.enable_template(std::rc::Rc::clone(&signals));
+        lp.template_mut().expect("template lane").set_style_pass(
+            Some(std::rc::Rc::new(crate::CssStyleResolver::new())),
+            Some(ui_core::Env::root()),
+        );
+
+        let mut target = FillTarget::default();
+        lp.frame_scene(&mut target, None).expect("the first frame");
+        assert_eq!(builds.get(), 1);
+
+        styles.set(StyleEnv::parse(".root { background-color: #00ff00; }").expect("sheet"));
+        lp.invalidate_build();
+        let mut target = FillTarget::default();
+        lp.frame_scene(&mut target, None)
+            .expect("the requested frame");
+        assert_eq!(
+            builds.get(),
+            2,
+            "the request must run the declaration again, not only restyle"
+        );
+        assert_eq!(target.fills, [Color::from_rgba8(0, 0xff, 0, 0xff)]);
     }
 
     // ---- the first real page through both lanes -------------------------------
@@ -8524,7 +9193,7 @@ mod template_lane {
             )
     }
 
-    fn new_card(fill: Color, edge: Color, label: &'static str) -> impl ui_core::Template {
+    fn new_card(fill: Color, edge: Color, label: &'static str) -> ui_core::Div {
         div()
             .size(SizeClass::fixed(90.0, 64.0))
             .background_color(fill)
@@ -8543,7 +9212,7 @@ mod template_lane {
     }
 
     /// The same page, declared with templates.
-    fn new_scene() -> impl ui_core::Template {
+    fn new_scene() -> ui_core::Div {
         div()
             .size(SizeClass::fixed(340.0, 200.0))
             .padding(16.0)
@@ -8589,7 +9258,7 @@ mod template_lane {
         }
 
         fn root(&mut self, _cx: &mut ui_core::cx::Cx<'_>) -> Root {
-            Root::template(new_scene())
+            Root::view(new_scene())
         }
     }
 

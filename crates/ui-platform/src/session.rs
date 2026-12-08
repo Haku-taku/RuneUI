@@ -10,13 +10,83 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ui_core::Event;
-use ui_core::clipboard::ClipboardContent;
-use ui_core::geom::Point;
+use ui_core::foundation::geom::Point;
+use ui_core::input::clipboard::ClipboardContent;
 
 use crate::present::PresentStats;
 use crate::shell_menu::ShellMenuHost;
 use crate::view::{App, AppLoop, FrameOutcome};
 use crate::window::SurfaceSpec;
+
+/// A drag this app owns, ready for the host to run as an operating-system drag.
+#[derive(Clone, Debug)]
+pub struct NativeDrag {
+    /// What the drop carries.
+    pub data: ui_core::DragData,
+    /// The dragged node's box when the gesture started, in surface units.
+    pub bounds: Option<ui_core::foundation::geom::Rect>,
+    /// The press point, in surface units: the image hangs from here under the pointer.
+    pub origin: ui_core::foundation::geom::Point,
+    /// The element's own pixels, rendered from its subtree alone.
+    ///
+    /// A host paints this under the pointer instead of photographing the surface, so the
+    /// image holds the dragged element and nothing that happened to be around it.
+    pub image: Option<DragImage>,
+}
+
+/// One element's painting, ready to be shown under the pointer.
+#[derive(Clone)]
+pub struct DragImage {
+    /// Image size in physical pixels.
+    pub size: (u32, u32),
+    /// Display size in logical surface units, independent of the source buffer density.
+    pub logical_size: (u32, u32),
+    /// Grab point in logical surface units, used for native surface placement.
+    pub logical_hotspot: (i32, i32),
+    /// Straight (non-premultiplied) sRGB in BGRA byte order, top-down.
+    pub bgra: Vec<u8>,
+    /// The grab point inside the image, in image pixels.
+    pub hotspot: (i32, i32),
+}
+
+impl DragImage {
+    pub(crate) fn from_pixels(
+        size: (u32, u32),
+        bgra: Vec<u8>,
+        hotspot: (i32, i32),
+        scale: f32,
+    ) -> Self {
+        let logical_size = (
+            (size.0 as f32 / scale).round().max(1.0) as u32,
+            (size.1 as f32 / scale).round().max(1.0) as u32,
+        );
+        let logical_hotspot = (
+            (hotspot.0 as f64 * f64::from(logical_size.0) / f64::from(size.0)).round() as i32,
+            (hotspot.1 as f64 * f64::from(logical_size.1) / f64::from(size.1)).round() as i32,
+        );
+        Self {
+            size,
+            logical_size,
+            logical_hotspot,
+            bgra,
+            hotspot,
+        }
+    }
+}
+
+impl std::fmt::Debug for DragImage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The pixels are megabytes; a report only ever wants the shape.
+        formatter
+            .debug_struct("DragImage")
+            .field("size", &self.size)
+            .field("logical_size", &self.logical_size)
+            .field("logical_hotspot", &self.logical_hotspot)
+            .field("hotspot", &self.hotspot)
+            .field("bytes", &self.bgra.len())
+            .finish()
+    }
+}
 
 /// What a host asks for when it hands the engine a loop.
 pub struct SessionOptions {
@@ -104,7 +174,7 @@ pub trait HostSession<A: App>: Sized {
     /// host could not start one, and the engine cancels the gesture. `drag.bounds` and
     /// `drag.origin` are where the pointer left this surface, so a host that draws a drag
     /// image takes it from there rather than approximating it.
-    fn begin_drag(&mut self, drag: crate::view::NativeDrag) -> bool;
+    fn begin_drag(&mut self, drag: NativeDrag) -> bool;
 
     /// Read the clipboard as a paste event; false when it holds no text.
     fn request_paste(&mut self) -> bool;

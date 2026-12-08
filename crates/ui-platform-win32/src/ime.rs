@@ -9,7 +9,7 @@
 //! sends messages back to the window procedure on this thread.
 
 use ui_core::Event;
-use ui_core::geom::Rect;
+use ui_core::foundation::geom::Rect;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::UI::Input::Ime::{
     CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT, COMPOSITIONFORM, CPS_CANCEL, GCS_COMPSTR, GCS_CURSORPOS,
@@ -77,6 +77,16 @@ pub(crate) fn set_open(hwnd: HWND, open: bool, already: bool) -> bool {
     applied
 }
 
+pub(crate) fn cancel(hwnd: HWND) -> bool {
+    let context = unsafe { ImmGetContext(hwnd) };
+    if context.is_invalid() {
+        return true;
+    }
+    let cancelled = unsafe { ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_CANCEL, 0) }.as_bool();
+    let _ = unsafe { ImmReleaseContext(hwnd, context) };
+    cancelled
+}
+
 /// Put the composition window at the caret and tell the candidate list to keep off it.
 ///
 /// Both forms are in window coordinates: `ptCurrentPos` is relative to the client area's
@@ -114,17 +124,18 @@ pub(crate) fn place(hwnd: HWND, dpi: u32, caret: Rect) {
     let _ = unsafe { ImmReleaseContext(hwnd, context) };
 }
 
-/// The engine events one `WM_IME_COMPOSITION` carries, in the order they apply.
-///
-/// A commit is an `Event::Text` and clears the preedit; a live composition is a `Preedit`.
-/// Both can arrive at once, and the composition that follows a commit is the one still open.
-pub(crate) fn composition(hwnd: HWND, flags: u32) -> Vec<Event> {
+/// One native composition message, including a possible next composition after commit.
+pub(crate) fn composition(
+    hwnd: HWND,
+    flags: u32,
+    session: Option<ui_core::input::ime::TextSessionId>,
+) -> Vec<Event> {
     let context = unsafe { ImmGetContext(hwnd) };
     if context.is_invalid() {
         return Vec::new();
     }
     let committed = if flags & GCS_RESULTSTR.0 != 0 {
-        string(context, GCS_RESULTSTR)
+        Some(string(context, GCS_RESULTSTR).unwrap_or_default())
     } else {
         None
     };
@@ -143,21 +154,25 @@ pub(crate) fn composition(hwnd: HWND, flags: u32) -> Vec<Event> {
     };
     let _ = unsafe { ImmReleaseContext(hwnd, context) };
 
-    let mut events = Vec::new();
-    if let Some(text) = committed.filter(|text| !text.is_empty()) {
-        events.push(Event::Text(text));
+    if committed.is_none() && composed.is_none() {
+        return Vec::new();
     }
-    match composed {
-        Some((text, units)) if !text.is_empty() => {
+    let preedit = composed.and_then(|(text, units)| {
+        if text.is_empty() {
+            None
+        } else {
             let cursor = utf16_byte(&text, units);
-            events.push(Event::Preedit(Some(ui_core::Preedit::new(text, cursor))));
+            Some(ui_core::Preedit::new(text, cursor))
         }
-        Some(_) => events.push(Event::Preedit(None)),
-        // A commit ends the composition it belonged to.
-        None if !events.is_empty() => events.push(Event::Preedit(None)),
-        None => {}
-    }
-    events
+    });
+    vec![
+        ui_core::input::ime::TextInput::Ime(ui_core::input::ime::ImeUpdate {
+            commit: committed,
+            preedit,
+            ..Default::default()
+        })
+        .event(session),
+    ]
 }
 
 /// The flags the IME reads from `WM_IME_SETCONTEXT` for the windows it may draw itself.

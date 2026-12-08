@@ -11,11 +11,11 @@ use math_core::{
 };
 use math_font::Face;
 use math_syntax::parse;
-use ui_core::geom::Color;
+use ui_core::foundation::geom::Color;
 
 // The display list lives in the engine's vocabulary, so a node can carry one without
 // depending on this crate; the crate only fills it in.
-pub use ui_core::math::{Formula, MathErrorMark, MathErrorStyle, MathItem};
+pub use ui_core::text::formula::{Formula, MathErrorMark, MathErrorStyle, MathItem};
 
 mod editor;
 pub use editor::{Caret, EditRect, MathEditor, MathKey};

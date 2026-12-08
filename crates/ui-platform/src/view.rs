@@ -5,23 +5,31 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use crate::text_pass::TextPass;
-use ui_core::collections::{FastMap, FastSet};
-use ui_core::content::Content;
-use ui_core::draw::{DrawList, RectPrim};
-use ui_core::geom::{Color, Insets, Rect, Size};
-use ui_core::hit::{HitBehavior, HitIndex};
+#[cfg(test)]
+use ui_core::Damage;
+use ui_core::content::RuntimeContent as Content;
+use ui_core::foundation::collections::{FastMap, FastSet};
+use ui_core::foundation::geom::{Color, Insets, Rect, Size};
+use ui_core::input::hit::{HitBehavior, HitIndex};
 use ui_core::layout::{
     Anchor, AxisSize, Grow, Len, OverlayAlign, OverlayPlacement, Presentation, Side, SizeClass,
     Sizing,
 };
+use ui_core::render::draw::{DrawList, RectPrim};
 use ui_core::timed;
 use ui_core::{
-    AnimSpec, BuiltinLayout, Constraints, Damage, DamageAccum, Decl, Easing, Id, LayoutEngine,
-    MonospaceMeasure, NodeData, NodeKind, Tree,
+    AnimSpec, Constraints, DamageAccum, Decl, Easing, Id, LayoutEngine, MonospaceMeasure, NodeData,
+    NodeKind, TaffyLayout, Tree,
 };
 use ui_paint::CpuRenderer;
 
+use crate::driver::{Driver, FrameHost, FrameRuntime, Turn};
+pub use crate::frame_clock::FrameClock;
+use crate::host_output::{HostOperation, HostOutput};
 use crate::present::PresentTarget;
+pub use crate::present::{FrameOutcome, SceneFrameOutcome};
+use crate::retained_runtime::RetainedRuntime;
+use crate::session::{DragImage, NativeDrag};
 
 /// Per-frame information handed to user code.
 #[derive(Clone, Debug, Default)]
@@ -29,7 +37,7 @@ pub struct FrameInfo {
     pub width: u32,
     pub height: u32,
     /// Pointer position, if the pointer is over the surface.
-    pub pointer: Option<ui_core::geom::Point>,
+    pub pointer: Option<ui_core::foundation::geom::Point>,
     /// Index of this frame, starting at 0.
     pub frame: u64,
     /// What the last frame reported as hovered, pressed and focused.
@@ -50,9 +58,9 @@ pub struct FrameInfo {
     /// Whether the live press has travelled past the click threshold.
     pub drag_started: bool,
     /// Pointer movement since the previous event while a drag is live.
-    pub drag_step: Option<ui_core::geom::Point>,
+    pub drag_step: Option<ui_core::foundation::geom::Point>,
     /// Where the live press landed, in surface coordinates.
-    pub press_origin: Option<ui_core::geom::Point>,
+    pub press_origin: Option<ui_core::foundation::geom::Point>,
     pub focused: Option<ui_core::Id>,
     /// Focus arrived by keyboard, so a focus ring may be drawn.
     pub focus_visible: bool,
@@ -90,7 +98,12 @@ pub struct FrameInfo {
 
 impl FrameInfo {
     /// A frame with no derived state, for callers that drive `view` by hand.
-    pub fn new(width: u32, height: u32, pointer: Option<ui_core::geom::Point>, frame: u64) -> Self {
+    pub fn new(
+        width: u32,
+        height: u32,
+        pointer: Option<ui_core::foundation::geom::Point>,
+        frame: u64,
+    ) -> Self {
         Self {
             width,
             height,
@@ -149,7 +162,7 @@ pub trait App {
 
     /// A control reported a semantic change. The engine already resolved which node and
     /// what the new value is, so the app never parses a gesture or hit-tests.
-    fn changed(&mut self, _id: Id, _change: ui_core::change::Change) -> bool {
+    fn changed(&mut self, _id: Id, _change: ui_core::input::change::Change) -> bool {
         false
     }
 
@@ -179,7 +192,7 @@ impl App for Box<dyn App> {
         (**self).root(cx)
     }
 
-    fn changed(&mut self, id: Id, change: ui_core::change::Change) -> bool {
+    fn changed(&mut self, id: Id, change: ui_core::input::change::Change) -> bool {
         (**self).changed(id, change)
     }
 
@@ -192,24 +205,95 @@ impl App for Box<dyn App> {
     }
 }
 
-/// Result of one frame, useful for tests and diagnostics.
-#[derive(Debug, Default)]
-pub struct FrameOutcome {
-    pub damage: Damage,
-    pub nodes: usize,
-    pub hit: Option<Id>,
-    /// Something is still moving: present even without damage so the commit's callback
-    /// drives the next frame. Blocking on input here stalls the animation.
-    pub animating: bool,
-    /// Resolved pointer shape for this frame; definite, so a cleared shape cannot stick.
-    pub cursor: ui_core::CursorShape,
+pub(crate) fn retained_root(app: &mut impl App, cx: &mut ui_core::Cx<'_>) -> ui_core::view::View {
+    match app.root(cx) {
+        crate::app::Root::View(root) => root,
+        crate::app::Root::Element(_) => {
+            log::error!("ui-platform: an element root reached the retained runtime");
+            ui_core::div().into()
+        }
+    }
 }
 
-/// What a scene frame produced: the frame, and what the target did with it.
-pub struct SceneFrameOutcome {
-    pub outcome: FrameOutcome,
-    /// `None` when the frame had nothing to show.
-    pub presented: Option<crate::present::PresentStats>,
+impl Driver {
+    /// Deliver pending output without requiring a build or compositor permission.
+    pub fn flush_output<Application: App>(
+        runtime: &mut AppLoop<Application>,
+        host: &mut dyn FrameHost,
+    ) {
+        Self::flush_runtime(runtime, host);
+    }
+
+    /// Decide without waiting; the caller's loop owns the sleep.
+    pub fn decide<Application: App>(
+        &mut self,
+        runtime: &mut AppLoop<Application>,
+        host: &mut dyn FrameHost,
+    ) -> Turn {
+        self.decide_runtime(runtime, host)
+    }
+
+    /// Intake, decide, and sleep or wait as the decision requires.
+    pub fn step<Application: App>(
+        &mut self,
+        runtime: &mut AppLoop<Application>,
+        host: &mut dyn FrameHost,
+    ) -> Turn {
+        self.step_runtime(runtime, host)
+    }
+}
+
+impl<Application: App> FrameRuntime for AppLoop<Application> {
+    fn input_method_state(&self) -> Option<crate::present::ImeState> {
+        self.template
+            .as_ref()
+            .and_then(FrameRuntime::input_method_state)
+    }
+    fn pointer_move_boundary(&self, position: ui_core::Point) -> bool {
+        self.template
+            .as_ref()
+            .is_none_or(|runtime| runtime.pointer_move_boundary(position))
+    }
+
+    fn dispatch_pointer_moves(&mut self, positions: &[ui_core::Point]) -> bool {
+        if let Some(runtime) = self.template.as_mut() {
+            let app = &mut self.app;
+            return runtime.dispatch_pointer_moves_with(positions, |cx| retained_root(app, cx));
+        }
+        let mut changed = false;
+        for position in positions {
+            changed |= self.dispatch(ui_core::Event::PointerMoved { pos: *position });
+        }
+        changed
+    }
+
+    fn dispatch(&mut self, event: ui_core::Event) -> bool {
+        AppLoop::dispatch(self, event)
+    }
+
+    fn take_host_output(&mut self) -> HostOutput {
+        AppLoop::take_host_output(self)
+    }
+
+    fn request_frame(&mut self) {
+        AppLoop::request_frame(self);
+    }
+
+    fn take_dispatched(&mut self) -> bool {
+        AppLoop::take_dispatched(self)
+    }
+
+    fn is_animating(&self) -> bool {
+        AppLoop::is_animating(self)
+    }
+
+    fn next_wake(&self) -> Option<std::time::Duration> {
+        AppLoop::next_wake(self)
+    }
+
+    fn set_scale(&mut self, scale: f32) {
+        AppLoop::set_scale(self, scale);
+    }
 }
 
 /// Layout measurement sharing the painter's pass, so both see identical state.
@@ -242,10 +326,10 @@ impl ui_core::MathLayout for PassMath {
         source: &str,
         size: f32,
         display: bool,
-        style: Option<ui_core::math::MathErrorStyle>,
-    ) -> Result<ui_core::math::Formula, ui_core::math::MathError> {
+        style: Option<ui_core::text::formula::MathErrorStyle>,
+    ) -> Result<ui_core::text::formula::Formula, ui_core::text::formula::MathError> {
         let Ok(mut text) = self.0.try_borrow_mut() else {
-            return Err(ui_core::math::MathError::NoFace);
+            return Err(ui_core::text::formula::MathError::NoFace);
         };
         text.layout_math(family, source, size, display, style)
     }
@@ -294,7 +378,7 @@ impl ui_core::MathEdit for PassEdit {
     fn formula(
         &mut self,
         id: Id,
-        style: Option<ui_core::math::MathErrorStyle>,
+        style: Option<ui_core::text::formula::MathErrorStyle>,
     ) -> Option<ui_core::Formula> {
         self.with(None, |text| text.math_edit_formula(id, style))
     }
@@ -406,7 +490,7 @@ fn bound_on(
     key: ui_core::Key,
     mods: ui_core::Modifiers,
 ) -> Option<ui_core::ShortcutId> {
-    ui_core::shortcut::best_match(&node.data.params()?.shortcuts, key, mods)
+    ui_core::input::shortcut::best_match(&node.data.params()?.shortcuts, key, mods)
 }
 
 /// Where a byte offset lands after `start..end` was replaced by `inserted` bytes.
@@ -422,7 +506,7 @@ fn rebase_offset(at: usize, start: usize, end: usize, inserted: usize) -> usize 
 
 /// The start and end byte offsets of the line that holds `at`.
 fn line_bounds(value: &str, at: usize) -> (usize, usize) {
-    let at = ui_core::text_input::clamp(value, at);
+    let at = ui_core::text::text_input::clamp(value, at);
     let start = value[..at].rfind('\n').map_or(0, |i| i + 1);
     let end = value[at..].find('\n').map_or(value.len(), |i| at + i);
     (start, end)
@@ -437,15 +521,15 @@ fn line_bounds(value: &str, at: usize) -> (usize, usize) {
 /// box instead would add the padding a second time and push the last line out of the node.
 fn text_height(node: &ui_core::Node) -> f32 {
     let rect = node.visual_rect();
-    let pad = node.box_model.padding;
+    let pad = node.used_inset;
     (rect.size.h - pad.top - pad.bottom).max(0.0)
 }
 
-fn text_origin(node: &ui_core::Node) -> ui_core::geom::Point {
+fn text_origin(node: &ui_core::Node) -> ui_core::foundation::geom::Point {
     let rect = node.visual_rect();
-    ui_core::geom::Point::new(
-        rect.origin.x + node.box_model.padding.left,
-        rect.origin.y + node.box_model.padding.top,
+    ui_core::foundation::geom::Point::new(
+        rect.origin.x + node.used_inset.left,
+        rect.origin.y + node.used_inset.top,
     )
 }
 
@@ -455,7 +539,7 @@ fn collect_changes(
     decl: &ui_core::Decl,
     tree: &ui_core::Tree,
     cx: &ui_core::cx::Cx<'_>,
-    out: &mut Vec<(Id, ui_core::change::Change)>,
+    out: &mut Vec<(Id, ui_core::input::change::Change)>,
 ) {
     let rect = tree
         .find_by_id(decl.id)
@@ -474,9 +558,12 @@ fn collect_changes(
         .map(|n| n.rect)
         .unwrap_or(Rect::ZERO);
     // The press point must be in *this* node's space, not the deepest hit node's.
-    state.local = cx
-        .pointer()
-        .map(|p| ui_core::geom::Point::new(p.x - layout_rect.origin.x, p.y - layout_rect.origin.y));
+    state.local = cx.pointer().map(|p| {
+        ui_core::foundation::geom::Point::new(
+            p.x - layout_rect.origin.x,
+            p.y - layout_rect.origin.y,
+        )
+    });
     if let Some(change) = element.change(&state, rect) {
         out.push((decl.id, change));
     }
@@ -489,96 +576,13 @@ fn collect_changes(
     }
 }
 
-/// Owns the engine state and drives frames.
-/// The engine's single time source. `now` is monotonic seconds from the loop's epoch.
-pub struct FrameClock {
-    epoch: std::time::Instant,
-    last: std::time::Instant,
-    now: f64,
-    /// Injectable for tests: returns the next `now` instead of a wall clock.
-    script: Option<Vec<f64>>,
-    cursor: usize,
-}
-
-impl Default for FrameClock {
-    fn default() -> Self {
-        let t = std::time::Instant::now();
-        Self {
-            epoch: t,
-            last: t,
-            now: 0.0,
-            script: None,
-            cursor: 0,
-        }
-    }
-}
-
-impl FrameClock {
-    /// A clock that hands out `times` in order, so a test controls every frame.
-    pub fn scripted(times: Vec<f64>) -> Self {
-        let t = std::time::Instant::now();
-        Self {
-            epoch: t,
-            last: t,
-            now: *times.first().unwrap_or(&0.0),
-            script: Some(times),
-            cursor: 0,
-        }
-    }
-
-    /// Advance to this frame's timestamp. Called exactly once per frame.
-    pub fn tick(&mut self) -> f64 {
-        if let Some(times) = &self.script {
-            let t = times.get(self.cursor).copied().unwrap_or(self.now);
-            self.cursor += 1;
-            self.now = t;
-            return t;
-        }
-        let t = std::time::Instant::now();
-        self.now = (t - self.epoch).as_secs_f64();
-        self.last = t;
-        self.now
-    }
-
-    /// This frame's timestamp, without advancing.
-    pub fn now(&self) -> f64 {
-        self.now
-    }
-
-    /// The wall clock right now, without advancing the frame's stamp.
-    ///
-    /// Input arrives between frames, and those gaps are as long as the user was idle. A
-    /// transition started in one must start now, not at the last frame: after a pause of a
-    /// second, stamping the old frame would land the whole entrance before it is drawn.
-    pub fn live(&self) -> f64 {
-        if self.script.is_some() {
-            // A scripted clock only moves when a frame is built; there is no wall to read.
-            return self.now;
-        }
-        (std::time::Instant::now() - self.epoch).as_secs_f64()
-    }
-
-    /// Push the timestamp forward by `dt` seconds, for scripted test frames.
-    pub fn advance_by(&mut self, dt: f64) {
-        self.now += dt;
-        let wall = std::time::Instant::now();
-        // `tick` derives `now` from `Instant::now() - epoch`, so the epoch has to move with a
-        // scripted jump; otherwise the next real frame rewinds time and every running
-        // animation freezes until the wall clock catches up.
-        self.epoch = wall
-            .checked_sub(std::time::Duration::from_secs_f64(self.now.max(0.0)))
-            .unwrap_or(wall);
-        self.last = wall;
-    }
-}
-
 /// One press splat: where it was splatted, how big it may grow, and its life so far.
 struct Splat {
     /// The node that asked for the ink; the splat paints on that node only.
     node: Id,
     /// The press point in surface space; the node may move or scroll under it.
-    origin: ui_core::geom::Point,
-    ink: ui_core::draw::PressInk,
+    origin: ui_core::foundation::geom::Point,
+    ink: ui_core::render::draw::PressInk,
     started: f64,
     /// When the press ended; the fade starts here and the origin stops mattering.
     released: Option<f64>,
@@ -602,7 +606,7 @@ impl Splat {
         now: f64,
         node: Rect,
         clip: Option<Rect>,
-    ) -> Option<(Rect, ui_core::geom::Color)> {
+    ) -> Option<(Rect, ui_core::foundation::geom::Color)> {
         let grow = self.ink.grow.eased_at(self.started, now);
         // The fade-in keeps running after release; freezing it there would freeze the
         // opacity a fast click had reached — which is zero, so the ink would never show.
@@ -625,7 +629,7 @@ impl Splat {
                 // `clip` is in node space; the node's own box must be too, or the drift
                 // target is off by the node's surface origin.
                 let box_rect = clip.unwrap_or_else(|| {
-                    Rect::from_origin_size(ui_core::geom::Point::ZERO, node.size)
+                    Rect::from_origin_size(ui_core::foundation::geom::Point::ZERO, node.size)
                 });
                 let cx = box_rect.origin.x + box_rect.size.w * 0.5;
                 let cy = box_rect.origin.y + box_rect.size.h * 0.5;
@@ -638,7 +642,7 @@ impl Splat {
         // Flutter starts the radius at 30% of its target, so a tap shows a dot at once.
         let radius = target * (0.3 + 0.7 * grow);
         (radius > 0.0).then(|| {
-            let colour = ui_core::geom::Color {
+            let colour = ui_core::foundation::geom::Color {
                 a: self.ink.colour.a * alpha,
                 ..self.ink.colour
             };
@@ -732,7 +736,7 @@ impl BarFade {
             BAR_FADE_OUT
         };
         let eased = spec.eased_at(self.since, now);
-        self.opacity = ui_core::geom::lerp(self.from, self.target, eased);
+        self.opacity = ui_core::foundation::geom::lerp(self.from, self.target, eased);
     }
 
     /// Whether the fade still needs frames: a fade in flight, or a hold that will expire.
@@ -755,7 +759,7 @@ struct SecondaryPress {
     /// The node that asked to hear the button; `None` when only a drag could start, so the
     /// press is recorded for the tap rule alone and nobody is told about it.
     node: Option<Id>,
-    at: ui_core::geom::Point,
+    at: ui_core::foundation::geom::Point,
     since: f64,
     /// The burst length of the press: two is a double-click on the secondary button.
     clicks: u32,
@@ -768,7 +772,7 @@ struct SecondaryPress {
 #[derive(Clone, Copy)]
 struct MultiPress {
     at: f64,
-    pos: ui_core::geom::Point,
+    pos: ui_core::foundation::geom::Point,
     clicks: u32,
 }
 
@@ -792,15 +796,15 @@ struct PanLink {
     /// The axes this scroller owns; a drag on any other axis passes through it.
     axes: (bool, bool),
     /// `extent - viewport` per axis.
-    overflow: ui_core::geom::Point,
-    viewport: ui_core::geom::Size,
+    overflow: ui_core::foundation::geom::Point,
+    viewport: ui_core::foundation::geom::Size,
     /// The offset the finger asks for, before any bound. Clamping this rather than the
     /// visible offset keeps a stretch from accumulating error.
     raw: ui_core::cx::ScrollOffset,
     /// Offset at the previous frame, for measuring the velocity a fling starts with.
     prev: ui_core::cx::ScrollOffset,
     /// Velocity in logical px/s, opposite the pointer.
-    v: ui_core::geom::Point,
+    v: ui_core::foundation::geom::Point,
 }
 
 /// The scrollers a pointer holds: content follows the finger, and each link takes what it
@@ -811,7 +815,7 @@ struct ScrollPan {
     /// The link that may stretch on each axis: the outermost one that scrolls it.
     elastic: (Option<usize>, Option<usize>),
     /// Where the pointer was at the previous move.
-    last: ui_core::geom::Point,
+    last: ui_core::foundation::geom::Point,
 }
 
 /// A scroller moving after the pointer let go: momentum, then the spring that pulls an
@@ -819,20 +823,20 @@ struct ScrollPan {
 #[derive(Clone, Copy)]
 struct ScrollMotion {
     /// The hand's speed at release, in logical px/s opposite the pointer.
-    v0: ui_core::geom::Point,
+    v0: ui_core::foundation::geom::Point,
     /// Where the coast began; the closed form is evaluated from here, not from the last
     /// frame, so a long frame lands where the same instant would have put it.
     origin: ui_core::cx::ScrollOffset,
     /// When the coast began.
     started_at: f64,
     /// The speed this instant, for the crossing test and the hand-over to the spring.
-    v: ui_core::geom::Point,
+    v: ui_core::foundation::geom::Point,
     /// The spring owns the offset from here on.
     spring: bool,
     /// The travel range, captured when the motion began so a relayout cannot retarget it.
-    overflow: ui_core::geom::Point,
+    overflow: ui_core::foundation::geom::Point,
     /// The viewport the overscroll is damped against, captured with the range.
-    viewport: ui_core::geom::Size,
+    viewport: ui_core::foundation::geom::Size,
     /// The edge the spring settles on, fixed when the bounce starts.
     target: ui_core::cx::ScrollOffset,
 }
@@ -1024,51 +1028,13 @@ impl DragSession {
     }
 }
 
-/// A drag this app owns, ready for the host to run as an operating-system drag.
-#[derive(Clone, Debug)]
-pub struct NativeDrag {
-    /// What the drop carries.
-    pub data: ui_core::DragData,
-    /// The dragged node's box when the gesture started, in surface units.
-    pub bounds: Option<ui_core::geom::Rect>,
-    /// The press point, in surface units: the image hangs from here under the pointer.
-    pub origin: ui_core::geom::Point,
-    /// The element's own pixels, rendered from its subtree alone.
-    ///
-    /// A host paints this under the pointer instead of photographing the surface, so the
-    /// image holds the dragged element and nothing that happened to be around it.
-    pub image: Option<DragImage>,
-}
-
-/// One element's painting, ready to be shown under the pointer.
-#[derive(Clone)]
-pub struct DragImage {
-    /// Image size in physical pixels.
-    pub size: (u32, u32),
-    /// Straight (non-premultiplied) sRGB in BGRA byte order, top-down.
-    pub bgra: Vec<u8>,
-    /// The grab point inside the image, in image pixels.
-    pub hotspot: (i32, i32),
-}
-
-impl std::fmt::Debug for DragImage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The pixels are megabytes; a report only ever wants the shape.
-        f.debug_struct("DragImage")
-            .field("size", &self.size)
-            .field("hotspot", &self.hotspot)
-            .field("bytes", &self.bgra.len())
-            .finish()
-    }
-}
-
-/// A picture the app handed the engine, resolved by [`ui_core::images::ImageTable`].
+/// A picture the app handed the engine, resolved by [`ui_core::render::images::ImageTable`].
 pub struct AppLoop<A: App> {
     app: A,
     /// The template lane, when this window runs one instead of the element tree.
-    template: Option<crate::template_frame::TemplateFrame>,
+    template: Option<RetainedRuntime>,
     tree: Tree,
-    engine: BuiltinLayout<Box<dyn ui_core::TextMeasure>>,
+    engine: TaffyLayout<Box<dyn ui_core::TextMeasure>>,
     renderer: CpuRenderer,
     text: Rc<RefCell<TextPass>>,
     /// The same pass, shaped for the build: a widget measuring a label must see the faces
@@ -1105,13 +1071,11 @@ pub struct AppLoop<A: App> {
     time_driven: bool,
     /// An event arrived that the tree has to be rebuilt for; the loop takes it each build.
     dispatched: bool,
-    /// A modal dialog of this surface is open: it paints, but takes no input.
+    /// A modal child is open and the host withholds input the platform still delivers.
     ///
-    /// The host sets this from the surfaces it owns; the platform's modal hint is only a
-    /// hint, so this is what actually holds the parent still.
+    /// The platform owns whether the child is modal. This flag only mirrors the resulting
+    /// delivery state so a parent that remains visible continues to build frames.
     input_blocked: bool,
-    /// Pointer steps the last build asked for, relative and in logical points.
-    pointer_steps: Vec<(f32, f32)>,
     /// The engine owns the animation store: it advances it, damages it, and hands it to
     /// the build. An app that held it itself would need a second, conflicting borrow.
     anim_store: ui_core::AnimStore,
@@ -1131,7 +1095,7 @@ pub struct AppLoop<A: App> {
     /// Pictures the app registered, keyed by stable id. A build's own pictures live for that
     /// frame; [`AppLoop::register_image`] keeps one for the run. Without the split, a picker
     /// that shows a new thumbnail every row grows this table until the app exits.
-    images: ui_core::images::ImageTable,
+    images: ui_core::render::images::ImageTable,
     /// Canvases this frame declared, and the revision each target last painted.
     canvases: crate::canvases::CanvasTable,
     /// A canvas's pixels on the CPU path, keyed by id; the target owns them on the GPU.
@@ -1139,13 +1103,13 @@ pub struct AppLoop<A: App> {
     /// Press splats the engine owns; they outlive the press that made them.
     splats: Vec<Splat>,
     /// Last frame's ink, layer and backdrop fingerprints, diffed to find the damage.
-    prints: ui_core::damage::FramePrints<Id>,
+    prints: ui_core::render::damage::FramePrints<Id>,
     /// The content box and viewport each scroller had when a build last read them; a list
     /// windows its rows from them, so a frame that resizes one owes the next.
     scroller_boxes: FastMap<Id, (Size, Size)>,
     /// Panels the last build painted for a surface of the platform's own: each subtree's
     /// list, rebased on the panel's own top-left, ready for that surface to take.
-    panel_views: Vec<(ui_core::NodeId, ui_core::draw::DrawList)>,
+    panel_views: Vec<(ui_core::NodeId, ui_core::render::draw::DrawList)>,
     /// Which presentation the host gave each platform panel: `true` for a surface of its
     /// own, `false` for the parent's. Absent means the host has not decided yet, and the
     /// panel is held back rather than painted somewhere it would have to move from.
@@ -1178,7 +1142,7 @@ pub struct AppLoop<A: App> {
     /// What that release landed on, when the node there accepts drops; one frame only.
     drop_target: Option<Id>,
     /// Pointer movement since the previous event while a drag is live.
-    drag_step: Option<ui_core::geom::Point>,
+    drag_step: Option<ui_core::foundation::geom::Point>,
     /// That node's ancestor chain, root first; rebuilt with the frame.
     dropped_path: Vec<Id>,
     /// The live drag's target and its ancestors, root first; rebuilt with the frame.
@@ -1193,7 +1157,7 @@ pub struct AppLoop<A: App> {
     shell_menu_request: Option<ui_core::cx::ShellMenuRequest>,
     /// The part of the surface the pending drag's image shows, when it is not the source's
     /// whole ink: a text drag carries the selected lines, not the block holding them.
-    native_crop: Option<ui_core::geom::Rect>,
+    native_crop: Option<ui_core::foundation::geom::Rect>,
     /// Hovered node and its ancestors, root first; only hover subscribers appear here.
     hovered_path: Vec<Id>,
     /// Every node under the pointer, subscribers or not; cursor inheritance walks this.
@@ -1203,7 +1167,7 @@ pub struct AppLoop<A: App> {
     /// Node the primary button went down on, until it is released.
     pressed: Option<Id>,
     /// Where the primary button went down: the threshold is measured from here.
-    press_at: Option<ui_core::geom::Point>,
+    press_at: Option<ui_core::foundation::geom::Point>,
     /// The secondary press a node asked for, until it is released.
     secondary: Option<SecondaryPress>,
     /// The node a middle press was reported to, and its burst length, until it is released.
@@ -1240,7 +1204,7 @@ pub struct AppLoop<A: App> {
     ///
     /// Travel past the threshold carries the selected text out as a drag; a release
     /// without travel collapses the selection there, as an editor's click does.
-    selection_drag: Option<(Id, ui_core::geom::Point, usize)>,
+    selection_drag: Option<(Id, ui_core::foundation::geom::Point, usize)>,
     /// The text input a pointer drag is selecting inside.
     editing_drag: Option<Id>,
     /// A live scrollbar drag: which scroller, where the press landed, and the offset it
@@ -1254,7 +1218,7 @@ pub struct AppLoop<A: App> {
     scroll_motion: FastMap<Id, ScrollMotion>,
     /// The scroller a running wheel burst is locked to, and where the pointer was when it
     /// started. A wheel carries no phases, so the pointer staying put stands in for one.
-    wheel_lock: Option<(Id, ui_core::geom::Point)>,
+    wheel_lock: Option<(Id, ui_core::foundation::geom::Point)>,
     /// Snapping scrollers a wheel burst has moved and not yet settled: the burst has no end
     /// event either, so going quiet is what ends it.
     snap_pending: FastMap<Id, SnapBurst>,
@@ -1278,14 +1242,14 @@ pub struct AppLoop<A: App> {
     /// Hit index of the last laid-out frame; input arrives between frames.
     hit: HitIndex,
     /// This frame's consumer areas, reused: the input shape a layer surface publishes.
-    input_areas: Vec<ui_core::geom::Rect>,
+    input_areas: Vec<ui_core::foundation::geom::Rect>,
     /// Latest pointer position, kept so `dispatch` can re-run the hit test.
-    pointer: Option<ui_core::geom::Point>,
+    pointer: Option<ui_core::foundation::geom::Point>,
     /// Where the host resolved the pointer across the surfaces of this tree, for one build:
     /// a window and the popups it hangs are one tree, and only one of them has the pointer.
-    pointer_hint: Option<ui_core::geom::Point>,
+    pointer_hint: Option<ui_core::foundation::geom::Point>,
     /// The shape the target was last told; a move that only changes it still needs a frame.
-    cursor_sent: ui_core::CursorShape,
+    cursor_sent: ui_core::CursorIcon,
     /// When the caret's blink cycle last restarted: another editor took it, or the buffer
     /// changed. Moving the caret within one editor does not restart it.
     caret_blink_at: f64,
@@ -1303,10 +1267,7 @@ pub struct AppLoop<A: App> {
     decl_cache: ui_core::DeclCache,
     /// Set when something the cache cannot see changed; the next build drops every entry.
     decls_stale: bool,
-    /// Clipboard work the engine asked for; the host drains it and hands it to the platform.
-    clipboard: Vec<crate::clipboard::ClipboardCommand>,
-    /// The build asked for its surface to close; the host takes it once.
-    close: bool,
+    output: HostOutput,
     /// App-level bindings and the built-in text-editing table.
     shortcuts: crate::shortcut::Bindings,
     /// The open context menu, if any; it is declared as a panel of the platform's own.
@@ -1327,7 +1288,7 @@ pub struct AppLoop<A: App> {
 impl<A: App> AppLoop<A> {
     /// The engine's hit rule, so the old tree and the template tree cannot diverge.
     fn hit_behavior_of(kind: NodeKind, sense: ui_core::Sense, disabled: bool) -> HitBehavior {
-        ui_core::hit::hit_behavior(kind, sense, disabled)
+        ui_core::input::hit::hit_behavior(kind, sense, disabled)
     }
 
     /// Loop whose text uses an explicit font stack.
@@ -1336,7 +1297,7 @@ impl<A: App> AppLoop<A> {
         // One pass for both layout and paint: two instances diverge because their face
         // caches end up in different states, and then the line breaks differ.
         this.text = Rc::new(RefCell::new(TextPass::with_stack(families)));
-        this.engine = BuiltinLayout::new(Box::new(PassMeasure(Rc::clone(&this.text))));
+        this.engine = TaffyLayout::new(Box::new(PassMeasure(Rc::clone(&this.text))));
         this.measure = shared_measure(&this.text);
         this
     }
@@ -1347,7 +1308,7 @@ impl<A: App> AppLoop<A> {
             app,
             template: None,
             tree: Tree::new(),
-            engine: BuiltinLayout::new(Box::new(MonospaceMeasure::default())),
+            engine: TaffyLayout::new(Box::new(MonospaceMeasure::default())),
             renderer: CpuRenderer::new(),
             measure: shared_measure(&text),
             math: shared_math(&text),
@@ -1359,7 +1320,7 @@ impl<A: App> AppLoop<A> {
             scrolled_since: FastSet::default(),
             scrollbar_fade: FastMap::default(),
             scrollbar_awake: false,
-            images: ui_core::images::ImageTable::default(),
+            images: ui_core::render::images::ImageTable::default(),
             canvases: crate::canvases::CanvasTable::default(),
             canvas_pixels: FastMap::default(),
             splats: Vec::new(),
@@ -1376,11 +1337,10 @@ impl<A: App> AppLoop<A> {
             time_driven: false,
             dispatched: false,
             input_blocked: false,
-            pointer_steps: Vec::new(),
             anim_store: ui_core::AnimStore::new(),
             damage: DamageAccum::new(),
             frame: 0,
-            prints: ui_core::damage::FramePrints::default(),
+            prints: ui_core::render::damage::FramePrints::default(),
             scroller_boxes: FastMap::default(),
             panel_views: Vec::new(),
             panel_presentation: FastMap::default(),
@@ -1423,7 +1383,7 @@ impl<A: App> AppLoop<A> {
             input_areas: Vec::new(),
             pointer: None,
             pointer_hint: None,
-            cursor_sent: ui_core::CursorShape::Arrow,
+            cursor_sent: ui_core::CursorIcon::default(),
             caret_blink_at: 0.0,
             caret_last: CaretFact {
                 editing: None,
@@ -1455,8 +1415,7 @@ impl<A: App> AppLoop<A> {
             press_at: None,
             decl_cache: ui_core::DeclCache::default(),
             decls_stale: true,
-            clipboard: Vec::new(),
-            close: false,
+            output: HostOutput::default(),
             shortcuts: crate::shortcut::Bindings::with_builtins(),
             menu: None,
             menu_style: crate::menu::MenuStyle::default(),
@@ -1473,7 +1432,16 @@ impl<A: App> AppLoop<A> {
     /// demand and hands it to the build.
     pub fn enable_template(&mut self, signals: ui_core::SharedSignals) {
         let lane = crate::template_frame::TemplateFrame::with_text(Rc::clone(&self.text), signals);
-        self.template = Some(lane);
+        if let Some(runtime) = self.template.as_mut() {
+            *runtime.frame_mut() = lane;
+        } else {
+            self.template = Some(RetainedRuntime::new(
+                lane,
+                std::mem::take(&mut self.clock),
+                self.frame_now,
+                self.frame,
+            ));
+        }
     }
 
     /// Whether this window draws the template lane.
@@ -1483,7 +1451,7 @@ impl<A: App> AppLoop<A> {
 
     /// Mutable access to the template lane, for host-installed passes.
     pub fn template_mut(&mut self) -> Option<&mut crate::template_frame::TemplateFrame> {
-        self.template.as_mut()
+        self.template.as_mut().map(RetainedRuntime::frame_mut)
     }
 
     /// Replace the fallback menu's look with the design system's own.
@@ -1518,29 +1486,31 @@ impl<A: App> AppLoop<A> {
 
     /// Clipboard work this frame's events asked for; the host hands it to the platform.
     pub fn take_clipboard_commands(&mut self) -> Vec<crate::clipboard::ClipboardCommand> {
-        let mut commands = std::mem::take(&mut self.clipboard);
-        if let Some(lane) = self.template.as_mut() {
-            commands.extend(lane.take_copies());
-        }
-        commands
+        self.collect_host_output();
+        self.output.take_clipboard()
     }
 
     /// Whether the app asked for its surface to close; takes the request.
     pub fn take_close(&mut self) -> bool {
-        let mut close = std::mem::take(&mut self.close);
-        if let Some(lane) = self.template.as_mut() {
-            close |= lane.take_close();
-        }
-        close
+        self.collect_host_output();
+        self.output.take_close()
     }
 
     /// Pointer steps the last build asked for, oldest first; takes them.
     pub fn take_pointer_steps(&mut self) -> Vec<(f32, f32)> {
-        let mut steps = std::mem::take(&mut self.pointer_steps);
-        if let Some(lane) = self.template.as_mut() {
-            steps.extend(lane.take_nudges());
+        self.collect_host_output();
+        self.output.take_pointer_steps()
+    }
+
+    fn collect_host_output(&mut self) {
+        if let Some(runtime) = self.template.as_mut() {
+            self.output.append(runtime.frame_mut().take_host_output());
         }
-        steps
+    }
+
+    pub(crate) fn take_host_output(&mut self) -> HostOutput {
+        self.collect_host_output();
+        std::mem::take(&mut self.output)
     }
 
     /// The platform menu a build asked the host to run, waiting for the frame to present.
@@ -1556,7 +1526,15 @@ impl<A: App> AppLoop<A> {
     /// The source has already heard `DragStarted`; the host reports the outcome later as
     /// `Event::Dnd(DndEvent::Finished)`.
     pub fn take_native_drag(&mut self) -> Option<NativeDrag> {
-        let mut drag = self.native_request.take()?;
+        if let Some(template) = self.template.as_mut()
+            && let Some(drag) = template.frame_mut().take_native_drag()
+        {
+            return Some(drag);
+        }
+        let mut drag = match self.native_request.take() {
+            Some(drag) => drag,
+            None => return None,
+        };
         let crop = self.native_crop.take();
         // The image is cut from the frame that just painted the source, not the one that
         // asked for the drag: an element that changed on the drag's first frame has to look
@@ -1579,9 +1557,9 @@ impl<A: App> AppLoop<A> {
     /// host shows — a text drag takes the selected lines rather than the block around them.
     fn paint_drag_image(
         &mut self,
-        source: ui_core::id::NodeId,
-        origin: ui_core::geom::Point,
-        crop: Option<ui_core::geom::Rect>,
+        source: ui_core::foundation::id::NodeId,
+        origin: ui_core::foundation::geom::Point,
+        crop: Option<ui_core::foundation::geom::Rect>,
     ) -> Option<DragImage> {
         let (list, painted) = self.resolved.subtree(&self.tree, source);
         let painted = match crop {
@@ -1623,11 +1601,7 @@ impl<A: App> AppLoop<A> {
             ((origin.x * scale).round() as i32) - x0 as i32,
             ((origin.y * scale).round() as i32) - y0 as i32,
         );
-        Some(DragImage {
-            size: (w, h),
-            bgra,
-            hotspot,
-        })
+        Some(DragImage::from_pixels((w, h), bgra, hotspot, scale))
     }
 
     /// What dropping the live drag here would do, or `None` when nothing takes it.
@@ -1649,8 +1623,12 @@ impl<A: App> AppLoop<A> {
     }
 
     /// Drop every cached declaration; the app calls this when it changed state silently.
-    pub fn invalidate_decls(&mut self) {
+    pub fn invalidate_build(&mut self) {
         self.decls_stale = true;
+        self.dispatched = true;
+        if let Some(runtime) = self.template.as_mut() {
+            runtime.invalidate_build();
+        }
     }
 
     /// How many declarations the cache is holding, for diagnostics.
@@ -1668,7 +1646,10 @@ impl<A: App> AppLoop<A> {
     ///
     /// A loop uses it to absorb pointer samples above the refresh rate: moving inside one
     /// hover owner, with nothing reading the position, cannot change a pixel.
-    pub fn pointer_affects_frame(&self, p: ui_core::geom::Point) -> bool {
+    pub fn pointer_affects_frame(&self, p: ui_core::foundation::geom::Point) -> bool {
+        if let Some(lane) = self.template.as_ref().map(RetainedRuntime::frame) {
+            return lane.cursor_icon_at(p) != lane.cursor_icon();
+        }
         // A gesture owns the position; every sample must reach the tree. A text selection
         // is one of them: it takes the press without keeping `pressed`, and it repaints
         // while the hover stays exactly where it was.
@@ -1691,7 +1672,7 @@ impl<A: App> AppLoop<A> {
             .and_then(|id| self.hover_owner(id));
         // A shape reaches the target only with a frame, so a move that changes just the
         // shape is still work: hovering a paragraph changes no pixel of its own.
-        hovered != self.hovered || self.cursor_shape_at(p) != self.cursor_sent
+        hovered != self.hovered || self.resolve_cursor_at(p) != self.cursor_sent
     }
 
     /// Whether a build is owed before the loop may block.
@@ -1702,9 +1683,10 @@ impl<A: App> AppLoop<A> {
     /// only watches `dispatched` sleeps through a menu's slide and the popup presents the
     /// first step for ever.
     pub fn frame_due(&self) -> bool {
-        self.dispatched
-            || self.is_animating()
-            || self.template.as_ref().is_some_and(|lane| lane.is_dirty())
+        if let Some(runtime) = self.template.as_ref() {
+            return self.dispatched || runtime.frame_due();
+        }
+        self.dispatched || self.is_animating()
     }
 
     /// When the engine's next time-based step is due, if one is.
@@ -1713,10 +1695,10 @@ impl<A: App> AppLoop<A> {
     /// name their own deadlines below. A live tween with no calculable end is reported as
     /// `now`, so the loop turns again rather than sleeping past it.
     pub fn next_wake(&self) -> Option<std::time::Duration> {
-        let mut next = self.animation_deadline();
-        if let Some(after) = self.template.as_ref().and_then(|lane| lane.next_wake()) {
-            next = Some(next.map_or(after, |current: std::time::Duration| current.min(after)));
+        if let Some(runtime) = self.template.as_ref() {
+            return runtime.next_wake();
         }
+        let mut next = self.animation_deadline();
         let caret = if !self.caret_painted || self.editing.is_none() {
             None
         } else {
@@ -1756,7 +1738,7 @@ impl<A: App> AppLoop<A> {
             .moving(now)
             .into_iter()
             .filter_map(|motion| {
-                let ui_core::anim::Moving::Tween {
+                let ui_core::reactive::anim::Moving::Tween {
                     progress,
                     duration,
                     delay,
@@ -1772,22 +1754,28 @@ impl<A: App> AppLoop<A> {
     }
 
     pub fn take_dispatched(&mut self) -> bool {
-        let lane = self.template.as_ref().is_some_and(|lane| lane.is_dirty());
+        let lane = self
+            .template
+            .as_mut()
+            .is_some_and(FrameRuntime::take_dispatched);
         std::mem::take(&mut self.dispatched) || lane
     }
 
-    /// Ask for a rebuild with no event behind it: an app that changed its own state says so.
+    /// Schedule a frame without invalidating clean component output.
     pub fn request_frame(&mut self) {
+        if let Some(runtime) = self.template.as_mut() {
+            runtime.request_frame();
+            return;
+        }
         self.dispatched = true;
     }
 
     /// Whether anything in the engine still wants the next frame.
     pub fn is_animating(&self) -> bool {
-        self.element_motion()
-            || self
-                .template
-                .as_ref()
-                .is_some_and(|lane| lane.is_animating())
+        match self.template.as_ref() {
+            Some(runtime) => runtime.frame().is_animating(),
+            None => self.element_motion(),
+        }
     }
 
     /// The element lane's own motion: tweens, splats, coasts, and clock-reading controls.
@@ -1802,12 +1790,17 @@ impl<A: App> AppLoop<A> {
     /// The caret and selection this frame holds, in the shape a blink reset compares.
     fn caret_fact(&self) -> CaretFact {
         CaretFact {
-            editing: self.editing.map(|(id, s)| (id, s.caret)),
+            editing: self.editing.map(|(id, s)| (id, s.caret.offset)),
             selection: self.selection.map(|ends| {
                 let span = self
                     .span_of(ends.head.0)
                     .unwrap_or(ui_core::TextSelection::collapsed(ends.head.1));
-                (ends.head.0, ends.anchor.0, span.anchor, span.caret)
+                (
+                    ends.head.0,
+                    ends.anchor.0,
+                    span.anchor.offset,
+                    span.caret.offset,
+                )
             }),
         }
     }
@@ -1848,6 +1841,9 @@ impl<A: App> AppLoop<A> {
 
     /// Device pixels per logical unit. Text is rasterized and placed at this scale.
     pub fn set_scale(&mut self, scale: f32) {
+        if let Some(runtime) = self.template.as_mut() {
+            runtime.set_scale(scale);
+        }
         if scale.is_finite() && scale > 0.0 {
             if scale != self.scale {
                 self.decls_stale = true;
@@ -1919,8 +1915,8 @@ impl<A: App> AppLoop<A> {
     ///
     /// A picture a build produced goes through [`crate::cx::Cx::register_image`] instead: the
     /// engine keeps it for that frame only, so a list of many pictures does not accumulate.
-    pub fn register_image(&mut self, entry: ui_core::draw::ImageEntry) {
-        if let Some(lane) = self.template.as_mut() {
+    pub fn register_image(&mut self, entry: ui_core::render::draw::ImageEntry) {
+        if let Some(lane) = self.template_mut() {
             lane.surface_mut().register_image(entry);
             return;
         }
@@ -1937,8 +1933,8 @@ impl<A: App> AppLoop<A> {
             // A new family moves metrics, so a node laid out before it must be laid out
             // again — the same reason a stack change drops every declaration.
             self.decls_stale = true;
-            if let Some(lane) = self.template.as_mut() {
-                lane.invalidate();
+            if let Some(lane) = self.template_mut() {
+                lane.invalidate_layout();
             }
         }
         ok
@@ -1957,8 +1953,8 @@ impl<A: App> AppLoop<A> {
     pub fn set_font_stack(&mut self, families: &[&str]) {
         self.text.borrow_mut().set_families(families);
         self.decls_stale = true;
-        if let Some(lane) = self.template.as_mut() {
-            lane.invalidate();
+        if let Some(lane) = self.template_mut() {
+            lane.invalidate_layout();
         }
     }
 
@@ -1986,7 +1982,7 @@ impl<A: App> AppLoop<A> {
     pub fn frame(
         &mut self,
         target: &mut dyn PresentTarget,
-        pointer: Option<ui_core::geom::Point>,
+        pointer: Option<ui_core::foundation::geom::Point>,
     ) -> FrameOutcome {
         self.present(target, pointer, None)
     }
@@ -1996,7 +1992,7 @@ impl<A: App> AppLoop<A> {
     pub fn frame_with_dt(
         &mut self,
         target: &mut dyn PresentTarget,
-        pointer: Option<ui_core::geom::Point>,
+        pointer: Option<ui_core::foundation::geom::Point>,
         dt: f32,
     ) -> FrameOutcome {
         self.present(target, pointer, Some(dt.max(0.0)))
@@ -2006,11 +2002,23 @@ impl<A: App> AppLoop<A> {
     pub fn frame_scene(
         &mut self,
         target: &mut dyn crate::present::SceneTarget,
-        pointer: Option<ui_core::geom::Point>,
+        pointer: Option<ui_core::foundation::geom::Point>,
     ) -> Result<SceneFrameOutcome, String> {
-        if self.template.is_some() {
-            return self.template_frame_scene(target, pointer);
+        if let Some(runtime) = self.template.as_mut() {
+            let app = &mut self.app;
+            let result =
+                runtime.frame_scene(target, self.scale, pointer, |cx| retained_root(app, cx));
+            self.dispatched = false;
+            return result;
         }
+        let Some(permit) = target.acquire_frame() else {
+            self.request_frame();
+            return Ok(SceneFrameOutcome {
+                outcome: FrameOutcome::default(),
+                presented: None,
+            });
+        };
+        let _lease = permit.begin();
         let (outcome, damage, ime, ime_changed) =
             timed!("build", self.begin_frame(target.size(), pointer, None));
         // Before the early return: a pointer crossing between a claimed area and bare
@@ -2020,7 +2028,7 @@ impl<A: App> AppLoop<A> {
         target.set_input_region(&self.input_areas);
         // Before any early return: the shape can change on a frame that paints nothing, and
         // a still pointer produces no further event to carry it later.
-        target.set_cursor(outcome.cursor);
+        target.set_cursor_icon(outcome.cursor.clone());
         target.set_ime(ime);
         // Still frames hand nothing over; an animating one must commit even with no damage,
         // because that commit is what requests the callback the loop paces on.
@@ -2036,42 +2044,20 @@ impl<A: App> AppLoop<A> {
         let presented = timed!(
             "present",
             target.present_scene(&self.resolved, &text, &damage, &canvases)
-        )?;
+        );
         drop(text);
+        let presented = match presented {
+            Ok(stats) => stats,
+            Err(error) => {
+                self.retain_failed_damage(damage);
+                return Err(error);
+            }
+        };
         self.canvases.painted(&canvases);
         Ok(SceneFrameOutcome {
             outcome,
             presented: Some(presented),
         })
-    }
-
-    /// The template lane's scene frame: build, then present only what changed.
-    fn template_frame_scene(
-        &mut self,
-        target: &mut dyn crate::present::SceneTarget,
-        pointer: Option<ui_core::geom::Point>,
-    ) -> Result<SceneFrameOutcome, String> {
-        let (outcome, damage, ime, ime_changed) = self.begin_frame(target.size(), pointer, None);
-        let Some(lane) = self.template.as_mut() else {
-            return Err(String::from("no template lane"));
-        };
-        // Before any early return: the shape can change on a frame that paints nothing.
-        target.set_pointer_inside(lane.pointer_inside());
-        let areas = lane.consumer_areas();
-        target.set_input_region(&areas);
-        target.set_cursor(outcome.cursor);
-        target.set_ime(ime);
-        // Still frames hand nothing over; an animating one must commit even with no damage,
-        // because that commit is what requests the callback the loop paces on.
-        if damage.is_none() && !outcome.animating && !ime_changed && !target.commit_pending() {
-            lane.skip();
-            return Ok(SceneFrameOutcome {
-                outcome,
-                presented: None,
-            });
-        }
-        let presented = Some(lane.present(target)?);
-        Ok(SceneFrameOutcome { outcome, presented })
     }
 
     /// The panels the last layout put on a surface of the platform's own.
@@ -2084,7 +2070,9 @@ impl<A: App> AppLoop<A> {
     /// A panel surface shows the frame it was handed, not the tree as it is now: comparing
     /// this against the number it presented last is what tells it there is nothing new.
     pub fn frame_number(&self) -> u64 {
-        self.frame
+        self.template
+            .as_ref()
+            .map_or(self.frame, RetainedRuntime::frame_number)
     }
 
     /// Say whether this window's host opens a surface for the panels that ask for one.
@@ -2102,7 +2090,7 @@ impl<A: App> AppLoop<A> {
     ///
     /// The host owns this: only the backend knows the monitor's work area, and a panel's
     /// surface stands where the tree placed it, so the tree is the one that constrains it.
-    pub fn set_output_bounds(&mut self, bounds: Option<ui_core::geom::Rect>) {
+    pub fn set_output_bounds(&mut self, bounds: Option<ui_core::foundation::geom::Rect>) {
         self.tree.set_output_bounds(bounds);
     }
 
@@ -2111,7 +2099,10 @@ impl<A: App> AppLoop<A> {
     /// `true` when the platform opened a surface of its own for the panel, `false` when no
     /// surface could be had and the panel is painted by its parent after all.
     pub fn set_panel_presentation(&mut self, node: ui_core::NodeId, platform: bool) {
-        self.panel_presentation.insert(node, platform);
+        self.tree.set_panel_presentation(node, platform);
+        if self.panel_presentation.insert(node, platform) != Some(platform) {
+            self.request_frame();
+        }
     }
 
     /// The platform took a panel's surface back — the grab ended, the window server closed
@@ -2140,9 +2131,9 @@ impl<A: App> AppLoop<A> {
     /// only while it is on that surface. The host steps all of them, so it is the one place
     /// that can name the pointer wherever it is; a build with a pointer of its own still
     /// wins over this answer.
-    pub fn set_pointer_hint(&mut self, pointer: Option<ui_core::geom::Point>) {
+    pub fn set_pointer_hint(&mut self, pointer: Option<ui_core::foundation::geom::Point>) {
         self.pointer_hint = pointer;
-        if let Some(lane) = self.template.as_mut() {
+        if let Some(lane) = self.template_mut() {
             lane.set_pointer(pointer);
         }
     }
@@ -2150,7 +2141,7 @@ impl<A: App> AppLoop<A> {
     /// Drop a hint no build took, so it cannot outlive the turn that resolved it.
     pub fn clear_pointer_hint(&mut self) {
         self.pointer_hint = None;
-        if let Some(lane) = self.template.as_mut() {
+        if let Some(lane) = self.template_mut() {
             lane.set_pointer(None);
         }
     }
@@ -2173,6 +2164,10 @@ impl<A: App> AppLoop<A> {
         node: ui_core::NodeId,
         target: &mut dyn crate::present::SceneTarget,
     ) -> Result<crate::present::PresentStats, String> {
+        let Some(permit) = target.acquire_frame() else {
+            return Err("the panel target is not ready for submission".into());
+        };
+        let _lease = permit.begin();
         let Some((_, list)) = self.panel_views.iter().find(|(id, _)| *id == node) else {
             return Err("the panel is not in this frame".into());
         };
@@ -2196,7 +2191,7 @@ impl<A: App> AppLoop<A> {
         for nid in ids {
             let Some((id, spec, target)) = self.tree.get(nid).and_then(|n| {
                 let spec = n.data.params()?.size_transition?;
-                Some((n.id, spec, n.declared_size))
+                Some((n.id, spec, n.declared_size.clone()))
             }) else {
                 continue;
             };
@@ -2237,7 +2232,7 @@ impl<A: App> AppLoop<A> {
                 n.size_class = size;
             }
             if changed {
-                self.tree.mark_dirty_up(nid);
+                self.tree.invalidate_layout_node(nid);
             }
         }
     }
@@ -2264,7 +2259,7 @@ impl<A: App> AppLoop<A> {
                 .anim_store
                 .travel(id.with("presence"), presence, 1.0, enter.spec, now);
             // A slide owes every frame it moves on; a fade alone has no displacement to fold.
-            travelling |= enter.offset != ui_core::geom::Point::ZERO && value < 1.0;
+            travelling |= enter.offset != ui_core::foundation::geom::Point::ZERO && value < 1.0;
             // A scale on its own clock: WinUI fades its dialog in 83 ms and scales it over
             // 250, and one shared value would make one of the two wrong.
             let scale_value = match enter.scale_spec {
@@ -2299,7 +2294,7 @@ impl<A: App> AppLoop<A> {
                 if space == ui_core::ExitSpace::Collapse {
                     self.collapse_held(nid, value);
                 }
-                travelling |= exit.offset != ui_core::geom::Point::ZERO;
+                travelling |= exit.offset != ui_core::foundation::geom::Point::ZERO;
                 let scale_value = match exit.scale_spec {
                     Some(spec) => {
                         self.anim_store
@@ -2332,7 +2327,7 @@ impl<A: App> AppLoop<A> {
             let Some(node) = self.tree.get(nid) else {
                 continue;
             };
-            let mut state = node.paint;
+            let mut state = node.paint.clone();
             state.advance(&mut self.anim_store, node.id, now);
             translate_travelling |= state.spec(ui_core::PaintProperty::Translate).is_some();
             if let Some(node) = self.tree.get_mut(nid) {
@@ -2356,7 +2351,7 @@ impl<A: App> AppLoop<A> {
             return;
         };
         let base = node.exit_size;
-        let mut size = node.size_class;
+        let mut size = node.size_class.clone();
         for (axis, extent) in [(&mut size.width, base.w), (&mut size.height, base.h)] {
             if matches!(axis.sizing, Sizing::Definite(Len::Px(_))) {
                 *axis = AxisSize::fixed(extent * value.max(0.0));
@@ -2365,7 +2360,7 @@ impl<A: App> AppLoop<A> {
         if let Some(node) = self.tree.get_mut(nid) {
             node.size_class = size;
         }
-        self.tree.mark_dirty_up(nid);
+        self.tree.invalidate_layout_node(nid);
     }
 
     /// Write what paint reads for a node `value` of the way from `far` to its declaration.
@@ -2389,7 +2384,7 @@ impl<A: App> AppLoop<A> {
     ///
     /// The same set the input region claims, plus what the region cannot express: a gesture
     /// keeps the keyboard past the node's edge.
-    fn pointer_inside(&self, pointer: Option<ui_core::geom::Point>) -> bool {
+    fn pointer_inside(&self, pointer: Option<ui_core::foundation::geom::Point>) -> bool {
         self.pressed.is_some()
             || self.select_drag.is_some()
             || self.pan.is_some()
@@ -2411,7 +2406,7 @@ impl<A: App> AppLoop<A> {
     fn begin_frame(
         &mut self,
         size: (u32, u32),
-        pointer: Option<ui_core::geom::Point>,
+        pointer: Option<ui_core::foundation::geom::Point>,
         step: Option<f32>,
     ) -> (
         FrameOutcome,
@@ -2419,9 +2414,6 @@ impl<A: App> AppLoop<A> {
         crate::present::ImeState,
         bool,
     ) {
-        if self.template.is_some() {
-            return self.begin_template_frame(size, pointer, step);
-        }
         let (dw, dh) = size;
         // Layout runs in logical units; the buffer is larger by the scale factor.
         let scale = self.scale;
@@ -2448,75 +2440,6 @@ impl<A: App> AppLoop<A> {
             self.last_ime = ime.clone();
         }
         (outcome, damage, ime, ime_changed)
-    }
-
-    /// The template lane's frame: the clock, the app's root and one build.
-    ///
-    /// The clock advances here exactly as the element build advances it, so the two lanes
-    /// agree on time and the driver's step cap. The lane owns the damage; IME is not routed
-    /// in this lane yet, so the state is the disabled one.
-    fn begin_template_frame(
-        &mut self,
-        (dw, dh): (u32, u32),
-        pointer: Option<ui_core::geom::Point>,
-        step: Option<f32>,
-    ) -> (
-        FrameOutcome,
-        ui_core::Damage,
-        crate::present::ImeState,
-        bool,
-    ) {
-        let scale = self.scale;
-        let (w, h) = (
-            (dw as f32 / scale).round() as u32,
-            (dh as f32 / scale).round() as u32,
-        );
-        if self.last_size != (dw, dh) {
-            self.last_size = (dw, dh);
-        }
-        match step {
-            Some(dt) => self.clock.advance_by(dt as f64),
-            None => {
-                self.clock.tick();
-            }
-        }
-        let previous_now = self.frame_now;
-        self.frame_now = self.clock.now();
-        self.frame_step = (self.frame_now - previous_now).clamp(0.0, 0.05) as f32;
-        let dt = step.unwrap_or(self.frame_step);
-        let now = self.frame_now;
-
-        let app = &mut self.app;
-        let Some(lane) = self.template.as_mut() else {
-            return (
-                FrameOutcome::default(),
-                ui_core::Damage::None,
-                crate::present::ImeState::default(),
-                false,
-            );
-        };
-        let damage = lane.build((w, h), scale, now, dt, pointer, |cx| {
-            match app.root(cx) {
-                crate::app::Root::Template(root) => root,
-                crate::app::Root::Element(_) => {
-                    // The window was opened on this lane, so an element root can only be a
-                    // bug in the app; painting nothing says so where a log would be missed.
-                    log::error!("ui-platform: an element root reached the template lane");
-                    Box::new(ui_core::div())
-                }
-            }
-        });
-        self.dispatched = false;
-        self.frame += 1;
-        self.time_driven = false;
-        let outcome = FrameOutcome {
-            damage: damage.clone(),
-            nodes: lane.node_count(),
-            hit: lane.hit_route(),
-            animating: lane.is_animating(),
-            cursor: lane.cursor(),
-        };
-        (outcome, damage, crate::present::ImeState::default(), false)
     }
 
     /// Give the CPU rasterizer this frame's scale and glyph atlases.
@@ -2555,24 +2478,37 @@ impl<A: App> AppLoop<A> {
     fn present(
         &mut self,
         target: &mut dyn PresentTarget,
-        pointer: Option<ui_core::geom::Point>,
+        pointer: Option<ui_core::foundation::geom::Point>,
         step: Option<f32>,
     ) -> FrameOutcome {
-        if self.template.is_some() {
-            return self.template_present(target, pointer, step);
+        if let Some(runtime) = self.template.as_mut() {
+            let app = &mut self.app;
+            let (outcome, result) = runtime.present_cpu(target, self.scale, pointer, step, |cx| {
+                retained_root(app, cx)
+            });
+            self.dispatched = false;
+            if let Err(error) = result {
+                log::error!("ui-platform: the retained frame was not presented: {error}");
+            }
+            return outcome;
         }
+        let Some(permit) = target.acquire_frame() else {
+            self.request_frame();
+            return FrameOutcome::default();
+        };
+        let _lease = permit.begin();
         let scale = self.scale;
         let (outcome, damage, ime, ime_changed) = self.begin_frame(target.size(), pointer, step);
         target.set_pointer_inside(self.pointer_inside(pointer));
         self.collect_input_areas();
         target.set_input_region(&self.input_areas);
-        target.set_cursor(outcome.cursor);
+        target.set_cursor_icon(outcome.cursor.clone());
         target.set_ime(ime);
         self.prepare_cpu_renderer(scale);
 
         // Still frames hand nothing over; an animating one must present even with no
         // damage, because the commit is what requests the callback the loop paces on.
-        if damage.is_none() && !outcome.animating && !ime_changed {
+        if damage.is_none() && !outcome.animating && !ime_changed && !target.commit_pending() {
             return outcome;
         }
 
@@ -2591,37 +2527,27 @@ impl<A: App> AppLoop<A> {
         // surface changed. Reporting only the diff would leave it showing its cached copy
         // wherever we repainted but did not report — the same class of stale-pixel bug as
         // the caching this replaced.
-        let _ = target.present(&ui_core::damage::Damage::Full);
+        match target.present(&ui_core::render::damage::Damage::Full) {
+            Ok(()) => self.canvases.painted(&canvases),
+            Err(error) => {
+                self.retain_failed_damage(damage);
+                log::error!("ui-platform: the frame was not presented: {error}");
+            }
+        }
         outcome
     }
 
-    /// The template lane's CPU frame: rasterize the lane's list when it changed.
-    fn template_present(
-        &mut self,
-        target: &mut dyn PresentTarget,
-        pointer: Option<ui_core::geom::Point>,
-        step: Option<f32>,
-    ) -> FrameOutcome {
-        let scale = self.scale;
-        let (outcome, damage, ime, ime_changed) = self.begin_frame(target.size(), pointer, step);
-        let Some(lane) = self.template.as_mut() else {
-            return outcome;
-        };
-        target.set_pointer_inside(lane.pointer_inside());
-        let areas = lane.consumer_areas();
-        target.set_input_region(&areas);
-        target.set_cursor(outcome.cursor);
-        target.set_ime(ime);
-        if damage.is_none() && !outcome.animating && !ime_changed {
-            lane.skip();
-            return outcome;
+    fn retain_failed_damage(&mut self, damage: ui_core::Damage) {
+        match damage {
+            ui_core::Damage::None => {}
+            ui_core::Damage::Full => self.damage.add_full(),
+            ui_core::Damage::Rects(rects) => {
+                for rect in rects {
+                    self.damage.add(rect);
+                }
+            }
         }
-        if let Err(error) = lane.present_cpu(&mut self.renderer, target, scale) {
-            // The gesture that runs inside this call is the one place a failed raster must
-            // not end the surface; the next turn reports it the ordinary way.
-            log::error!("ui-platform: the template frame was not presented: {error}");
-        }
-        outcome
+        self.dispatched = true;
     }
 
     /// Paint changed canvases into CPU buffers, then point the list's canvas entries at
@@ -2638,23 +2564,26 @@ impl<A: App> AppLoop<A> {
             }
             let mut pixels = ui_paint::Pixels::new(frame.size.0.max(1), frame.size.1.max(1));
             self.renderer.set_scale(1.0);
-            self.renderer
-                .render(&frame.list, &mut pixels, &ui_core::damage::Damage::Full);
+            self.renderer.render(
+                &frame.list,
+                &mut pixels,
+                &ui_core::render::damage::Damage::Full,
+            );
             let bytes = ui_paint::encode_rgba_straight(&pixels);
             self.canvas_pixels
                 .insert(frame.id.0, std::sync::Arc::new(bytes));
         }
-        self.canvases.painted(frames);
         self.renderer.set_scale(scale);
         let live: FastSet<u64> = frames.iter().map(|frame| frame.id.0).collect();
         self.canvas_pixels.retain(|id, _| live.contains(id));
         for entry in &mut self.resolved.images {
-            if let ui_core::draw::ImageSource::Canvas(id) = entry.source
+            if let ui_core::render::draw::ImageSource::Canvas(id) = entry.source
                 && let Some(bytes) = self.canvas_pixels.get(&id.0)
             {
-                entry.source = ui_core::draw::ImageSource::Pixels(std::sync::Arc::clone(bytes));
+                entry.source =
+                    ui_core::render::draw::ImageSource::Pixels(std::sync::Arc::clone(bytes));
                 // The CPU canvas holds sRGB8 whatever the picture it sampled said.
-                entry.colour = ui_core::colour::ContentColour::SDR;
+                entry.colour = ui_core::foundation::colour::ContentColour::SDR;
             }
         }
     }
@@ -2663,7 +2592,7 @@ impl<A: App> AppLoop<A> {
     pub fn build(
         &mut self,
         size: (u32, u32),
-        pointer: Option<ui_core::geom::Point>,
+        pointer: Option<ui_core::foundation::geom::Point>,
     ) -> FrameOutcome {
         self.build_step(size, pointer, None)
     }
@@ -2672,7 +2601,7 @@ impl<A: App> AppLoop<A> {
     pub fn build_with_dt(
         &mut self,
         size: (u32, u32),
-        pointer: Option<ui_core::geom::Point>,
+        pointer: Option<ui_core::foundation::geom::Point>,
         dt: f32,
     ) -> FrameOutcome {
         self.build_step(size, pointer, Some(dt.max(0.0)))
@@ -2681,9 +2610,17 @@ impl<A: App> AppLoop<A> {
     fn build_step(
         &mut self,
         (w, h): (u32, u32),
-        pointer: Option<ui_core::geom::Point>,
+        pointer: Option<ui_core::foundation::geom::Point>,
         step: Option<f32>,
     ) -> FrameOutcome {
+        if let Some(runtime) = self.template.as_mut() {
+            let app = &mut self.app;
+            let outcome = runtime.build((w, h), self.scale, pointer, step, |cx| {
+                retained_root(app, cx)
+            });
+            self.dispatched = false;
+            return outcome;
+        }
         // The sample is the surface's own; the tree's own pointer came in as events and may
         // be standing on a panel of this tree, which is a different surface. A surface has a
         // pointer only while the pointer is on it, so its sample wins when it has one, then
@@ -2790,7 +2727,7 @@ impl<A: App> AppLoop<A> {
                 .front()
                 .and_then(|fact| fact.focus.clone()),
             // An input's selection and a read-only one are never live at the same time.
-            caret: self.editing.map(|(id, sel)| (id, sel.caret)),
+            caret: self.editing.map(|(id, sel)| (id, sel.caret.offset)),
             caret_in_text,
             selection: match (self.selection, self.editing) {
                 (Some(_), _) => Rc::clone(&self.selection_spans),
@@ -2831,11 +2768,9 @@ impl<A: App> AppLoop<A> {
             scroll_requests,
             bring_requests,
             input_edits,
-            copies,
+            host_requests,
             images,
             canvases,
-            close,
-            pointer_steps,
             focus_requests,
             menu_requests,
             menu_update,
@@ -2902,7 +2837,7 @@ impl<A: App> AppLoop<A> {
                             .copied()
                             .unwrap_or_default();
                         let extent = node.scroll_extent.unwrap_or(Size::ZERO);
-                        let pad = node.box_model.padding;
+                        let pad = node.used_inset;
                         let wheel = self.scrolled_since.contains(&node.id);
                         scrolls.push(ui_core::cx::ScrollGeom {
                             id: node.id,
@@ -2983,7 +2918,7 @@ impl<A: App> AppLoop<A> {
             // Facts the app reads outside every build gate the cache as a whole: they may
             // change state that later builds read without recording it.
             if !cx.settle_outside() {
-                cx.invalidate_decls();
+                cx.invalidate_build();
             }
             let (root, app_decl, decl, time_driven, pointer_read, modifier_read) =
                 timed!("decl", {
@@ -3014,11 +2949,9 @@ impl<A: App> AppLoop<A> {
                 cx.take_scroll_requests(),
                 cx.take_bring_requests(),
                 cx.take_input_edits(),
-                cx.take_copies(),
+                cx.take_host_requests(),
                 cx.take_image_requests(),
                 cx.take_canvas_requests(),
-                cx.take_close_request(),
-                cx.take_pointer_nudges(),
                 cx.take_focus_requests(),
                 cx.take_menu_requests(),
                 cx.take_menu_update(),
@@ -3038,17 +2971,7 @@ impl<A: App> AppLoop<A> {
         // Canvases are known before paint as well: the image fingerprint hashes their
         // version, which is what makes a canvas change damage the node that draws it.
         self.canvases.declare(canvases);
-        // A control's copy button asks through the same door a shortcut uses: the platform
-        // owns the clipboard, and the host drains these after the frame.
-        for content in copies {
-            self.clipboard
-                .push(crate::clipboard::ClipboardCommand::Copy {
-                    content,
-                    kind: crate::clipboard::ClipboardKind::Selection,
-                });
-        }
-        self.close |= close;
-        self.pointer_steps = pointer_steps;
+        self.output.extend_requests(host_requests);
         // A control that read the raw pointer can change with any move of it: the loop must
         // not absorb those moves without building.
         self.pointer_read = pointer_read;
@@ -3060,21 +2983,24 @@ impl<A: App> AppLoop<A> {
             // An app that moves a scroller takes it back from a coast, exactly as a wheel does.
             self.end_motion(req.id);
             self.snap_pending.remove(&req.id);
+            let position = req
+                .options
+                .position(self.scroll_offset(req.id).unwrap_or_default());
             // Clamp to what the container can reach, as `scroll_by` does: a `scroll_to` past
             // the end used to slide past it and then be yanked back by the next layout.
             let (x, y) = match self.scroll_range(req.id) {
                 Some((clip, extent, viewport)) => (
-                    Self::in_range(req.x, clip.x, extent.w, viewport.w),
-                    Self::in_range(req.y, clip.y, extent.h, viewport.h),
+                    Self::in_range(position.x, clip.x, extent.w, viewport.w),
+                    Self::in_range(position.y, clip.y, extent.h, viewport.h),
                 ),
                 // Not a placed scroller yet: there is no range to clamp against, and the
                 // first layout's reconciliation will do it.
-                None => (req.x, req.y),
+                None => (position.x, position.y),
             };
             if !x.is_finite() || !y.is_finite() {
                 continue;
             }
-            if req.animate {
+            if req.options.behavior == ui_core::input::scroll::ScrollBehavior::Smooth {
                 self.start_settle(req.id, x, y);
             } else {
                 self.scroll_offsets
@@ -3203,10 +3129,11 @@ impl<A: App> AppLoop<A> {
         if paste_request {
             // The same fallback the keyboard route uses: with no caret, the app root takes it.
             self.paste_target = self.focused.or(self.app_root);
-            self.clipboard
-                .push(crate::clipboard::ClipboardCommand::RequestPaste {
+            self.output.push(HostOperation::Clipboard(
+                crate::clipboard::ClipboardCommand::RequestPaste {
                     kind: crate::clipboard::ClipboardKind::Selection,
-                });
+                },
+            ));
         }
         // A modal owns the keyboard, so focus must be inside it once it is laid out.
         let settled = self.settle_focus();
@@ -3248,7 +3175,7 @@ impl<A: App> AppLoop<A> {
         }
 
         // 3b. Semantic changes from live controls, now that geometry is settled.
-        let mut changes: Vec<(Id, ui_core::change::Change)> = Vec::new();
+        let mut changes: Vec<(Id, ui_core::input::change::Change)> = Vec::new();
         let inert = self.inert_ids();
         {
             let drag_owner = if info.pressed.is_some() {
@@ -3334,7 +3261,7 @@ impl<A: App> AppLoop<A> {
                     .iter()
                     .any(|(cid, _)| info.activated_path.contains(cid));
                 if !spoke {
-                    changes.push((id, ui_core::change::Change::Activated));
+                    changes.push((id, ui_core::input::change::Change::Activated));
                 }
             }
             // The menu's rows are the engine's own nodes, so the app's tree cannot speak for
@@ -3347,7 +3274,7 @@ impl<A: App> AppLoop<A> {
                     .find(|id| menu.locate(**id).is_some())
                     .copied()
             }) {
-                changes.push((id, ui_core::change::Change::Activated));
+                changes.push((id, ui_core::input::change::Change::Activated));
             }
             // A menu panel's surface was taken back by the platform or by a press outside
             // it; the panel is an engine node, so the change is the engine's to make too.
@@ -3356,13 +3283,13 @@ impl<A: App> AppLoop<A> {
                     (0..=menu.depth()).any(|depth| crate::menu::Menu::panel_id(depth) == id)
                 })
             {
-                changes.push((id, ui_core::change::Change::Dismissed));
+                changes.push((id, ui_core::input::change::Change::Dismissed));
             }
         }
         let mut changed_any = false;
         for (id, change) in changes {
             // A scroll request names no scroller: the nearest one that owns its axis takes it.
-            if let ui_core::change::Change::ScrollBy { dx, dy, owner } = change {
+            if let ui_core::input::change::Change::ScrollBy { dx, dy, owner } = change {
                 let moved = match owner {
                     Some(owner) => self.scroll_owner(owner, dx as f32, dy as f32),
                     None => self.scroll_owner_by(id, dx as f32, dy as f32),
@@ -3377,7 +3304,7 @@ impl<A: App> AppLoop<A> {
             }
             // A focus request names its target, and only a node the frame can focus may take
             // the keyboard; the app is never told.
-            if let ui_core::change::Change::Focus(target) = change {
+            if let ui_core::input::change::Change::Focus(target) = change {
                 changed_any |= self.focus_node(target);
                 continue;
             }
@@ -3385,8 +3312,8 @@ impl<A: App> AppLoop<A> {
             // pick, and a popup the platform took back is a dismissal, so neither reaches
             // the app under the menu's owner id.
             let menu_handled = match &change {
-                ui_core::change::Change::Activated => self.menu_activated(id),
-                ui_core::change::Change::Dismissed => self.menu_dismissed(id),
+                ui_core::input::change::Change::Activated => self.menu_activated(id),
+                ui_core::input::change::Change::Dismissed => self.menu_dismissed(id),
                 _ => false,
             };
             if menu_handled {
@@ -3417,7 +3344,14 @@ impl<A: App> AppLoop<A> {
             self.hit.rebuild(&self.tree, |nid| {
                 self.tree
                     .get(nid)
-                    .map(|n| Self::hit_behavior_of(n.kind, n.sense, n.disabled))
+                    .map(|n| {
+                        let behavior = Self::hit_behavior_of(n.kind, n.sense, n.disabled);
+                        if behavior == HitBehavior::Ignore && n.cursor.is_some() {
+                            HitBehavior::Cursor
+                        } else {
+                            behavior
+                        }
+                    })
                     .unwrap_or(HitBehavior::Ignore)
             })
         );
@@ -3440,7 +3374,7 @@ impl<A: App> AppLoop<A> {
         let cursor = self.resolve_cursor();
         // The caller hands this same value to the target; remembering it is what tells a
         // later move whether its shape is news.
-        self.cursor_sent = cursor;
+        self.cursor_sent = cursor.clone();
 
         // 6. Resolve text once, before damage: a changed label must dirty its node even
         // when the node's geometry did not move.
@@ -3495,15 +3429,15 @@ impl<A: App> AppLoop<A> {
     fn pointer_local(
         &self,
         pressed: Option<Id>,
-        pointer: Option<ui_core::geom::Point>,
-    ) -> Option<ui_core::geom::Point> {
+        pointer: Option<ui_core::foundation::geom::Point>,
+    ) -> Option<ui_core::foundation::geom::Point> {
         // The gesture belongs to the node that declares the drag, not to whatever is on top:
         // the topmost node is usually the thumb, which moves with the finger it measures.
         let id = self.drag_owner().or(pressed)?;
         let p = pointer?;
         let nid = self.tree.find_by_id(id)?;
         let rect = self.tree.get(nid)?.visual_rect();
-        Some(ui_core::geom::Point::new(
+        Some(ui_core::foundation::geom::Point::new(
             p.x - rect.origin.x,
             p.y - rect.origin.y,
         ))
@@ -3513,7 +3447,7 @@ impl<A: App> AppLoop<A> {
     ///
     /// The nearest ancestor-or-self that declared ink owns the press: the hit node is often
     /// a label, while the control that draws is its container.
-    fn begin_splat(&mut self, at: ui_core::geom::Point) {
+    fn begin_splat(&mut self, at: ui_core::foundation::geom::Point) {
         let Some(hit) = self.pressed else { return };
         let mut cur = self.tree.find_by_id(hit);
         while let Some(nid) = cur {
@@ -3545,7 +3479,7 @@ impl<A: App> AppLoop<A> {
 
     fn report_drag(&mut self, event: ui_core::DragEvent) -> bool {
         use ui_core::DragEvent;
-        use ui_core::change::Change;
+        use ui_core::input::change::Change;
         let mut requested = false;
         let (id, change) = match event {
             // A drag start carries no value yet: the first `Moved` says where the pointer
@@ -3608,7 +3542,9 @@ impl<A: App> AppLoop<A> {
                 // Several moves can land between frames, and a control adds `drag_step` to
                 // what it has; the frame must see the whole slice, not the last event's.
                 self.drag_step = Some(match self.drag_step {
-                    Some(prev) => ui_core::geom::Point::new(prev.x + step.x, prev.y + step.y),
+                    Some(prev) => {
+                        ui_core::foundation::geom::Point::new(prev.x + step.x, prev.y + step.y)
+                    }
                     None => step,
                 });
                 requested |= self.refresh_drag_target();
@@ -3705,10 +3641,11 @@ impl<A: App> AppLoop<A> {
         // The app's own answer is about the data it keeps, not about this.
         let mut requested = true;
         if let Some(previous) = previous {
-            requested |= self.app_changed(previous, ui_core::change::Change::DragExited);
+            requested |= self.app_changed(previous, ui_core::input::change::Change::DragExited);
         }
         if let Some(next) = next {
-            requested |= self.app_changed(next, ui_core::change::Change::DragEntered { types });
+            requested |=
+                self.app_changed(next, ui_core::input::change::Change::DragEntered { types });
         }
         requested
     }
@@ -3716,7 +3653,7 @@ impl<A: App> AppLoop<A> {
     /// Fold one phase of an operating-system drag into the loop.
     fn dnd_event(&mut self, event: ui_core::DndEvent) -> bool {
         use ui_core::DndEvent;
-        use ui_core::change::Change;
+        use ui_core::input::change::Change;
         match event {
             DndEvent::Entered {
                 pos,
@@ -3904,13 +3841,13 @@ impl<A: App> AppLoop<A> {
             // The input's caret follows the formula's new end, so the reading position and
             // the structural caret name the same place.
             if self.editing.is_some_and(|(owner, _)| owner == input) {
-                let caret = ui_core::text_input::clamp(&text, start + source.len());
+                let caret = ui_core::text::text_input::clamp(&text, start + source.len());
                 self.editing = Some((input, ui_core::TextSelection::collapsed(caret)));
             }
-            self.app_changed(input, ui_core::change::Change::Text(text));
+            self.app_changed(input, ui_core::input::change::Change::Text(text));
             return true;
         }
-        self.app_changed(id, ui_core::change::Change::Text(source));
+        self.app_changed(id, ui_core::input::change::Change::Text(source));
         true
     }
 
@@ -3982,7 +3919,7 @@ impl<A: App> AppLoop<A> {
 
     /// The surface point in `id`'s formula space: `x` from the box's left edge, `y` from
     /// the baseline, which sits one ascent below that edge.
-    fn math_space_at(&self, id: Id, p: ui_core::geom::Point) -> Option<(f32, f32)> {
+    fn math_space_at(&self, id: Id, p: ui_core::foundation::geom::Point) -> Option<(f32, f32)> {
         let nid = self.tree.find_by_id(id)?;
         let node = self.tree.get(nid)?;
         let ui_core::NodeData::Math { formula, .. } = &node.data else {
@@ -4000,7 +3937,7 @@ impl<A: App> AppLoop<A> {
 
     /// The structural caret of a formula as a surface rectangle, for the input method,
     /// which places its composition window at the caret of whatever holds the keyboard.
-    fn math_caret_rect(&self, id: Id) -> Option<ui_core::geom::Rect> {
+    fn math_caret_rect(&self, id: Id) -> Option<ui_core::foundation::geom::Rect> {
         let caret = {
             let mut edit = self.math_edit.try_borrow_mut().ok()?;
             edit.caret(id)?
@@ -4011,7 +3948,7 @@ impl<A: App> AppLoop<A> {
             return None;
         };
         let rect = node.visual_rect();
-        Some(ui_core::geom::Rect::new(
+        Some(ui_core::foundation::geom::Rect::new(
             rect.origin.x + caret.x,
             rect.origin.y + formula.ascent + caret.top,
             0.0,
@@ -4021,7 +3958,7 @@ impl<A: App> AppLoop<A> {
 
     /// A press over an edited formula places the caret at the pressed point, in the
     /// formula's own coordinates.
-    fn math_edit_place_caret(&mut self, id: Id, pos: ui_core::geom::Point) -> bool {
+    fn math_edit_place_caret(&mut self, id: Id, pos: ui_core::foundation::geom::Point) -> bool {
         let Some((x, y)) = self.math_space_at(id, pos) else {
             return false;
         };
@@ -4082,8 +4019,8 @@ impl<A: App> AppLoop<A> {
         let (anchor, caret) = offsets.unwrap_or((source.len(), source.len()));
         let select = |text: &str| {
             ui_core::TextSelection::new(
-                ui_core::text_input::clamp(text, start + anchor),
-                ui_core::text_input::clamp(text, start + caret),
+                ui_core::text::text_input::clamp(text, start + anchor),
+                ui_core::text::text_input::clamp(text, start + caret),
             )
         };
         if text[start..end] != source {
@@ -4147,7 +4084,7 @@ impl<A: App> AppLoop<A> {
                     return Some(true);
                 }
                 // Only a lone cluster typed at a caret continues a run.
-                let typing = ui_core::grapheme::next(text, 0) == text.len();
+                let typing = ui_core::text::grapheme::next(text, 0) == text.len();
                 Some(self.math_commit_structure(owner, id, start, end, typing))
             }
             ui_core::Event::Paste(content) => {
@@ -4182,27 +4119,33 @@ impl<A: App> AppLoop<A> {
         }
     }
 
-    fn app_changed(&mut self, id: Id, change: ui_core::change::Change) -> bool {
+    fn app_changed(&mut self, id: Id, change: ui_core::input::change::Change) -> bool {
         self.decls_stale = true;
         self.app.changed(id, change)
     }
 
     /// Nearest declared shape along the hovered path wins, so a child's `Arrow` stops a
     /// parent's `Grab`. Definite: no pointer, or nothing declared, means `Arrow`.
-    fn resolve_cursor(&self) -> ui_core::CursorShape {
+    fn resolve_cursor(&self) -> ui_core::CursorIcon {
         self.pointer
-            .map_or(ui_core::CursorShape::Arrow, |p| self.cursor_shape_at(p))
+            .map_or_else(ui_core::CursorIcon::default, |point| {
+                self.resolve_cursor_at(point)
+            })
+    }
+
+    fn resolve_cursor_at(&self, point: ui_core::foundation::geom::Point) -> ui_core::CursorIcon {
+        if let Some(lane) = self.template.as_ref().map(RetainedRuntime::frame) {
+            return lane.cursor_icon_at(point);
+        }
+        ui_core::CursorIcon::Shape(self.cursor_shape_at(point))
     }
 
     /// The shape the pointer shows at `p`, resolved against the last laid-out frame.
     ///
     /// Takes the point rather than reading the live one: a move has to know what shape it
     /// is moving to before it is stored, and the answer is a pixel-independent effect.
-    pub fn cursor_shape_at(&self, p: ui_core::geom::Point) -> ui_core::CursorShape {
-        if let Some(lane) = self.template.as_ref() {
-            return lane.cursor_shape_at(p);
-        }
-        let mut cur = self.hit.topmost_consumer(p);
+    pub fn cursor_shape_at(&self, p: ui_core::foundation::geom::Point) -> ui_core::CursorShape {
+        let mut cur = self.hit.topmost_cursor(p);
         while let Some(nid) = cur {
             let Some(node) = self.tree.get(nid) else {
                 break;
@@ -4217,6 +4160,11 @@ impl<A: App> AppLoop<A> {
             cur = node.parent;
         }
         ui_core::CursorShape::Arrow
+    }
+
+    /// The complete cursor request at `p`, including embedded document requests.
+    pub fn cursor_icon_at(&self, point: ui_core::foundation::geom::Point) -> ui_core::CursorIcon {
+        self.resolve_cursor_at(point)
     }
 
     /// No damage special case: changed values change primitives, which are fingerprinted.
@@ -4253,14 +4201,14 @@ impl<A: App> AppLoop<A> {
     }
 
     /// What the input declared it is for; a secret buffer overrides it at the protocol edge.
-    fn input_purpose(&self, id: Id) -> ui_core::ime::ContentPurpose {
+    fn input_purpose(&self, id: Id) -> ui_core::input::ime::ContentPurpose {
         let Some(nid) = self.tree.find_by_id(id) else {
-            return ui_core::ime::ContentPurpose::Normal;
+            return ui_core::input::ime::ContentPurpose::Normal;
         };
         self.tree
             .get(nid)
             .and_then(|node| node.data.params())
-            .map_or(ui_core::ime::ContentPurpose::Normal, |params| {
+            .map_or(ui_core::input::ime::ContentPurpose::Normal, |params| {
                 params.text_input_purpose
             })
     }
@@ -4363,10 +4311,10 @@ impl<A: App> AppLoop<A> {
             self.input_structures(owner)
         };
         let (next, caret) =
-            ui_core::text_input::edit_structural(value, range.clone(), text, &structures)
+            ui_core::text::text_input::edit_structural(value, range.clone(), text, &structures)
                 .unwrap_or_else(|| {
-                    let (cut, start) = ui_core::text_input::delete_range(value, range);
-                    ui_core::text_input::insert(&cut, start, text)
+                    let (cut, start) = ui_core::text::text_input::delete_range(value, range);
+                    ui_core::text::text_input::insert(&cut, start, text)
                 });
         Some(self.apply_edit(
             owner,
@@ -4404,7 +4352,7 @@ impl<A: App> AppLoop<A> {
         self.preedit = None;
         self.reveal = None;
         self.set_input_value(owner, &value);
-        self.app_changed(owner, ui_core::change::Change::Text(value))
+        self.app_changed(owner, ui_core::input::change::Change::Text(value))
     }
 
     /// Apply the edits a build asked for to the inputs it declared.
@@ -4427,8 +4375,8 @@ impl<A: App> AppLoop<A> {
                 continue;
             };
             let value = &*value;
-            let start = ui_core::text_input::clamp(value, edit.range.start.min(value.len()));
-            let end = ui_core::text_input::clamp(value, edit.range.end.min(value.len()));
+            let start = ui_core::text::text_input::clamp(value, edit.range.start.min(value.len()));
+            let end = ui_core::text::text_input::clamp(value, edit.range.end.min(value.len()));
             let (start, end) = if start <= end {
                 (start, end)
             } else {
@@ -4440,18 +4388,24 @@ impl<A: App> AppLoop<A> {
                 // Nobody asked for this caret to move: it follows the bytes it was on.
                 match live {
                     Some((_, held)) => ui_core::TextSelection::new(
-                        rebase_offset(held.anchor, start, end, edit.text.len()),
-                        rebase_offset(held.caret, start, end, edit.text.len()),
+                        ui_core::TextPosition::new(
+                            rebase_offset(held.anchor.offset, start, end, edit.text.len()),
+                            held.anchor.affinity,
+                        ),
+                        ui_core::TextPosition::new(
+                            rebase_offset(held.caret.offset, start, end, edit.text.len()),
+                            held.caret.affinity,
+                        ),
                     ),
                     None => ui_core::TextSelection::collapsed(start),
                 }
             } else {
                 match edit.selection {
                     Some((anchor, caret)) => ui_core::TextSelection::new(
-                        ui_core::text_input::clamp(&next, anchor.min(next.len())),
-                        ui_core::text_input::clamp(&next, caret.min(next.len())),
+                        ui_core::text::text_input::clamp(&next, anchor.min(next.len())),
+                        ui_core::text::text_input::clamp(&next, caret.min(next.len())),
                     ),
-                    None => ui_core::TextSelection::collapsed(ui_core::text_input::clamp(
+                    None => ui_core::TextSelection::collapsed(ui_core::text::text_input::clamp(
                         &next, edit.caret,
                     )),
                 }
@@ -4463,7 +4417,7 @@ impl<A: App> AppLoop<A> {
                     self.record_edit(edit.owner, &value, selection, false);
                     self.set_input_value(edit.owner, &next);
                 }
-                self.app_changed(edit.owner, ui_core::change::Change::Text(next))
+                self.app_changed(edit.owner, ui_core::input::change::Change::Text(next))
             } else {
                 self.apply_edit(edit.owner, next, selection, false)
             };
@@ -4488,16 +4442,17 @@ impl<A: App> AppLoop<A> {
             if *focus_owner != owner {
                 continue;
             }
-            let start = ui_core::text_input::clamp(buffer, start.min(buffer.len()));
-            let end = ui_core::text_input::clamp(buffer, end.min(buffer.len()));
+            let start = ui_core::text::text_input::clamp(buffer, start.min(buffer.len()));
+            let end = ui_core::text::text_input::clamp(buffer, end.min(buffer.len()));
             let (start, end) = if start <= end {
                 (start, end)
             } else {
                 (end, start)
             };
             buffer.replace_range(start..end, text);
-            selection.anchor = rebase_offset(selection.anchor, start, end, text.len());
-            selection.caret = rebase_offset(selection.caret, start, end, text.len());
+            selection.anchor.offset =
+                rebase_offset(selection.anchor.offset, start, end, text.len());
+            selection.caret.offset = rebase_offset(selection.caret.offset, start, end, text.len());
         }
     }
 
@@ -4569,8 +4524,14 @@ impl<A: App> AppLoop<A> {
         history.typing = false;
         let restored = snapshot.value;
         let restored_selection = ui_core::TextSelection::new(
-            ui_core::text_input::clamp(&restored, snapshot.selection.anchor),
-            ui_core::text_input::clamp(&restored, snapshot.selection.caret),
+            ui_core::TextPosition::new(
+                ui_core::text::text_input::clamp(&restored, snapshot.selection.anchor.offset),
+                snapshot.selection.anchor.affinity,
+            ),
+            ui_core::TextPosition::new(
+                ui_core::text::text_input::clamp(&restored, snapshot.selection.caret.offset),
+                snapshot.selection.caret.affinity,
+            ),
         );
         self.editing = Some((owner, restored_selection));
         // The restored bytes are not the ones a composition's offsets named.
@@ -4578,7 +4539,7 @@ impl<A: App> AppLoop<A> {
         self.reveal = None;
         self.set_input_value(owner, &restored);
         Some((
-            self.app_changed(owner, ui_core::change::Change::Text(restored)),
+            self.app_changed(owner, ui_core::input::change::Change::Text(restored)),
             true,
         ))
     }
@@ -4599,7 +4560,7 @@ impl<A: App> AppLoop<A> {
     }
 
     /// The text primitive a node paints, sized exactly as the paint path sizes it.
-    fn text_prim_of(&self, id: Id) -> Option<ui_core::draw::TextPrim> {
+    fn text_prim_of(&self, id: Id) -> Option<ui_core::render::draw::TextPrim> {
         let node = self
             .tree
             .find_by_id(id)
@@ -4608,15 +4569,16 @@ impl<A: App> AppLoop<A> {
             return None;
         };
         let wrap = ui_core::content::resolve_wrap_width(
-            ui_core::content::Content::wrap_width(&node.data),
+            Content::wrap_width(&node.data),
             node.rect.size.w,
-            node.box_model.padding,
+            node.used_inset,
         );
-        Some(ui_core::draw::TextPrim {
+        Some(ui_core::render::draw::TextPrim {
+            decorations: Default::default(),
             block: block.clone(),
             origin: text_origin(node),
             max_width: wrap,
-            layout: ui_core::content::Content::inline_layout(&node.data).cloned(),
+            layout: Content::inline_layout(&node.data).cloned(),
             height: text_height(node),
             ink: *ink,
             caret: None,
@@ -4712,7 +4674,11 @@ impl<A: App> AppLoop<A> {
     ///
     /// A point in the gap between blocks has no width of its own, so vertical distance
     /// decides first and horizontal distance only breaks a tie.
-    fn view_at_point(&self, views: &[InputView], p: ui_core::geom::Point) -> Option<InputView> {
+    fn view_at_point(
+        &self,
+        views: &[InputView],
+        p: ui_core::foundation::geom::Point,
+    ) -> Option<InputView> {
         let rect_of = |view: &InputView| {
             self.tree
                 .find_by_id(view.node)
@@ -4762,9 +4728,9 @@ impl<A: App> AppLoop<A> {
             .clone()
             .filter(|(id, _)| *id == owner)
             .map(|(_, p)| p);
-        let at = sel.caret + preedit.as_ref().map_or(0, |p| p.cursor);
+        let at = sel.caret.offset + preedit.as_ref().map_or(0, |p| p.cursor);
         let cursor = match self.input_views(owner) {
-            Some(views) => view_of(&views, sel.caret).and_then(|view| {
+            Some(views) => view_of(&views, sel.caret.offset).and_then(|view| {
                 // A formula's caret is its structure's, so the composition sits there.
                 if self.is_math_node(view.node) {
                     return self.math_caret_rect(view.node);
@@ -4775,22 +4741,26 @@ impl<A: App> AppLoop<A> {
                     .caret_rect(&prim, at - view.base, self.scale)
             }),
             None => self
-                .input_text_node(owner, &value, preedit.as_ref(), sel.caret)
+                .input_text_node(owner, &value, preedit.as_ref(), sel.caret.offset)
                 .and_then(|text| self.text_prim_of(text))
                 .and_then(|prim| self.text.borrow_mut().caret_rect(&prim, at, self.scale)),
         };
         let hidden = self.hidden_input(owner);
         crate::present::ImeState {
+            session: None,
+            reset_generation: 0,
             // No rect from this frame means no enable: a stale rectangle is the bug §6 names.
             enabled: cursor.is_some(),
             cursor,
             hidden,
+            sensitive: hidden || self.input_purpose(owner).sensitive(),
             purpose: self.input_purpose(owner),
             // A window, never the file: one request carries the surrounding text, and a
             // document past the protocol's 4000 bytes aborts the Wayland connection. A
             // secret buffer is not sent at all: an input method may keep what it is given.
-            surrounding: (!hidden)
-                .then(|| crate::present::surrounding_window(&value, sel.caret, sel.anchor)),
+            surrounding: (!hidden && !self.input_purpose(owner).sensitive()).then(|| {
+                crate::present::surrounding_window(&value, sel.caret.offset, sel.anchor.offset)
+            }),
         }
     }
 
@@ -4806,20 +4776,20 @@ impl<A: App> AppLoop<A> {
             .clone()
             .filter(|(id, _)| *id == owner)
             .map(|(_, p)| p);
-        let at = sel.caret + preedit.as_ref().map_or(0, |p| p.cursor);
+        let at = sel.caret.offset + preedit.as_ref().map_or(0, |p| p.cursor);
         let mut prim;
         if let Some(views) = self.input_views(owner) {
             // The caret scrolls its own block into view; another block's x means nothing here.
-            let view = view_of(&views, sel.caret)?;
+            let view = view_of(&views, sel.caret.offset)?;
             let mut prim = self.text_prim_of(view.node)?;
-            prim.origin = ui_core::geom::Point::new(0.0, 0.0);
+            prim.origin = ui_core::foundation::geom::Point::new(0.0, 0.0);
             let caret = self
                 .text
                 .borrow_mut()
                 .caret_rect(&prim, at - view.base, self.scale)?;
             return Some((view.node, caret.origin.x));
         }
-        let text = match self.input_text_node(owner, &value, preedit.as_ref(), sel.caret) {
+        let text = match self.input_text_node(owner, &value, preedit.as_ref(), sel.caret.offset) {
             Some(text) => {
                 self.input_text_cache = Some((owner, text));
                 prim = self.text_prim_of(text)?;
@@ -4833,8 +4803,13 @@ impl<A: App> AppLoop<A> {
                     .as_ref()
                     .filter(|(o, _)| *o == owner)?;
                 prim = self.text_prim_of(text)?;
-                let style = prim.block.runs.first().map(|r| r.style).unwrap_or_default();
-                let composed = composed_input(&value, preedit.as_ref(), sel.caret);
+                let style = prim
+                    .block
+                    .runs
+                    .first()
+                    .map(|r| r.style.clone())
+                    .unwrap_or_default();
+                let composed = composed_input(&value, preedit.as_ref(), sel.caret.offset);
                 let block = std::sync::Arc::make_mut(&mut prim.block);
                 block.runs = vec![ui_core::text::TextRun::new(composed, style)];
                 block.atoms.clear();
@@ -4842,13 +4817,13 @@ impl<A: App> AppLoop<A> {
                 text
             }
         };
-        prim.origin = ui_core::geom::Point::new(0.0, 0.0);
+        prim.origin = ui_core::foundation::geom::Point::new(0.0, 0.0);
         let caret = self.text.borrow_mut().caret_rect(&prim, at, self.scale)?;
         Some((text, caret.origin.x))
     }
 
     /// The byte offset in `id`'s text nearest to a surface point.
-    fn text_index_at(&mut self, id: Id, p: ui_core::geom::Point) -> Option<usize> {
+    fn text_index_at(&mut self, id: Id, p: ui_core::foundation::geom::Point) -> Option<usize> {
         let prim = self.text_prim_of(id)?;
         Some(self.text.borrow_mut().index_at(&prim, p, self.scale))
     }
@@ -4949,7 +4924,7 @@ impl<A: App> AppLoop<A> {
 
     /// The selectable text block whose rectangle contains `p`, deepest first. A press on a
     /// block wrapped in a row answers with the block even though the row owns the point.
-    fn selectable_block_at(&self, p: ui_core::geom::Point) -> Option<Id> {
+    fn selectable_block_at(&self, p: ui_core::foundation::geom::Point) -> Option<Id> {
         let mut found: Option<Id> = None;
         for nid in self.tree.walk() {
             let Some(node) = self.tree.get(nid) else {
@@ -4967,7 +4942,7 @@ impl<A: App> AppLoop<A> {
     }
 
     /// The selectable text block under `p`, when the topmost thing there is one.
-    fn selectable_text_at(&self, p: ui_core::geom::Point) -> Option<Id> {
+    fn selectable_text_at(&self, p: ui_core::foundation::geom::Point) -> Option<Id> {
         self.hit
             .topmost_consumer(p)
             .and_then(|nid| self.tree.get(nid).map(|n| n.id))
@@ -4979,7 +4954,11 @@ impl<A: App> AppLoop<A> {
     /// Two presses join when the desktop's gap and rectangle both hold; a press outside
     /// either starts a new burst, as every desktop does. The count keeps climbing, so a
     /// third press in the same place reads 3 rather than starting over.
-    fn click_burst(&mut self, button: ui_core::PointerButton, at: ui_core::geom::Point) -> u32 {
+    fn click_burst(
+        &mut self,
+        button: ui_core::PointerButton,
+        at: ui_core::foundation::geom::Point,
+    ) -> u32 {
         let index = match button {
             ui_core::PointerButton::Primary => 0,
             ui_core::PointerButton::Secondary => 1,
@@ -5008,7 +4987,7 @@ impl<A: App> AppLoop<A> {
     fn begin_selection(
         &mut self,
         node: Id,
-        at: ui_core::geom::Point,
+        at: ui_core::foundation::geom::Point,
         extend: bool,
         clicks: u32,
     ) -> bool {
@@ -5021,7 +5000,7 @@ impl<A: App> AppLoop<A> {
         let double = !extend && clicks == 2;
         let ends = if double {
             let value = self.text_value(node).unwrap_or_default();
-            let word = ui_core::text_input::word_at(&value, index);
+            let word = ui_core::text::text_input::word_at(&value, index);
             SelectionEnds {
                 anchor: (node, word.start),
                 head: (node, word.end),
@@ -5058,7 +5037,7 @@ impl<A: App> AppLoop<A> {
     /// paragraph keeps selecting into the next one. Over anything else it stays where it
     /// was: the gap between two blocks keeps the last block's bytes rather than emptying
     /// the selection.
-    fn extend_selection(&mut self, p: ui_core::geom::Point) -> bool {
+    fn extend_selection(&mut self, p: ui_core::foundation::geom::Point) -> bool {
         let Some(anchor) = self.select_drag else {
             return false;
         };
@@ -5085,7 +5064,7 @@ impl<A: App> AppLoop<A> {
     /// The payload is the same text Copy would place on the clipboard, so the two can
     /// never disagree about what "the selection" is. The image is cut from the selection's
     /// own fragments — the selected lines, not the block around them.
-    fn begin_text_drag(&mut self, node: Id, at: ui_core::geom::Point) -> bool {
+    fn begin_text_drag(&mut self, node: Id, at: ui_core::foundation::geom::Point) -> bool {
         let Some(text) = self.selected_text() else {
             return false;
         };
@@ -5138,10 +5117,10 @@ impl<A: App> AppLoop<A> {
         let rank = blocks.iter().position(|(block, _)| *block == ends.head.0)?;
         let block = blocks[rank].0;
         let value = self.text_value(block)?;
-        let head = ui_core::text_input::clamp(&value, ends.head.1);
+        let head = ui_core::text::text_input::clamp(&value, ends.head.1);
         let (index, block) = match id {
             S::EXTEND_LEFT => {
-                let prev = ui_core::text_input::moved(&value, head, -1);
+                let prev = ui_core::text::text_input::moved(&value, head, -1);
                 if prev == head && head == 0 && rank > 0 {
                     let (previous, previous_len) = blocks[rank - 1];
                     (previous_len, previous)
@@ -5150,7 +5129,7 @@ impl<A: App> AppLoop<A> {
                 }
             }
             S::EXTEND_RIGHT => {
-                let next = ui_core::text_input::moved(&value, head, 1);
+                let next = ui_core::text::text_input::moved(&value, head, 1);
                 if next == head && head == value.len() && rank + 1 < blocks.len() {
                     (0, blocks[rank + 1].0)
                 } else {
@@ -5158,7 +5137,7 @@ impl<A: App> AppLoop<A> {
                 }
             }
             S::EXTEND_WORD_LEFT => {
-                let prev = ui_core::text_input::step_word(&value, head, -1);
+                let prev = ui_core::text::text_input::step_word(&value, head, -1);
                 if prev == head && head == 0 && rank > 0 {
                     let (previous, previous_len) = blocks[rank - 1];
                     (previous_len, previous)
@@ -5167,7 +5146,7 @@ impl<A: App> AppLoop<A> {
                 }
             }
             S::EXTEND_WORD_RIGHT => {
-                let next = ui_core::text_input::step_word(&value, head, 1);
+                let next = ui_core::text::text_input::step_word(&value, head, 1);
                 if next == head && head == value.len() && rank + 1 < blocks.len() {
                     (0, blocks[rank + 1].0)
                 } else {
@@ -5203,7 +5182,7 @@ impl<A: App> AppLoop<A> {
         let value = self.text_input_value(owner)?;
         let (caret, preedit) = match self.editing.filter(|(o, _)| *o == owner) {
             Some((_, sel)) => (
-                sel.caret,
+                sel.caret.offset,
                 self.preedit
                     .as_ref()
                     .filter(|(id, _)| *id == owner)
@@ -5218,7 +5197,7 @@ impl<A: App> AppLoop<A> {
     ///
     /// A multi-block input answers in buffer space: the point names a view, the view
     /// names a byte in its own text, and the offset is that byte plus the view's base.
-    fn input_index_at(&mut self, owner: Id, p: ui_core::geom::Point) -> Option<usize> {
+    fn input_index_at(&mut self, owner: Id, p: ui_core::foundation::geom::Point) -> Option<usize> {
         if let Some(views) = self.input_views(owner) {
             let view = self.view_at_point(&views, p)?;
             // A view that draws nothing — a list marker while the caret is away from its
@@ -5248,7 +5227,7 @@ impl<A: App> AppLoop<A> {
     }
 
     /// Extend the input's selection to the pointer, if an editing drag is running.
-    fn extend_editing(&mut self, p: ui_core::geom::Point) -> bool {
+    fn extend_editing(&mut self, p: ui_core::foundation::geom::Point) -> bool {
         let Some(owner) = self.editing_drag else {
             return false;
         };
@@ -5259,10 +5238,10 @@ impl<A: App> AppLoop<A> {
         let Some((_, selection)) = self.editing.as_mut() else {
             return false;
         };
-        if selection.caret == index {
+        if selection.caret.offset == index {
             return false;
         }
-        selection.caret = index;
+        selection.caret = index.into();
         true
     }
 
@@ -5280,13 +5259,13 @@ impl<A: App> AppLoop<A> {
         self.end_typing_run(owner);
         self.goal_x = None;
         let value = self.text_input_value(owner).unwrap_or_default();
-        let hidden = self.input_hidden_ranges(owner, &value, sel.caret);
+        let hidden = self.input_hidden_ranges(owner, &value, sel.caret.offset);
         let views = self.input_views(owner);
         let step = |at: usize| {
             let at = if self.modifiers.shift {
-                ui_core::text_input::step_word(&value, at, delta)
+                ui_core::text::text_input::step_word(&value, at, delta)
             } else {
-                ui_core::text_input::moved(&value, at, delta)
+                ui_core::text::text_input::moved(&value, at, delta)
             };
             let at = past_hidden(&hidden, at, delta);
             match views.as_deref() {
@@ -5295,12 +5274,12 @@ impl<A: App> AppLoop<A> {
             }
         };
         let next = if self.modifiers.shift {
-            ui_core::TextSelection::new(sel.anchor, step(sel.caret))
+            ui_core::TextSelection::new(sel.anchor, step(sel.caret.offset))
         } else if !sel.is_collapsed() {
             let range = sel.range();
             ui_core::TextSelection::collapsed(if delta < 0 { range.start } else { range.end })
         } else {
-            ui_core::TextSelection::collapsed(step(sel.caret))
+            ui_core::TextSelection::collapsed(step(sel.caret.offset))
         };
         self.editing = Some((owner, next));
         next != sel
@@ -5309,14 +5288,14 @@ impl<A: App> AppLoop<A> {
     /// Extend the selection one character from its caret, keeping the anchor.
     fn extend_char_editing(&mut self, delta: isize) -> bool {
         self.extend_editing_by(delta, |value, caret| {
-            ui_core::text_input::moved(value, caret, delta)
+            ui_core::text::text_input::moved(value, caret, delta)
         })
     }
 
     /// Extend the selection one word from its caret, keeping the anchor.
     fn extend_word_editing(&mut self, delta: isize) -> bool {
         self.extend_editing_by(delta, |value, caret| {
-            ui_core::text_input::step_word(value, caret, delta)
+            ui_core::text::text_input::step_word(value, caret, delta)
         })
     }
 
@@ -5328,8 +5307,8 @@ impl<A: App> AppLoop<A> {
         self.end_typing_run(owner);
         self.goal_x = None;
         let value = self.text_input_value(owner).unwrap_or_default();
-        let hidden = self.input_hidden_ranges(owner, &value, sel.caret);
-        let at = past_hidden(&hidden, step(&value, sel.caret), delta);
+        let hidden = self.input_hidden_ranges(owner, &value, sel.caret.offset);
+        let at = past_hidden(&hidden, step(&value, sel.caret.offset), delta);
         let at = match self.input_views(owner).as_deref() {
             Some(views) => snap_to_drawn(views, at, delta),
             None => at,
@@ -5435,12 +5414,12 @@ impl<A: App> AppLoop<A> {
         let views = self.input_views(owner);
         let (text, base, len) = match views.as_deref() {
             Some(views) => {
-                let view =
-                    view_of(views, sel.caret).or_else(|| nearest_view(views, sel.caret, delta))?;
+                let view = view_of(views, sel.caret.offset)
+                    .or_else(|| nearest_view(views, sel.caret.offset, delta))?;
                 (view.node, view.base, view.len)
             }
             None => {
-                let text = self.input_text_node(owner, &value, None, sel.caret)?;
+                let text = self.input_text_node(owner, &value, None, sel.caret.offset)?;
                 (text, 0, value.len())
             }
         };
@@ -5448,7 +5427,7 @@ impl<A: App> AppLoop<A> {
         // A caret can stand on a byte no view draws — the break between two blocks, the
         // line a quote's `> ` opens — so it is measured at the nearest drawn offset of the
         // view it belongs to rather than by subtracting a base it may sit before.
-        let caret_local = sel.caret.saturating_sub(base).min(len);
+        let caret_local = sel.caret.offset.saturating_sub(base).min(len);
         let caret = match prim {
             Some(ref prim) => self
                 .text
@@ -5462,7 +5441,7 @@ impl<A: App> AppLoop<A> {
         // the box is centred on the point, so its left edge lies half a caret inside the
         // marker cell a step should land past.
         let goal = self.goal_x.unwrap_or(caret.origin.x + caret.size.w * 0.5);
-        let mut at = sel.caret;
+        let mut at = sel.caret.offset;
         // A step past the view's own last line ran out of lines in it: continue on the
         // nearest line past it in the direction of travel. A line, not the next view in
         // source order: a row's marker cells share its line, and the step belongs to the
@@ -5505,7 +5484,7 @@ impl<A: App> AppLoop<A> {
                     };
                     self.text.borrow_mut().index_at(
                         &prim,
-                        ui_core::geom::Point::new(goal, y),
+                        ui_core::foundation::geom::Point::new(goal, y),
                         self.scale,
                     )
                 }
@@ -5522,14 +5501,14 @@ impl<A: App> AppLoop<A> {
                     } else {
                         rect.origin.y + 1.0
                     };
-                    self.math_space_at(view.node, ui_core::geom::Point::new(goal, y))
+                    self.math_space_at(view.node, ui_core::foundation::geom::Point::new(goal, y))
                         .and_then(|(x, y)| self.math_offset_at(view.node, x, y))
                         .unwrap_or(view.len)
                 }
             };
             at = view.base + local.min(view.len);
         }
-        if at == sel.caret {
+        if at == sel.caret.offset {
             return None;
         }
         self.goal_x = Some(goal);
@@ -5658,12 +5637,12 @@ impl<A: App> AppLoop<A> {
         // A control that owns focus outranks the hit chain, which outranks the app.
         if let Some((id, shortcut)) = self.shortcut_in_focus(key, mods) {
             self.queue_shortcut(id, shortcut);
-            let changed = self.app_changed(id, ui_core::change::Change::Shortcut(shortcut));
+            let changed = self.app_changed(id, ui_core::input::change::Change::Shortcut(shortcut));
             return Some((changed, false));
         }
         if let Some((id, shortcut)) = self.shortcut_in_hit_chain(key, mods) {
             self.queue_shortcut(id, shortcut);
-            let changed = self.app_changed(id, ui_core::change::Change::Shortcut(shortcut));
+            let changed = self.app_changed(id, ui_core::input::change::Change::Shortcut(shortcut));
             return Some((changed, false));
         }
         // A caret owns the keys that type into it and move it: an app binding for a plain
@@ -5712,7 +5691,10 @@ impl<A: App> AppLoop<A> {
     }
 
     /// The menu a secondary press at `p` opens: the nearest declaring node, plus text rows.
-    fn menu_for(&mut self, p: ui_core::geom::Point) -> Option<(Id, Vec<ui_core::MenuItem>)> {
+    fn menu_for(
+        &mut self,
+        p: ui_core::foundation::geom::Point,
+    ) -> Option<(Id, Vec<ui_core::MenuItem>)> {
         let hit = self
             .hit
             .topmost_consumer(p)
@@ -5797,7 +5779,7 @@ impl<A: App> AppLoop<A> {
     }
 
     /// Open the declared menu at `p`; a stale menu closes first.
-    fn open_menu(&mut self, p: ui_core::geom::Point) -> bool {
+    fn open_menu(&mut self, p: ui_core::foundation::geom::Point) -> bool {
         self.close_menu();
         let Some((owner, items)) = self.menu_for(p) else {
             return false;
@@ -5812,7 +5794,7 @@ impl<A: App> AppLoop<A> {
     pub fn open_menu_at(
         &mut self,
         owner: Id,
-        at: ui_core::geom::Point,
+        at: ui_core::foundation::geom::Point,
         items: Vec<ui_core::menu::MenuItem>,
     ) -> bool {
         if !menu_has_rows(&items) {
@@ -5842,7 +5824,7 @@ impl<A: App> AppLoop<A> {
     fn show_menu(
         &mut self,
         owner: Id,
-        at: ui_core::geom::Point,
+        at: ui_core::foundation::geom::Point,
         items: Vec<ui_core::menu::MenuItem>,
     ) -> bool {
         if !menu_has_rows(&items) {
@@ -5862,7 +5844,7 @@ impl<A: App> AppLoop<A> {
         };
         self.decls_stale = true;
         self.dispatched = true;
-        self.app_changed(menu.owner, ui_core::change::Change::MenuClosed);
+        self.app_changed(menu.owner, ui_core::input::change::Change::MenuClosed);
         true
     }
 
@@ -5889,7 +5871,7 @@ impl<A: App> AppLoop<A> {
                 self.run_builtin(id);
                 true
             }
-            None => self.app_changed(menu.owner, ui_core::change::Change::MenuItem(item)),
+            None => self.app_changed(menu.owner, ui_core::input::change::Change::MenuItem(item)),
         }
     }
 
@@ -6057,7 +6039,7 @@ impl<A: App> AppLoop<A> {
 
     /// The level a press asks to close: the popup stack is one menu, so only a press
     /// outside every open panel closes it all.
-    fn menu_dismissal(&self, at: ui_core::geom::Point, depth: usize) -> Option<Id> {
+    fn menu_dismissal(&self, at: ui_core::foundation::geom::Point, depth: usize) -> Option<Id> {
         let contains = |level: usize| {
             self.tree
                 .find_by_id(crate::menu::Menu::panel_id(level))
@@ -6091,7 +6073,8 @@ impl<A: App> AppLoop<A> {
                 .filter(|menu| !menu.is_empty())
             {
                 let owner = node.id;
-                let at = ui_core::geom::Point::new(node.rect.origin.x, node.rect.max_y());
+                let at =
+                    ui_core::foundation::geom::Point::new(node.rect.origin.x, node.rect.max_y());
                 let items = items.clone();
                 return self.show_menu(owner, at, items);
             }
@@ -6168,7 +6151,10 @@ fn menu_level_decl(
             grow_y: Grow::No,
         })
         .padding(Insets::new(0.0, style.pad_y, 0.0, style.pad_y))
-        .background(style.surface, ui_core::geom::Corners::all(style.radius))
+        .background(
+            style.surface,
+            ui_core::foundation::geom::Corners::all(style.radius),
+        )
         // The style names the falloff; the lift follows it as MD3's own elevation does.
         .shadow(ui_core::tree::ShadowSpec::black(
             style.shadow,
@@ -6213,7 +6199,7 @@ fn menu_level_decl(
         panel = panel.enter(ui_core::tree::Presence::slide(
             crate::menu::ENTRANCE,
             0.0,
-            ui_core::geom::Point::new(0.0, -height * 0.5),
+            ui_core::foundation::geom::Point::new(0.0, -height * 0.5),
         ));
     }
     if let Some(child) = level.child.as_mut() {
@@ -6252,7 +6238,10 @@ fn menu_row(
             .cursor(ui_core::CursorShape::PointingHand);
     }
     if hovered && item.enabled {
-        row = row.background(style.hover, ui_core::geom::Corners::all(style.radius));
+        row = row.background(
+            style.hover,
+            ui_core::foundation::geom::Corners::all(style.radius),
+        );
     }
     if let Some(width) = check {
         row = row.child(menu_check(
@@ -6380,7 +6369,7 @@ fn menu_strip_cell(
             height: AxisSize::fixed(style.compact_height),
             // A zero basis is what makes the cells equal; a content basis would start each
             // at its own label's width and grow by the same slack from there.
-            grow_x: Grow::Split(1),
+            grow_x: Grow::Split(1.0),
             grow_y: Grow::No,
         })
         .stack_align(OverlayAlign::Center);
@@ -6390,7 +6379,10 @@ fn menu_strip_cell(
             .cursor(ui_core::CursorShape::PointingHand);
     }
     if hovered && item.enabled {
-        cell = cell.background(style.hover, ui_core::geom::Corners::all(style.radius));
+        cell = cell.background(
+            style.hover,
+            ui_core::foundation::geom::Corners::all(style.radius),
+        );
     }
     let mut body = Decl::container(id.with("body"), NodeKind::Column)
         .size(SizeClass {
@@ -6447,7 +6439,7 @@ fn menu_separator(id: Id, style: &crate::menu::MenuStyle) -> Decl {
             grow_x: Grow::Yes,
             grow_y: Grow::No,
         })
-        .background(style.muted, ui_core::geom::Corners::ZERO);
+        .background(style.muted, ui_core::foundation::geom::Corners::ZERO);
     Decl::container(id, NodeKind::Column)
         .size(SizeClass {
             width: AxisSize::fill(0.0, f32::INFINITY),
@@ -6631,10 +6623,11 @@ impl<A: App> AppLoop<A> {
             // The app's own root, not the surface wrapper the menu hangs beside. A caret
             // does not take this away: a file list is not text, and the caret would drop it.
             self.paste_target = self.focused.or(self.app_root);
-            self.clipboard
-                .push(crate::clipboard::ClipboardCommand::RequestPaste {
+            self.output.push(HostOperation::Clipboard(
+                crate::clipboard::ClipboardCommand::RequestPaste {
                     kind: crate::clipboard::ClipboardKind::Selection,
-                });
+                },
+            ));
             return Some((self.editing.is_some(), false));
         }
         let (owner, sel) = self.editing?;
@@ -6644,11 +6637,11 @@ impl<A: App> AppLoop<A> {
             S::DELETE_FORWARD => {
                 let value = self.text_input_value(owner)?;
                 let range = if sel.is_collapsed() {
-                    let next = ui_core::text_input::moved(&value, sel.caret, 1);
-                    if next == sel.caret {
+                    let next = ui_core::text::text_input::moved(&value, sel.caret.offset, 1);
+                    if next == sel.caret.offset {
                         return Some((false, false));
                     }
-                    sel.caret..next
+                    sel.caret.offset..next
                 } else {
                     sel.range()
                 };
@@ -6659,17 +6652,24 @@ impl<A: App> AppLoop<A> {
             }
             S::HOME | S::EXTEND_HOME => {
                 let value = self.text_input_value(owner).unwrap_or_default();
-                let start = line_bounds(&value, sel.caret).0;
+                let start = line_bounds(&value, sel.caret.offset).0;
                 // The first stop is where the line's text begins: leading indentation is
                 // bytes the line spells, not something the caret edits by default. Pressing
                 // Home again reaches the line's first byte, where those bytes are edited.
                 let first = first_non_space(&value, start);
-                let line = if sel.caret == first { start } else { first };
+                let line = if sel.caret.offset == first {
+                    start
+                } else {
+                    first
+                };
                 Some((self.jump_editing(line), false))
             }
             S::END | S::EXTEND_END => {
                 let value = self.text_input_value(owner).unwrap_or_default();
-                Some((self.jump_editing(line_bounds(&value, sel.caret).1), false))
+                Some((
+                    self.jump_editing(line_bounds(&value, sel.caret.offset).1),
+                    false,
+                ))
             }
             S::DOCUMENT_HOME | S::EXTEND_DOCUMENT_HOME => Some((self.jump_editing(0), false)),
             S::DOCUMENT_END | S::EXTEND_DOCUMENT_END => {
@@ -6701,11 +6701,12 @@ impl<A: App> AppLoop<A> {
         let Some(text) = text else {
             return false;
         };
-        self.clipboard
-            .push(crate::clipboard::ClipboardCommand::Copy {
-                content: ui_core::clipboard::ClipboardContent::Text(text),
+        self.output.push(HostOperation::Clipboard(
+            crate::clipboard::ClipboardCommand::Copy {
+                content: ui_core::input::clipboard::ClipboardContent::Text(text),
                 kind: crate::clipboard::ClipboardKind::Selection,
-            });
+            },
+        ));
         if cut {
             self.math_edit_reported(id);
         }
@@ -6725,8 +6726,8 @@ impl<A: App> AppLoop<A> {
             };
             let range = span.range();
             let (a, b) = (
-                ui_core::text_input::clamp(&value, range.start),
-                ui_core::text_input::clamp(&value, range.end),
+                ui_core::text::text_input::clamp(&value, range.start),
+                ui_core::text::text_input::clamp(&value, range.end),
             );
             if a < b {
                 parts.push(value[a..b].to_string());
@@ -6755,21 +6756,24 @@ impl<A: App> AppLoop<A> {
             };
             let range = sel.range();
             let (a, b) = (
-                ui_core::text_input::clamp(&value, range.start),
-                ui_core::text_input::clamp(&value, range.end),
+                ui_core::text::text_input::clamp(&value, range.start),
+                ui_core::text::text_input::clamp(&value, range.end),
             );
             if a == b {
                 return false;
             }
-            self.clipboard
-                .push(crate::clipboard::ClipboardCommand::Copy {
-                    content: ui_core::clipboard::ClipboardContent::Text(value[a..b].to_string()),
+            self.output.push(HostOperation::Clipboard(
+                crate::clipboard::ClipboardCommand::Copy {
+                    content: ui_core::input::clipboard::ClipboardContent::Text(
+                        value[a..b].to_string(),
+                    ),
                     kind,
-                });
+                },
+            ));
             if !cut {
                 return true;
             }
-            let (next, caret) = ui_core::text_input::delete_range(&value, a..b);
+            let (next, caret) = ui_core::text::text_input::delete_range(&value, a..b);
             return self.apply_edit(owner, next, ui_core::TextSelection::collapsed(caret), false);
         }
         // A read-only selection can be copied, never cut: nothing owns its text.
@@ -6781,11 +6785,12 @@ impl<A: App> AppLoop<A> {
         let Some(text) = self.selected_text() else {
             return false;
         };
-        self.clipboard
-            .push(crate::clipboard::ClipboardCommand::Copy {
-                content: ui_core::clipboard::ClipboardContent::Text(text),
+        self.output.push(HostOperation::Clipboard(
+            crate::clipboard::ClipboardCommand::Copy {
+                content: ui_core::input::clipboard::ClipboardContent::Text(text),
                 kind,
-            });
+            },
+        ));
         true
     }
 
@@ -6826,8 +6831,14 @@ impl<A: App> AppLoop<A> {
             (
                 owner,
                 ui_core::TextSelection::new(
-                    ui_core::text_input::clamp(&value, sel.anchor),
-                    ui_core::text_input::clamp(&value, sel.caret),
+                    ui_core::TextPosition::new(
+                        ui_core::text::text_input::clamp(&value, sel.anchor.offset),
+                        sel.anchor.affinity,
+                    ),
+                    ui_core::TextPosition::new(
+                        ui_core::text::text_input::clamp(&value, sel.caret.offset),
+                        sel.caret.affinity,
+                    ),
                 ),
             )
         });
@@ -6836,27 +6847,42 @@ impl<A: App> AppLoop<A> {
     /// Feed one input event; returns true when a repaint is needed.
     ///
     /// Hit testing uses the last laid-out frame, because input arrives between frames.
-    /// Hold or release this surface's input, as a modal dialog of it does.
+    /// Filter or restore delivered engine input while a modal child is live.
     ///
-    /// A blocked surface still builds frames: only the events are dropped, so it stays
-    /// painted behind the dialog instead of freezing on its last frame.
+    /// Platform policy remains the backend's. A filtered surface still builds frames:
+    /// only delivered events are dropped, so it stays painted behind the dialog instead
+    /// of freezing on its last frame.
     pub fn set_input_blocked(&mut self, blocked: bool) {
         self.input_blocked = blocked;
-        if let Some(lane) = self.template.as_mut() {
+        if let Some(lane) = self.template_mut() {
             lane.set_blocked(blocked);
         }
     }
 
     pub fn dispatch(&mut self, event: ui_core::Event) -> bool {
-        if let Some(lane) = self.template.as_mut() {
-            let ran = lane.handle(&event);
-            // The lane asks for a frame when routing moved or a handler wrote a signal;
-            // the loop reads the same flag for both lanes.
-            self.dispatched |= lane.is_dirty();
-            return ran;
+        if let Some(runtime) = self.template.as_mut() {
+            let app = &mut self.app;
+            return runtime.dispatch_with(event, |cx| retained_root(app, cx));
         }
         if self.input_blocked {
             return false;
+        }
+        if let ui_core::Event::TextInput { input, .. } = event {
+            return self.dispatch(input.into_event());
+        }
+        if let ui_core::Event::Ime(update) = event {
+            let mut changed = self.dispatch(ui_core::Event::Preedit(None));
+            if let Some(delete) = update.delete {
+                changed |= self.dispatch(ui_core::Event::DeleteSurrounding {
+                    before: delete.before,
+                    after: delete.after,
+                });
+            }
+            if let Some(text) = update.commit {
+                changed |= self.dispatch(ui_core::Event::Text(text));
+            }
+            changed |= self.dispatch(ui_core::Event::Preedit(update.preedit));
+            return changed;
         }
         let before = self.editing;
         let repaint = self.dispatch_event(event);
@@ -6894,11 +6920,19 @@ impl<A: App> AppLoop<A> {
             return;
         }
         let local = |at: usize| at.clamp(start, end) - start;
-        edit.select_offsets(id, local(selection.anchor), local(selection.caret));
+        edit.select_offsets(
+            id,
+            local(selection.anchor.offset),
+            local(selection.caret.offset),
+        );
     }
 
     /// The dispatch itself; `dispatch` is what records its answer as frame demand.
     fn dispatch_event(&mut self, event: ui_core::Event) -> bool {
+        let event = match event {
+            ui_core::Event::KeyRepeated { key } => ui_core::Event::KeyPressed { key },
+            other => other,
+        };
         // A move that cannot change a pixel is delivered but does not ask for a build: the
         // pointer reports several times per refresh, and building is the expensive part.
         let absorbed =
@@ -6968,7 +7002,7 @@ impl<A: App> AppLoop<A> {
             // Tab still walks the focus ring; a capture that ate it would trap focus.
             if !matches!(key, ui_core::Key::Tab) {
                 let chord = ui_core::KeyChord::new(*key, self.modifiers);
-                let changed = self.app_changed(id, ui_core::change::Change::KeyChord(chord));
+                let changed = self.app_changed(id, ui_core::input::change::Change::KeyChord(chord));
                 return changed || before != (self.hovered, self.pressed, self.focused);
             }
         }
@@ -7166,7 +7200,7 @@ impl<A: App> AppLoop<A> {
                                     {
                                         ui_core::TextSelection {
                                             anchor: sel.anchor,
-                                            caret: index,
+                                            caret: index.into(),
                                         }
                                     }
                                     _ => ui_core::TextSelection::collapsed(index),
@@ -7262,7 +7296,7 @@ impl<A: App> AppLoop<A> {
                             }
                             requested |= self.app_changed(
                                 node,
-                                ui_core::change::Change::Secondary { down: true, clicks },
+                                ui_core::input::change::Change::Secondary { down: true, clicks },
                             );
                         }
                         (None, Some(on)) => {
@@ -7281,7 +7315,7 @@ impl<A: App> AppLoop<A> {
                             requested |= match request {
                                 Some(node) => self.app_changed(
                                     node,
-                                    ui_core::change::Change::MenuRequested(*pos),
+                                    ui_core::input::change::Change::MenuRequested(*pos),
                                 ),
                                 None => self.open_menu(*pos),
                             };
@@ -7302,7 +7336,7 @@ impl<A: App> AppLoop<A> {
                         self.middle = Some((node, clicks));
                         requested |= self.app_changed(
                             node,
-                            ui_core::change::Change::Middle { down: true, clicks },
+                            ui_core::input::change::Change::Middle { down: true, clicks },
                         );
                     }
                 }
@@ -7389,7 +7423,7 @@ impl<A: App> AppLoop<A> {
                         if let Some(node) = press.node {
                             requested |= self.app_changed(
                                 node,
-                                ui_core::change::Change::Secondary {
+                                ui_core::input::change::Change::Secondary {
                                     down: false,
                                     clicks: press.clicks,
                                 },
@@ -7399,7 +7433,7 @@ impl<A: App> AppLoop<A> {
                             requested |= match press.request {
                                 Some(node) => self.app_changed(
                                     node,
-                                    ui_core::change::Change::MenuRequested(press.at),
+                                    ui_core::input::change::Change::MenuRequested(press.at),
                                 ),
                                 None => self.open_menu(press.at),
                             };
@@ -7411,7 +7445,7 @@ impl<A: App> AppLoop<A> {
                     if let Some((node, clicks)) = self.middle.take() {
                         requested |= self.app_changed(
                             node,
-                            ui_core::change::Change::Middle {
+                            ui_core::input::change::Change::Middle {
                                 down: false,
                                 clicks,
                             },
@@ -7448,7 +7482,10 @@ impl<A: App> AppLoop<A> {
                 self.focus_visible = true;
                 self.focus_step(!self.modifiers.shift);
             }
-            ui_core::Event::Scroll { pos, delta } => {
+            ui_core::Event::Scroll { pos, delta, .. } => {
+                if *delta == ui_core::Point::ZERO {
+                    return false;
+                }
                 // A scroll container the engine owns accumulates the wheel itself, clamped
                 // to its content; any other scrollable reports the delta up as a semantic
                 // value change, and the app keeps its own offset.
@@ -7457,8 +7494,8 @@ impl<A: App> AppLoop<A> {
                 } else if let Some(id) = self.app_scroll_target(*pos)
                     && self.tree.find_by_id(id).is_some()
                 {
-                    requested |=
-                        self.app_changed(id, ui_core::change::Change::Value(-delta.y as f64));
+                    requested |= self
+                        .app_changed(id, ui_core::input::change::Change::Value(-delta.y as f64));
                 }
             }
             // Text goes to the caret, and the app gets the whole new buffer, never a diff.
@@ -7470,7 +7507,7 @@ impl<A: App> AppLoop<A> {
                             // Only a lone cluster typed at a caret continues a run; anything
                             // larger, or a replacement of a selection, is its own user action.
                             let typing = sel.is_collapsed()
-                                && ui_core::grapheme::next(text, 0) == text.len();
+                                && ui_core::text::grapheme::next(text, 0) == text.len();
                             if let Some(applied) =
                                 self.edit_structural(owner, &value, sel.range(), text, typing)
                             {
@@ -7521,7 +7558,7 @@ impl<A: App> AppLoop<A> {
                         Some(target) => {
                             requested |= self.app_changed(
                                 target,
-                                ui_core::change::Change::Paste(content.clone()),
+                                ui_core::input::change::Change::Paste(content.clone()),
                             );
                         }
                         None => return false,
@@ -7554,9 +7591,15 @@ impl<A: App> AppLoop<A> {
                 {
                     // The protocol counts bytes; widen to whole clusters so a split
                     // surrogate-free sequence is never left half deleted.
-                    let start = ui_core::grapheme::snap(&value, sel.caret.saturating_sub(*before));
-                    let end = ui_core::grapheme::ceil(&value, sel.caret.saturating_add(*after));
-                    let (next, caret) = ui_core::text_input::delete_range(&value, start..end);
+                    let start = ui_core::text::grapheme::snap(
+                        &value,
+                        sel.caret.offset.saturating_sub(*before),
+                    );
+                    let end = ui_core::text::grapheme::ceil(
+                        &value,
+                        sel.caret.offset.saturating_add(*after),
+                    );
+                    let (next, caret) = ui_core::text::text_input::delete_range(&value, start..end);
                     edited = true;
                     requested |= self.apply_edit(
                         owner,
@@ -7574,16 +7617,17 @@ impl<A: App> AppLoop<A> {
                     && let Some(value) = self.text_input_value(owner)
                 {
                     let range = if sel.is_collapsed() {
-                        let hidden = self.input_hidden_ranges(owner, &value, sel.caret);
+                        let hidden = self.input_hidden_ranges(owner, &value, sel.caret.offset);
                         if self.modifiers.shift {
                             // Ctrl+Backspace removes the whole word behind the caret.
-                            let from = ui_core::text_input::step_word(&value, sel.caret, -1);
-                            let from = over_hidden(&hidden, from..sel.caret).start;
-                            from..sel.caret
+                            let from =
+                                ui_core::text::text_input::step_word(&value, sel.caret.offset, -1);
+                            let from = over_hidden(&hidden, from..sel.caret.offset).start;
+                            from..sel.caret.offset
                         } else {
-                            let from = ui_core::grapheme::prev(&value, sel.caret);
-                            let from = over_hidden(&hidden, from..sel.caret).start;
-                            from..sel.caret
+                            let from = ui_core::text::grapheme::prev(&value, sel.caret.offset);
+                            let from = over_hidden(&hidden, from..sel.caret.offset).start;
+                            from..sel.caret.offset
                         }
                     } else {
                         sel.range()
@@ -7602,16 +7646,17 @@ impl<A: App> AppLoop<A> {
                     && let Some(value) = self.text_input_value(owner)
                 {
                     let range = if sel.is_collapsed() {
-                        let hidden = self.input_hidden_ranges(owner, &value, sel.caret);
+                        let hidden = self.input_hidden_ranges(owner, &value, sel.caret.offset);
                         if self.modifiers.shift {
                             // Ctrl+Delete removes the whole word ahead of the caret.
-                            let to = ui_core::text_input::step_word(&value, sel.caret, 1);
-                            let to = over_hidden(&hidden, sel.caret..to).end;
-                            sel.caret..to
+                            let to =
+                                ui_core::text::text_input::step_word(&value, sel.caret.offset, 1);
+                            let to = over_hidden(&hidden, sel.caret.offset..to).end;
+                            sel.caret.offset..to
                         } else {
-                            let to = ui_core::grapheme::next(&value, sel.caret);
-                            let to = over_hidden(&hidden, sel.caret..to).end;
-                            sel.caret..to
+                            let to = ui_core::text::grapheme::next(&value, sel.caret.offset);
+                            let to = over_hidden(&hidden, sel.caret.offset..to).end;
+                            sel.caret.offset..to
                         }
                     } else {
                         sel.range()
@@ -7704,8 +7749,9 @@ impl<A: App> AppLoop<A> {
                 }) {
                     let (owner, sel) = self.editing.expect("checked above");
                     if let Some(value) = self.text_input_value(owner) {
-                        let (value, at) = ui_core::text_input::delete_range(&value, sel.range());
-                        let (next, caret) = ui_core::text_input::insert(&value, at, "\n");
+                        let (value, at) =
+                            ui_core::text::text_input::delete_range(&value, sel.range());
+                        let (next, caret) = ui_core::text::text_input::insert(&value, at, "\n");
                         requested |= self.apply_edit(
                             owner,
                             next,
@@ -7795,7 +7841,7 @@ impl<A: App> AppLoop<A> {
     /// would actually move, so the raw hit target is not an answer. A node that asked for
     /// nothing gets nothing: reporting a `Value` to page chrome made every wheel step over
     /// empty space a semantic change and threw away the declaration cache with it.
-    fn app_scroll_target(&self, pos: ui_core::geom::Point) -> Option<Id> {
+    fn app_scroll_target(&self, pos: ui_core::foundation::geom::Point) -> Option<Id> {
         let mut current = self.hit.topmost_consumer(pos);
         while let Some(nid) = current {
             let Some(node) = self.tree.get(nid) else {
@@ -7828,8 +7874,8 @@ impl<A: App> AppLoop<A> {
     fn scroll_owned_delta(
         &mut self,
         id: Id,
-        delta: ui_core::geom::Point,
-    ) -> Option<ui_core::geom::Point> {
+        delta: ui_core::foundation::geom::Point,
+    ) -> Option<ui_core::foundation::geom::Point> {
         let Some(nid) = self.tree.find_by_id(id) else {
             return None;
         };
@@ -7859,10 +7905,10 @@ impl<A: App> AppLoop<A> {
             let step = if delta.x != 0.0 { delta.x } else { delta.y };
             if scrolls_x {
                 next.x = (current.x + step).clamp(0.0, overflow_x);
-                rest = ui_core::geom::Point::ZERO;
+                rest = ui_core::foundation::geom::Point::ZERO;
             } else {
                 // Nothing sideways here: hand the horizontal step to the ancestor that has it.
-                rest = ui_core::geom::Point::new(step, 0.0);
+                rest = ui_core::foundation::geom::Point::new(step, 0.0);
             }
         } else if scrolls_x && !scrolls_y {
             // A strip that scrolls only sideways takes the upright wheel: a mouse has one
@@ -7874,7 +7920,7 @@ impl<A: App> AppLoop<A> {
                 rest.x -= next.x - current.x;
             } else if delta.y != 0.0 {
                 next.x = (current.x + delta.y).clamp(0.0, overflow_x);
-                rest = ui_core::geom::Point::ZERO;
+                rest = ui_core::foundation::geom::Point::ZERO;
             }
         } else {
             // A trackpad's own sideways gesture needs no modifier.
@@ -7910,7 +7956,11 @@ impl<A: App> AppLoop<A> {
     ///
     /// A wheel over an inner list that has reached its end must still move the page behind
     /// it: a hit test alone stops at the inner container and the gesture dies there.
-    fn wheel_chain(&mut self, pos: ui_core::geom::Point, delta: ui_core::geom::Point) -> bool {
+    fn wheel_chain(
+        &mut self,
+        pos: ui_core::foundation::geom::Point,
+        delta: ui_core::foundation::geom::Point,
+    ) -> bool {
         // A wheel has no phases, so the lock is the pointer staying put: the content moves
         // under a resting pointer, the node under it changes, and the gesture still belongs
         // to the scroller it started on.
@@ -7957,7 +8007,7 @@ impl<A: App> AppLoop<A> {
 
     /// The engine-owned scroller a wheel at `pos` starts from, or `None` when an app-owned
     /// `SCROLL` container sits between the hit and every engine scroller.
-    fn wheel_start(&self, pos: ui_core::geom::Point) -> Option<Id> {
+    fn wheel_start(&self, pos: ui_core::foundation::geom::Point) -> Option<Id> {
         let mut current = self.hit.topmost_consumer(pos);
         while let Some(nid) = current {
             let Some(node) = self.tree.get(nid) else {
@@ -7999,7 +8049,7 @@ impl<A: App> AppLoop<A> {
         };
         let mut cur = self.tree.get(nid).and_then(|n| n.parent);
         // How far the node has moved, in paint space, from the scrollers already adjusted.
-        let mut moved = ui_core::geom::Point::ZERO;
+        let mut moved = ui_core::foundation::geom::Point::ZERO;
         let mut changed = false;
         while let Some(p) = cur {
             let Some(parent) = self.tree.get(p) else {
@@ -8013,7 +8063,7 @@ impl<A: App> AppLoop<A> {
                 continue;
             };
             let scroller = parent.id;
-            let pad = parent.box_model.padding;
+            let pad = parent.used_inset;
             let box_rect = parent.rect;
             // What this layout actually applied, which is not what the stored table says
             // when an earlier request in this same frame already moved it: the rects still
@@ -8073,7 +8123,7 @@ impl<A: App> AppLoop<A> {
         let Some(digest) = self.input_digest(owner) else {
             return false;
         };
-        let caret = selection.caret;
+        let caret = selection.caret.offset;
         if self.caret_revealed == Some((owner, caret, digest)) {
             return false;
         }
@@ -8141,7 +8191,7 @@ impl<A: App> AppLoop<A> {
         use std::hash::{Hash, Hasher};
         let nid = self.tree.find_by_id(owner)?;
         let value = self.tree.get(nid)?.data.params()?.text_input.as_deref()?;
-        let mut hasher = ui_core::collections::FastHasher::default();
+        let mut hasher = ui_core::foundation::collections::FastHasher::default();
         value.hash(&mut hasher);
         Some(hasher.finish())
     }
@@ -8218,7 +8268,7 @@ impl<A: App> AppLoop<A> {
     fn scroll_range(&self, id: Id) -> Option<(ui_core::layout::Clip, Size, Size)> {
         let node = self.tree.get(self.tree.find_by_id(id)?)?;
         let params = node.data.params()?;
-        let pad = node.box_model.padding;
+        let pad = node.used_inset;
         let viewport = Size::new(
             (node.rect.size.w - pad.left - pad.right).max(0.0),
             (node.rect.size.h - pad.top - pad.bottom).max(0.0),
@@ -8305,7 +8355,7 @@ impl<A: App> AppLoop<A> {
             if !node.sense.contains(ui_core::Sense::SCROLL_OWNED) {
                 continue;
             }
-            let pad = node.box_model.padding;
+            let pad = node.used_inset;
             let box_now = (
                 node.scroll_extent.unwrap_or(Size::ZERO),
                 Size::new(
@@ -8324,12 +8374,12 @@ impl<A: App> AppLoop<A> {
     /// visual rect.
     fn scrollbar_at(
         &self,
-        pos: ui_core::geom::Point,
+        pos: ui_core::foundation::geom::Point,
     ) -> Option<(
         Id,
         ui_core::ScrollAxis,
         ui_core::ScrollbarBar,
-        ui_core::geom::Rect,
+        ui_core::foundation::geom::Rect,
     )> {
         let mut current = self.hit.topmost_consumer(pos);
         while let Some(nid) = current {
@@ -8342,7 +8392,10 @@ impl<A: App> AppLoop<A> {
                     continue;
                 }
                 let rect = node.visual_rect();
-                let local = ui_core::geom::Point::new(pos.x - rect.origin.x, pos.y - rect.origin.y);
+                let local = ui_core::foundation::geom::Point::new(
+                    pos.x - rect.origin.x,
+                    pos.y - rect.origin.y,
+                );
                 for (axis, piece) in bar.bars() {
                     let inside = local.x >= piece.track.min_x()
                         && local.x <= piece.track.max_x()
@@ -8360,7 +8413,7 @@ impl<A: App> AppLoop<A> {
 
     /// Take a primary press on a scrollbar as a thumb drag; a press outside the thumb
     /// jumps it there first. Returns whether the press belonged to a scrollbar.
-    fn scrollbar_press(&mut self, pos: ui_core::geom::Point) -> bool {
+    fn scrollbar_press(&mut self, pos: ui_core::foundation::geom::Point) -> bool {
         let Some((id, axis, bar, rect)) = self.scrollbar_at(pos) else {
             return false;
         };
@@ -8422,7 +8475,7 @@ impl<A: App> AppLoop<A> {
     }
 
     /// Move the dragged thumb with the pointer; returns whether a drag was live.
-    fn scrollbar_move(&mut self, pos: ui_core::geom::Point) -> bool {
+    fn scrollbar_move(&mut self, pos: ui_core::foundation::geom::Point) -> bool {
         let Some(drag) = self.scrollbar_drag.as_ref() else {
             return false;
         };
@@ -8531,14 +8584,14 @@ impl<A: App> AppLoop<A> {
                         links.push(PanLink {
                             id: node.id,
                             axes,
-                            overflow: ui_core::geom::Point::new(
+                            overflow: ui_core::foundation::geom::Point::new(
                                 (extent.w - viewport.w).max(0.0),
                                 (extent.h - viewport.h).max(0.0),
                             ),
                             viewport,
                             raw,
                             prev: raw,
-                            v: ui_core::geom::Point::ZERO,
+                            v: ui_core::foundation::geom::Point::ZERO,
                         });
                     }
                 }
@@ -8549,7 +8602,7 @@ impl<A: App> AppLoop<A> {
     }
 
     /// Take the pointer over as a pan once the press has travelled far enough.
-    fn begin_pan(&mut self, pos: ui_core::geom::Point) -> bool {
+    fn begin_pan(&mut self, pos: ui_core::foundation::geom::Point) -> bool {
         self.pan_candidate = None;
         let Some(hit) = self.hit_at_pointer() else {
             return false;
@@ -8584,7 +8637,7 @@ impl<A: App> AppLoop<A> {
     }
 
     /// Move the panned content with the pointer; returns whether a pan was live.
-    fn pan_move(&mut self, pos: ui_core::geom::Point) -> bool {
+    fn pan_move(&mut self, pos: ui_core::foundation::geom::Point) -> bool {
         let Some(pan) = self.pan.as_mut() else {
             return false;
         };
@@ -8592,7 +8645,7 @@ impl<A: App> AppLoop<A> {
         pan.last = pos;
         // Content follows the finger, so the offset moves opposite to it. Each link takes
         // what its own range allows and passes the remainder up the chain.
-        let mut rest = ui_core::geom::Point::new(-dx, -dy);
+        let mut rest = ui_core::foundation::geom::Point::new(-dx, -dy);
         let (elastic_x, elastic_y) = pan.elastic;
         for (index, link) in pan.links.iter_mut().enumerate() {
             let stretch_x = elastic_x == Some(index);
@@ -8718,8 +8771,8 @@ impl<A: App> AppLoop<A> {
         &mut self,
         id: Id,
         now: f64,
-        v: ui_core::geom::Point,
-        overflow: ui_core::geom::Point,
+        v: ui_core::foundation::geom::Point,
+        overflow: ui_core::foundation::geom::Point,
     ) -> ui_core::cx::ScrollOffset {
         let offset = self.scroll_offsets.get(&id).copied().unwrap_or_default();
         let target = ui_core::cx::ScrollOffset {
@@ -8776,13 +8829,13 @@ impl<A: App> AppLoop<A> {
         self.scroll_motion.insert(
             id,
             ScrollMotion {
-                v0: ui_core::geom::Point::new(0.0, 0.0),
+                v0: ui_core::foundation::geom::Point::new(0.0, 0.0),
                 origin: from,
                 started_at: self.frame_now,
-                v: ui_core::geom::Point::new(0.0, 0.0),
+                v: ui_core::foundation::geom::Point::new(0.0, 0.0),
                 spring: true,
-                overflow: ui_core::geom::Point::new(0.0, 0.0),
-                viewport: ui_core::geom::Size::new(0.0, 0.0),
+                overflow: ui_core::foundation::geom::Point::new(0.0, 0.0),
+                viewport: ui_core::foundation::geom::Size::new(0.0, 0.0),
                 target,
             },
         );
@@ -8801,12 +8854,12 @@ impl<A: App> AppLoop<A> {
                 .copied()
                 .unwrap_or_default();
             if dt > 0.0 {
-                let instant = ui_core::geom::Point::new(
+                let instant = ui_core::foundation::geom::Point::new(
                     (offset.x - link.prev.x) / dt,
                     (offset.y - link.prev.y) / dt,
                 );
                 // Smoothed: one frame's jitter must not decide a fling's direction.
-                link.v = ui_core::geom::Point::new(
+                link.v = ui_core::foundation::geom::Point::new(
                     link.v.x + (instant.x - link.v.x) * 0.6,
                     link.v.y + (instant.y - link.v.y) * 0.6,
                 );
@@ -8939,7 +8992,8 @@ impl<A: App> AppLoop<A> {
                 // does not turn into one large jump.
                 let t = (now - motion.started_at) as f32;
                 let decay = (-SCROLL_FRICTION * t).exp();
-                motion.v = ui_core::geom::Point::new(motion.v0.x * decay, motion.v0.y * decay);
+                motion.v =
+                    ui_core::foundation::geom::Point::new(motion.v0.x * decay, motion.v0.y * decay);
                 let travel = (1.0 - decay) / SCROLL_FRICTION;
                 let (raw_x, raw_y) = (
                     motion.origin.x + motion.v0.x * travel,
@@ -9085,7 +9139,7 @@ impl<A: App> AppLoop<A> {
                     || !n
                         .visual_rect()
                         .intersection(n.focus_mask)
-                        .unwrap_or(ui_core::geom::Rect::ZERO)
+                        .unwrap_or(ui_core::foundation::geom::Rect::ZERO)
                         .is_empty()
             })
             .map(|n| n.id)
@@ -9266,7 +9320,7 @@ impl<A: App> AppLoop<A> {
     /// The tracker is a pure state machine with no tree, so it reports surface points; the
     /// only place that knows the node's rect is here.
     fn in_node_space(&self, ev: ui_core::DragEvent) -> ui_core::DragEvent {
-        let origin = |id: Id| -> Option<ui_core::geom::Point> {
+        let origin = |id: Id| -> Option<ui_core::foundation::geom::Point> {
             let nid = self.tree.find_by_id(id)?;
             Some(self.tree.get(nid)?.visual_rect().origin)
         };
@@ -9277,11 +9331,11 @@ impl<A: App> AppLoop<A> {
                 local,
                 button,
             } => {
-                let o = origin(on).unwrap_or(ui_core::geom::Point::new(0.0, 0.0));
+                let o = origin(on).unwrap_or(ui_core::foundation::geom::Point::new(0.0, 0.0));
                 ui_core::DragEvent::Started {
                     on,
                     from,
-                    local: ui_core::geom::Point::new(local.x - o.x, local.y - o.y),
+                    local: ui_core::foundation::geom::Point::new(local.x - o.x, local.y - o.y),
                     button,
                 }
             }
@@ -9291,12 +9345,12 @@ impl<A: App> AppLoop<A> {
                 step,
                 local,
             } => {
-                let o = origin(on).unwrap_or(ui_core::geom::Point::new(0.0, 0.0));
+                let o = origin(on).unwrap_or(ui_core::foundation::geom::Point::new(0.0, 0.0));
                 ui_core::DragEvent::Moved {
                     on,
                     delta,
                     step,
-                    local: ui_core::geom::Point::new(local.x - o.x, local.y - o.y),
+                    local: ui_core::foundation::geom::Point::new(local.x - o.x, local.y - o.y),
                 }
             }
             other => other,
@@ -9390,7 +9444,11 @@ impl<A: App> AppLoop<A> {
     ///
     /// `None` for the types means a drag that carries nothing: any `DROP` node takes it,
     /// which is the behaviour a plain gesture had before payloads existed.
-    fn drag_target_at(&self, pos: ui_core::geom::Point, types: Option<&[String]>) -> Option<Id> {
+    fn drag_target_at(
+        &self,
+        pos: ui_core::foundation::geom::Point,
+        types: Option<&[String]>,
+    ) -> Option<Id> {
         let nid = self.hit.topmost_consumer(pos)?;
         // Declared once on the node; the ancestor walk covers containers full of children.
         self.ancestor_matching(nid, |id| {
@@ -9427,7 +9485,7 @@ impl<A: App> AppLoop<A> {
 
     /// The focused text input and the caret's byte offset inside it.
     pub fn caret(&self) -> Option<(Id, usize)> {
-        self.editing.map(|(id, sel)| (id, sel.caret))
+        self.editing.map(|(id, sel)| (id, sel.caret.offset))
     }
 
     /// The live selection: an input's own, or a read-only text node's.
@@ -9447,21 +9505,21 @@ impl<A: App> AppLoop<A> {
     ///
     /// Geometry alone is not enough: changing a label, a colour or a glyph position
     /// leaves the rect identical while the pixels differ, and layer opacity and backdrops
-    /// live outside every primitive. All three travel in one [`ui_core::damage::FramePrints`].
+    /// live outside every primitive. All three travel in one [`ui_core::render::damage::FramePrints`].
     fn compute_damage(&mut self) {
-        let current = ui_core::damage::FramePrints {
+        let current = ui_core::render::damage::FramePrints {
             nodes: self.prim_fingerprints(),
-            layers: ui_core::damage::layer_prints(&self.resolved),
-            backdrops: ui_core::damage::backdrop_prints(&self.resolved, |nid| {
+            layers: ui_core::render::damage::layer_prints(&self.resolved),
+            backdrops: ui_core::render::damage::backdrop_prints(&self.resolved, |nid| {
                 self.tree.get(nid).map(|node| node.id)
             }),
         };
-        ui_core::damage::diff_frame(&current, &mut self.prints, &mut self.damage);
+        ui_core::render::damage::diff_frame(&current, &mut self.prints, &mut self.damage);
     }
 
     /// Union ink rect and content hash per owning node, taken from the resolved list.
     fn prim_fingerprints(&self) -> FastMap<Id, (Rect, u64)> {
-        ui_core::damage::fingerprints(
+        ui_core::render::damage::fingerprints(
             &self.resolved,
             |nid| self.tree.get(nid).map(|node| node.id),
             |id| self.canvases.version(id),
@@ -9483,7 +9541,7 @@ impl<A: App> AppLoop<A> {
         while let Some(nid) = deferred.get(next).copied() {
             next += 1;
             // A panel with a surface of its own is painted there, not here.
-            if self.is_platform_panel(nid) {
+            if self.is_platform_panel(nid) || self.panel_surface_parent(nid).is_some() {
                 continue;
             }
             self.paint_node(nid, false, &mut deferred);
@@ -9500,6 +9558,17 @@ impl<A: App> AppLoop<A> {
             .iter()
             .any(|panel| panel.node == nid)
             && self.panel_presentation.get(&nid) != Some(&false)
+    }
+
+    fn panel_surface_parent(&self, node: ui_core::NodeId) -> Option<ui_core::NodeId> {
+        let mut current = self.tree.get(node)?.parent;
+        while let Some(ancestor) = current {
+            if self.is_platform_panel(ancestor) {
+                return Some(ancestor);
+            }
+            current = self.tree.get(ancestor)?.parent;
+        }
+        None
     }
 
     /// Paint every platform panel into its own list, rebased on the panel's top-left.
@@ -9525,11 +9594,11 @@ impl<A: App> AppLoop<A> {
             // rounds one off.
             let surface = crate::window::snap_surface_rect(panel.rect, scale);
             let canvas = Rect::new(0.0, 0.0, surface.size.w, surface.size.h);
-            let mut list = ui_core::draw::DrawList::new(canvas);
-            list.transform = Some(ui_core::draw::Transform {
-                scale: 1.0,
-                offset: ui_core::geom::Point::new(-surface.origin.x, -surface.origin.y),
-            });
+            let mut list = ui_core::render::draw::DrawList::new(canvas);
+            list.transform = Some(ui_core::render::draw::Transform::translate(
+                -surface.origin.x,
+                -surface.origin.y,
+            ));
             std::mem::swap(&mut list, &mut self.list);
             let mut deferred = Vec::new();
             self.painting_panel = true;
@@ -9544,7 +9613,7 @@ impl<A: App> AppLoop<A> {
             }
             self.painting_panel = false;
             std::mem::swap(&mut list, &mut self.list);
-            let mut resolved = ui_core::draw::DrawList::new(canvas);
+            let mut resolved = ui_core::render::draw::DrawList::new(canvas);
             self.text
                 .borrow_mut()
                 .resolve_into(&list, scale, &mut resolved);
@@ -9557,7 +9626,7 @@ impl<A: App> AppLoop<A> {
     /// A cached layer costs a full-frame clear and copy on every frame it changes, while a
     /// kernel pass costs about its own area times the taps. A press glare is a few thousand
     /// pixels and loses that trade; a frosted panel covering a share of the frame wins.
-    fn worth_caching(&self, bounds: ui_core::geom::Rect) -> bool {
+    fn worth_caching(&self, bounds: ui_core::foundation::geom::Rect) -> bool {
         let (width, height) = self.last_size;
         let scale = self.scale.max(f32::EPSILON);
         let frame = (width as f32 / scale) * (height as f32 / scale);
@@ -9582,8 +9651,10 @@ impl<A: App> AppLoop<A> {
         let outer = self.list.transform;
         let outer_shape = self.list.shape_scale;
         if (node.presence_scale - 1.0).abs() > 1e-6 {
-            let own =
-                ui_core::draw::Transform::about(node.visual_rect().center(), node.presence_scale);
+            let own = ui_core::render::draw::Transform::about(
+                node.visual_rect().center(),
+                node.presence_scale,
+            );
             self.list.transform = Some(match outer {
                 Some(outer) => outer.then(own),
                 None => own,
@@ -9591,7 +9662,8 @@ impl<A: App> AppLoop<A> {
         }
         let declared_scale = node.paint.current.scale;
         if (declared_scale - 1.0).abs() > 1e-6 {
-            let own = ui_core::draw::Transform::about(node.visual_rect().origin, declared_scale);
+            let own =
+                ui_core::render::draw::Transform::about(node.visual_rect().origin, declared_scale);
             self.list.transform = Some(match self.list.transform {
                 Some(outer) => outer.then(own),
                 None => own,
@@ -9642,11 +9714,11 @@ impl<A: App> AppLoop<A> {
                     node.id.as_u64(),
                     bounds,
                     chain,
-                    ui_core::geom::Corners::ZERO,
+                    ui_core::foundation::geom::Corners::ZERO,
                 )
             } else {
                 self.list
-                    .push_layer(bounds, chain, ui_core::geom::Corners::ZERO)
+                    .push_layer(bounds, chain, ui_core::foundation::geom::Corners::ZERO)
             });
         }
 
@@ -9735,7 +9807,7 @@ impl<A: App> AppLoop<A> {
                     );
                 }
                 _ => {
-                    let entry = ui_core::draw::BackdropEntry {
+                    let entry = ui_core::render::draw::BackdropEntry {
                         owner: nid,
                         rect: visual,
                         // The frost is cut by the same clip as the box it shades: a panel
@@ -9753,7 +9825,7 @@ impl<A: App> AppLoop<A> {
         let corners = node_corners(node);
         // Register the textures first: the shape pass may only read the slot table.
         for spec in node.shapes.iter().filter_map(|s| match s {
-            ui_core::draw::Shape::Box {
+            ui_core::render::draw::Shape::Box {
                 image: Some(spec), ..
             } => Some(spec),
             _ => None,
@@ -9761,7 +9833,7 @@ impl<A: App> AppLoop<A> {
             self.images.prepare(&mut self.list, spec);
         }
         let images = &self.images;
-        ui_core::draw::push_shapes(&mut self.list, nid, node, visual, |spec, dest| {
+        ui_core::render::draw::push_shapes(&mut self.list, nid, node, visual, |spec, dest| {
             images.prim(spec, dest, corners)
         });
         // A caret blinks while an input is being edited; the engine owns the clock, so
@@ -9774,10 +9846,12 @@ impl<A: App> AppLoop<A> {
         }
         let blink = editing.then(|| self.caret_blink_lit(self.frame_now));
         node.data.paint(&mut ui_core::content::PaintCtx {
+            decorations: Default::default(),
+            color: None,
             list: &mut self.list,
             owner: nid,
             rect: visual,
-            padding: node.box_model.padding,
+            padding: node.used_inset,
             blink,
         });
     }
@@ -9811,7 +9885,7 @@ impl<A: App> AppLoop<A> {
             if piece.track_fill.a != 0.0 {
                 self.list.push_rect(
                     nid,
-                    ui_core::draw::RectPrim {
+                    ui_core::render::draw::RectPrim {
                         rect: piece.track.translate(origin),
                         radius: piece.track_corners,
                         fill: piece.track_fill.faded(opacity),
@@ -9824,7 +9898,7 @@ impl<A: App> AppLoop<A> {
             }
             self.list.push_rect(
                 nid,
-                ui_core::draw::RectPrim {
+                ui_core::render::draw::RectPrim {
                     rect: piece.thumb.translate(origin),
                     radius: piece.thumb_corners,
                     fill: piece.thumb_fill.faded(opacity),
@@ -9860,7 +9934,7 @@ impl<A: App> AppLoop<A> {
             rect.size.h - visual.margin.top - visual.margin.bottom,
         );
         let base = node_corners(node);
-        let ring = |grow: f32| ui_core::geom::Corners {
+        let ring = |grow: f32| ui_core::foundation::geom::Corners {
             tl: base.tl + grow,
             tr: base.tr + grow,
             br: base.br + grow,
@@ -9870,10 +9944,10 @@ impl<A: App> AppLoop<A> {
         if visual.outer_width > 0.0 {
             self.list.push_rect(
                 nid,
-                ui_core::draw::RectPrim {
+                ui_core::render::draw::RectPrim {
                     rect: outer_rect,
                     radius: ring(visual.radius),
-                    fill: ui_core::geom::Color::TRANSPARENT,
+                    fill: ui_core::foundation::geom::Color::TRANSPARENT,
                     gradient: None,
                     border: Some((visual.outer, visual.outer_width)),
                     border_gradient: None,
@@ -9891,10 +9965,10 @@ impl<A: App> AppLoop<A> {
             );
             self.list.push_rect(
                 nid,
-                ui_core::draw::RectPrim {
+                ui_core::render::draw::RectPrim {
                     rect: inner_rect,
                     radius: ring((visual.radius - w).max(0.0)),
-                    fill: ui_core::geom::Color::TRANSPARENT,
+                    fill: ui_core::foundation::geom::Color::TRANSPARENT,
                     gradient: None,
                     border: Some((visual.inner, visual.inner_width)),
                     border_gradient: None,
@@ -9910,7 +9984,7 @@ impl<A: App> AppLoop<A> {
         nid: ui_core::NodeId,
         id: Id,
         visual: Rect,
-        corners: ui_core::geom::Corners,
+        corners: ui_core::foundation::geom::Corners,
     ) {
         if self.splats.is_empty() {
             return;
@@ -9923,7 +9997,7 @@ impl<A: App> AppLoop<A> {
             .iter()
             .find(|s| s.node == id)
             .map(|s| s.ink.target);
-        let clip_geom: Option<(Rect, ui_core::geom::Corners)> = match target {
+        let clip_geom: Option<(Rect, ui_core::foundation::geom::Corners)> = match target {
             Some(ui_core::InkTarget::Rect { rect, corners }) => Some((rect, corners)),
             Some(ui_core::InkTarget::Shape(index)) => self
                 .tree
@@ -9935,17 +10009,19 @@ impl<A: App> AppLoop<A> {
                 .and_then(|cnid| self.tree.get(cnid))
                 .map(|cnode| {
                     (
-                        cnode.visual_rect().translate(ui_core::geom::Point::new(
-                            -visual.origin.x,
-                            -visual.origin.y,
-                        )),
+                        cnode
+                            .visual_rect()
+                            .translate(ui_core::foundation::geom::Point::new(
+                                -visual.origin.x,
+                                -visual.origin.y,
+                            )),
                         node_corners(cnode),
                     )
                 }),
             Some(ui_core::InkTarget::Node) | None => None,
         };
         let clip = clip_geom.map(|(r, _)| r);
-        let inks: Vec<(Rect, ui_core::geom::Color)> = self
+        let inks: Vec<(Rect, ui_core::foundation::geom::Color)> = self
             .splats
             .iter()
             .filter(|splat| splat.node == id)
@@ -9964,9 +10040,9 @@ impl<A: App> AppLoop<A> {
         for (rect, fill) in inks {
             self.list.push_rect(
                 nid,
-                ui_core::draw::RectPrim {
+                ui_core::render::draw::RectPrim {
                     rect,
-                    radius: ui_core::geom::Corners::all(rect.size.w * 0.5),
+                    radius: ui_core::foundation::geom::Corners::all(rect.size.w * 0.5),
                     fill,
                     gradient: None,
                     border: None,
@@ -10013,7 +10089,7 @@ pub fn run_app<A: App>(
     app: A,
     target: &mut dyn PresentTarget,
     frames: usize,
-    pointer: Option<ui_core::geom::Point>,
+    pointer: Option<ui_core::foundation::geom::Point>,
 ) -> Vec<FrameOutcome> {
     let mut lp = AppLoop::new(app);
     (0..frames).map(|_| lp.frame(target, pointer)).collect()
@@ -10077,7 +10153,7 @@ fn spatial_score(from: Rect, to: Rect, dir: Direction) -> Option<(f32, f32, f32)
 /// True when the node paints something a focus ring could attach to.
 fn node_paints(node: &ui_core::Node) -> bool {
     node.shapes.iter().any(|s| match s {
-        ui_core::draw::Shape::Box {
+        ui_core::render::draw::Shape::Box {
             fill,
             gradient,
             border,
@@ -10250,7 +10326,7 @@ fn composed_input(value: &str, preedit: Option<&ui_core::Preedit>, caret: usize)
     let Some(p) = preedit else {
         return value.to_owned();
     };
-    ui_core::text_input::composed(value, &p.text, caret).0
+    ui_core::text::text_input::composed(value, &p.text, caret).0
 }
 
 /// Corner shape this node clips and paints with; `Corners::ZERO` when it has none.
@@ -10264,22 +10340,22 @@ fn node_shape_rect(
     node: &ui_core::Node,
     visual: Rect,
     index: usize,
-) -> Option<(Rect, ui_core::geom::Corners)> {
+) -> Option<(Rect, ui_core::foundation::geom::Corners)> {
     match node.shapes.get(index)? {
-        ui_core::draw::Shape::Box { .. } => Some((
-            Rect::from_origin_size(ui_core::geom::Point::ZERO, visual.size),
+        ui_core::render::draw::Shape::Box { .. } => Some((
+            Rect::from_origin_size(ui_core::foundation::geom::Point::ZERO, visual.size),
             node.paint.current.radius,
         )),
-        ui_core::draw::Shape::Rect { rect, corners, .. } => Some((*rect, *corners)),
-        ui_core::draw::Shape::Outline { corners, .. } => Some((
-            Rect::from_origin_size(ui_core::geom::Point::ZERO, visual.size),
+        ui_core::render::draw::Shape::Rect { rect, corners, .. } => Some((*rect, *corners)),
+        ui_core::render::draw::Shape::Outline { corners, .. } => Some((
+            Rect::from_origin_size(ui_core::foundation::geom::Point::ZERO, visual.size),
             *corners,
         )),
         // A shadow paints no box, and an arc or an ellipse is no mask for a ripple's ink.
-        ui_core::draw::Shape::Shadow { .. }
-        | ui_core::draw::Shape::Sector { .. }
-        | ui_core::draw::Shape::Ellipse { .. }
-        | ui_core::draw::Shape::Line { .. } => None,
+        ui_core::render::draw::Shape::Shadow { .. }
+        | ui_core::render::draw::Shape::Sector { .. }
+        | ui_core::render::draw::Shape::Ellipse { .. }
+        | ui_core::render::draw::Shape::Line { .. } => None,
     }
 }
 

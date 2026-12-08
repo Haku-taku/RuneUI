@@ -1,0 +1,48 @@
+<!doctype html>
+<html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>@@heading@@</title>
+<style>
+  :root { color-scheme: light dark; font: 16px/1.6 system-ui, sans-serif; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 28px; background: #f3f6fc; color: #18243d; }
+  h1 { margin: 0 0 8px; font-size: 24px; }
+  p { margin: 0 0 20px; }
+  button, input { font: inherit; border-radius: 8px; }
+  button { padding: 9px 18px; border: 0; background: #315cd8; color: white; cursor: pointer; }
+  output { display: inline-block; margin-inline-start: 14px; font-variant-numeric: tabular-nums; }
+  label { display: block; margin: 24px 0 6px; }
+  input { width: 100%; padding: 10px 12px; border: 1px solid #97a9ce; background: white; color: #18243d; }
+  input:focus-visible, button:focus-visible { outline: 3px solid #88a8ff; outline-offset: 3px; }
+  .scroll { margin-top: 28px; padding: 20px; min-height: 350px; border-radius: 12px;
+    background: linear-gradient(145deg, #dce7ff, #d8f2e7); }
+  .end { margin: 24px 0 0; font-weight: 600; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #182235; color: #eef3ff; }
+    input { background: #25314a; color: #eef3ff; }
+    .scroll { background: linear-gradient(145deg, #263a68, #214b43); }
+  }
+</style>
+<h1>@@heading@@</h1>
+<p>@@copy@@</p>
+<button id="counter" type="button">@@button@@</button><output id="count" aria-live="polite">0</output>
+<label for="message">@@input@@</label>
+<input id="message" placeholder="@@placeholder@@" autocomplete="off">
+<label for="attachment">@@file-label@@</label>
+<input id="attachment" type="file">
+<div class="scroll">@@scroll@@</div>
+<p class="end">@@end@@</p>
+<p id="shortcut-status" class="end">@@shortcut-waiting@@</p>
+<script>
+  let count = 0;
+  document.getElementById('counter').addEventListener('click', () => {
+    document.getElementById('count').value = String(++count);
+  });
+  document.addEventListener('keydown', event => {
+    if (event.ctrlKey && event.altKey && event.key.toLowerCase() === 'g') {
+      document.getElementById('shortcut-status').textContent = '@@shortcut-received@@';
+    }
+  });
+</script>
+</html>

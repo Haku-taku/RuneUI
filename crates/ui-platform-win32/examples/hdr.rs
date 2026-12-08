@@ -25,11 +25,11 @@ fn main() {
 fn windows_main() -> Result<(), String> {
     use ui_core::Damage;
     use ui_core::NodeId;
-    use ui_core::colour::{
+    use ui_core::foundation::colour::{
         OutputEncoding, SCRGB_WHITE_NITS, TransferFunction, encode_for_pq_output,
     };
-    use ui_core::draw::{DrawList, RectPrim};
-    use ui_core::geom::{Color, Corners, Rect};
+    use ui_core::foundation::geom::{Color, Corners, Rect};
+    use ui_core::render::draw::{DrawList, RectPrim};
     use ui_platform::present::SceneTarget;
     use ui_platform::text_pass::TextPass;
     use ui_platform::window::{ColourPolicy, SurfaceSpec};
@@ -57,7 +57,7 @@ fn windows_main() -> Result<(), String> {
         list
     }
 
-    let spec = SurfaceSpec::window("crabsnap-win32-hdr", "crabsnap — Win32 HDR", (480, 320))
+    let spec = SurfaceSpec::window("ui-win32-hdr", "ui — Win32 HDR", (480, 320))
         .with_colour(ColourPolicy::Auto);
     let mut window = Win32Window::new(spec).map_err(|error| error.to_string())?;
     let mut presenter = Win32Presenter::new(&window).map_err(|error| error.to_string())?;

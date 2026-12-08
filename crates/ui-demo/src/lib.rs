@@ -8,10 +8,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use ui_core::draw::ImageEntry;
-use ui_host::{
-    App, AppOptions, FontFace, LanguagePolicy, RendererOptions, Script, WindowOptions,
-};
+use ui_core::render::draw::ImageEntry;
+use ui_host::compat::App;
+use ui_host::{AppOptions, FontFace, LanguagePolicy, RendererOptions, Script, WindowOptions};
 
 /// The texture id a root refers to for the wallpaper, so the renderer caches one upload.
 pub const WALLPAPER: u64 = 0x7761_6c6c_7061_7065;
@@ -91,7 +90,7 @@ impl Demo {
         if let Some(photo) = wallpaper(self.wallpaper.as_deref()) {
             options.images.push(photo);
         }
-        if let Err(error) = ui_host::run(options, |_ctx| Ok(app)) {
+        if let Err(error) = ui_host::compat::run(options, |_ctx| Ok(app)) {
             eprintln!("{error}");
             std::process::exit(1);
         }
@@ -121,9 +120,9 @@ fn decode(path: &str) -> Option<ImageEntry> {
         id: WALLPAPER,
         width,
         height,
-        source: ui_core::draw::ImageSource::Pixels(std::sync::Arc::new(image.into_raw())),
-        colour: ui_core::colour::ContentColour::SDR,
-        sampling: ui_core::draw::Sampling::Smooth,
+        source: ui_core::render::draw::ImageSource::Pixels(std::sync::Arc::new(image.into_raw())),
+        colour: ui_core::foundation::colour::ContentColour::SDR,
+        sampling: ui_core::render::draw::Sampling::Smooth,
     })
 }
 
@@ -141,14 +140,14 @@ fn close_after() -> Option<f32> {
 }
 
 /// `DEMO_CLICK=x,y;x,y` presses and releases at each point, in order, after the first frame.
-fn clicks() -> Vec<ui_core::geom::Point> {
+fn clicks() -> Vec<ui_core::foundation::geom::Point> {
     let Ok(raw) = std::env::var("DEMO_CLICK") else {
         return Vec::new();
     };
     raw.split(';')
         .filter_map(|pair| {
             let (x, y) = pair.split_once(',')?;
-            Some(ui_core::geom::Point::new(
+            Some(ui_core::foundation::geom::Point::new(
                 x.trim().parse().ok()?,
                 y.trim().parse().ok()?,
             ))
@@ -158,7 +157,10 @@ fn clicks() -> Vec<ui_core::geom::Point> {
 
 /// `DEMO_DRAG=x1,y1,x2,y2` presses at the first point, travels to the second and releases —
 /// the gesture a click cannot express.
-fn drag() -> Option<(ui_core::geom::Point, ui_core::geom::Point)> {
+fn drag() -> Option<(
+    ui_core::foundation::geom::Point,
+    ui_core::foundation::geom::Point,
+)> {
     let raw = std::env::var("DEMO_DRAG").ok()?;
     let v: Vec<f32> = raw
         .split(',')
@@ -166,8 +168,8 @@ fn drag() -> Option<(ui_core::geom::Point, ui_core::geom::Point)> {
         .collect();
     (v.len() == 4).then(|| {
         (
-            ui_core::geom::Point::new(v[0], v[1]),
-            ui_core::geom::Point::new(v[2], v[3]),
+            ui_core::foundation::geom::Point::new(v[0], v[1]),
+            ui_core::foundation::geom::Point::new(v[2], v[3]),
         )
     })
 }
@@ -200,7 +202,7 @@ fn script() -> Script {
         for k in 1..=STEPS {
             let t = k as f32 / STEPS as f32;
             events.push(ui_core::Event::PointerMoved {
-                pos: ui_core::geom::Point::new(
+                pos: ui_core::foundation::geom::Point::new(
                     from.x + (to.x - from.x) * t,
                     from.y + (to.y - from.y) * t,
                 ),

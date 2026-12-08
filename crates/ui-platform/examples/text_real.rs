@@ -5,8 +5,8 @@
 
 use std::io::Write;
 
-use ui_core::draw::{DrawList, GlyphPrim, RectPrim};
-use ui_core::geom::{Color, Corners, Rect};
+use ui_core::foundation::geom::{Color, Corners, Rect};
+use ui_core::render::draw::{DrawList, GlyphPrim, RectPrim};
 use ui_paint::{CoverageAtlas, CpuRenderer, Pixels};
 use ui_text::{FontProvider, FontRequest, GenericFamily, Script};
 use ui_text_fontique::glyph::GlyphCache;
@@ -119,7 +119,7 @@ fn main() {
                     ),
                     alpha: 1.0,
                     color: Color::from_rgba8(232, 236, 244, 255),
-                    kind: ui_core::draw::GlyphKind::Coverage,
+                    kind: ui_core::render::draw::GlyphKind::Coverage,
                 },
             );
             pen_x += advance;

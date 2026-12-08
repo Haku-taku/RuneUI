@@ -11,10 +11,11 @@ float remap_stops(float u, float lo, float hi) {
 }
 
 float4 main(PsIn input) : SV_Target {
-    float d = sd_round_box(input.v_local, input.v_half, input.v_radius, input.v_shape);
-    // One device pixel of feather; the SDF is already in pixel units.
+    float d = sd_round_box(input.v_local, input.v_half, input.v_radius, input.v_shape)
+        * input.v_scale;
+    // One device pixel of feather.
     float outer = clamp(AA - d, 0.0, 1.0);
-    float width = input.v_border_w;
+    float width = input.v_border_w * input.v_scale;
     // A gradient is sampled in the box's own space: v_local is centred, v_half is the
     // half extent, so t runs 0..1 across the box on the chosen axis.
     // `along` is the distance from the box's near edge; `span` is either the box's own
@@ -22,6 +23,10 @@ float4 main(PsIn input) : SV_Target {
     bool vertical = input.v_grad.x < 0.5;
     float along = vertical ? (input.v_local.y + input.v_half.y) : (input.v_local.x + input.v_half.x);
     float box = vertical ? 2.0 * input.v_half.y : 2.0 * input.v_half.x;
+    if (input.v_grad.x > 1.5) {
+        along = length(input.v_local);
+        box = min(input.v_half.x, input.v_half.y);
+    }
     // A mirrored brush measures the same run from the far edge; the box mirrors with it.
     float along_f = input.v_flip.x > 0.5 ? box - along : along;
     float along_b = input.v_flip.y > 0.5 ? box - along : along;
@@ -44,7 +49,7 @@ float4 main(PsIn input) : SV_Target {
         float local_x = input.v_local.x + input.v_half.x;
         if (input.v_notch.y > input.v_notch.x && local_x >= input.v_notch.x
             && local_x <= input.v_notch.y
-            && input.v_local.y <= -input.v_half.y + width + 0.5) {
+            && input.v_local.y <= -input.v_half.y + input.v_border_w + 0.5 / input.v_scale) {
             ring = 0.0;
         }
         float4 stroke = input.v_border;

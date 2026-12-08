@@ -15,9 +15,9 @@ fn main() {
 #[cfg(windows)]
 fn windows_main() {
     use ui_core::NodeId;
-    use ui_core::damage::Damage;
-    use ui_core::draw::{DrawList, EllipsePrim, LinePrim, RectPrim, Sector, SectorPrim};
-    use ui_core::geom::{Color, Corners, Point, Rect};
+    use ui_core::foundation::geom::{Color, Corners, Point, Rect};
+    use ui_core::render::damage::Damage;
+    use ui_core::render::draw::{DrawList, EllipsePrim, LinePrim, RectPrim, Sector, SectorPrim};
     use ui_gpu_d3d11::D3d11Device;
     use ui_gpu_scene::{Device, GpuRenderer, RenderTarget, TargetFormat, TargetId};
 

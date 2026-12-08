@@ -2,7 +2,7 @@
 
 use ui_core::Env;
 use ui_core::MotionPreference;
-use ui_core::geom::Size;
+use ui_core::foundation::geom::Size;
 use ui_design::Appearance;
 
 /// The light/dark axis of `prefers-color-scheme`.
@@ -115,8 +115,7 @@ impl MediaQuery {
 
     /// Both queries must hold.
     ///
-    /// Nested `@media` blocks combine this way, so the inner rules carry one
-    /// conjunction instead of a second evaluation site.
+    /// Combine feature conditions without changing the sheet's grouping structure.
     pub fn and(mut self, other: Self) -> Self {
         self.conditions.extend(other.conditions);
         self
@@ -130,7 +129,7 @@ impl MediaQuery {
 #[cfg(test)]
 mod tests {
     use ui_core::Props;
-    use ui_core::geom::Size;
+    use ui_core::foundation::geom::Size;
     use ui_design::Appearance;
     use ui_style::StyleScope;
 

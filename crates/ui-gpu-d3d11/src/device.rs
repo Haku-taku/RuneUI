@@ -546,10 +546,7 @@ impl D3d11Device {
         let (view, width, height) = match self.targets.get(&dst.0) {
             Some(entry) => (entry.view.clone(), entry.width, entry.height),
             None => {
-                return Err(GpuError::Device(format!(
-                    "no present target {}",
-                    dst.0
-                )));
+                return Err(GpuError::Device(format!("no present target {}", dst.0)));
             }
         };
         let srv = self
@@ -1419,7 +1416,9 @@ fn slot_index(offsets: &[(String, u32)], name: &str) -> Option<usize> {
         Some(base) => format!("{base}[0]"),
         None => format!("{name}[0]"),
     };
-    offsets.iter().position(|(each, _)| each.as_str() == alternate)
+    offsets
+        .iter()
+        .position(|(each, _)| each.as_str() == alternate)
 }
 
 /// The bytecode of one program: vertex first, pixel second.

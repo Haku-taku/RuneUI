@@ -53,13 +53,13 @@ pub fn to_text_block(
                 // The mark's source range still covers the formula, so an edit slices the
                 // source; only what layout draws changed.
                 atoms.push(AtomBox::new(at, object.size()).object(object));
-                let mut run = TextRun::new(String::from(OBJECT), base);
+                let mut run = TextRun::new(String::from(OBJECT), base.clone());
                 look(&mut run, &kinds);
                 at += run.text.len();
                 runs.push(run);
                 continue;
             }
-            let mut run = TextRun::new(text, base);
+            let mut run = TextRun::new(text, base.clone());
             look(&mut run, &kinds);
             at += run.text.len();
             runs.push(run);

@@ -2,8 +2,8 @@
 //! fence line is the member the source spells out, and an edit there is carried to the rest.
 
 use ui_core::Id;
-use ui_core::change::Change;
-use ui_core::geom::{Color, Point};
+use ui_core::foundation::geom::{Color, Point};
+use ui_core::input::change::Change;
 use ui_core::{NodeData, PointerButton};
 use ui_platform::{App, AppLoop, Element};
 
@@ -69,12 +69,15 @@ fn build(source: &str) -> AppLoop<Page> {
 }
 
 /// The painted text of the node drawing `needle`, and where that node sits.
-fn painted(lp: &mut AppLoop<Page>, needle: &str) -> (Point, ui_core::geom::Rect, String) {
+fn painted(
+    lp: &mut AppLoop<Page>,
+    needle: &str,
+) -> (Point, ui_core::foundation::geom::Rect, String) {
     fn walk(
         tree: &ui_core::Tree,
         nid: ui_core::NodeId,
         needle: &str,
-        out: &mut Option<(ui_core::geom::Rect, String)>,
+        out: &mut Option<(ui_core::foundation::geom::Rect, String)>,
     ) {
         let Some(node) = tree.get(nid) else {
             return;
@@ -121,12 +124,12 @@ fn rebuild(lp: &mut AppLoop<Page>) {
 }
 
 /// The view that starts at buffer offset `base`, and where it sits.
-fn view_at(lp: &mut AppLoop<Page>, base: usize) -> (Point, ui_core::geom::Rect) {
+fn view_at(lp: &mut AppLoop<Page>, base: usize) -> (Point, ui_core::foundation::geom::Rect) {
     fn walk(
         tree: &ui_core::Tree,
         nid: ui_core::NodeId,
         base: usize,
-        out: &mut Option<ui_core::geom::Rect>,
+        out: &mut Option<ui_core::foundation::geom::Rect>,
     ) {
         let Some(node) = tree.get(nid) else {
             return;

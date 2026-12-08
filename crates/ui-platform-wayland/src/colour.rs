@@ -170,12 +170,13 @@ impl Dispatch<WpImageDescriptionInfoV1, ()> for WindowState {
             } => {
                 // Each coordinate arrives multiplied by one million.
                 let s = 1.0 / 1_000_000.0;
-                state.preferred_chromaticities = Some(ui_core::colour::Chromaticities {
-                    red: (r_x as f32 * s, r_y as f32 * s),
-                    green: (g_x as f32 * s, g_y as f32 * s),
-                    blue: (b_x as f32 * s, b_y as f32 * s),
-                    white: (w_x as f32 * s, w_y as f32 * s),
-                });
+                state.preferred_chromaticities =
+                    Some(ui_core::foundation::colour::Chromaticities {
+                        red: (r_x as f32 * s, r_y as f32 * s),
+                        green: (g_x as f32 * s, g_y as f32 * s),
+                        blue: (b_x as f32 * s, b_y as f32 * s),
+                        white: (w_x as f32 * s, w_y as f32 * s),
+                    });
             }
             _ => {}
         }

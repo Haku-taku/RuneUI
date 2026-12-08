@@ -62,6 +62,16 @@ impl<'a, 'b> Cx<'a, 'b> {
         self.motion
     }
 
+    /// The logical width of this window.
+    pub fn width(&self) -> u32 {
+        self.core.width()
+    }
+
+    /// The logical height of this window.
+    pub fn height(&self) -> u32 {
+        self.core.height()
+    }
+
     /// A built-in message: one array index and one refcount bump.
     pub fn t(&self, msg: Msg) -> Arc<str> {
         self.messages().text(msg)
@@ -119,7 +129,7 @@ impl<'a, 'b> Cx<'a, 'b> {
         &self,
         block: &ui_core::text::TextBlock,
         max_width: f32,
-    ) -> Option<ui_core::geom::Size> {
+    ) -> Option<ui_core::foundation::geom::Size> {
         self.core.text_size(block, max_width)
     }
 
@@ -135,7 +145,7 @@ impl<'a, 'b> Cx<'a, 'b> {
     /// The rect `id` took in the last layout, for a control that measures its siblings.
     ///
     /// `None` before the first layout, or when the host attached no retained tree.
-    pub fn rect_of(&self, id: Id) -> Option<ui_core::geom::Rect> {
+    pub fn rect_of(&self, id: Id) -> Option<ui_core::foundation::geom::Rect> {
         self.core.rect_of(id)
     }
 
@@ -250,10 +260,10 @@ pub struct NodeCx<'a> {
     anim: &'a mut ui_core::AnimStore,
     now: f64,
     /// Where animation reads are recorded, so a cached subtree can tell it went stale.
-    rec: Option<std::rc::Rc<std::cell::RefCell<ui_core::memo::Recorder>>>,
+    rec: Option<std::rc::Rc<std::cell::RefCell<ui_core::reactive::memo::Recorder>>>,
     /// This node's caret, composition and selection, as the engine holds them.
     caret: Option<usize>,
-    preedit: Option<ui_core::ime::Preedit>,
+    preedit: Option<ui_core::input::ime::Preedit>,
     selection: Option<ui_core::TextSelection>,
 }
 
@@ -285,7 +295,7 @@ impl<'a> NodeCx<'a> {
     }
 
     /// The input method's composition for this node, never merged into the buffer.
-    pub fn preedit(&self) -> Option<&ui_core::ime::Preedit> {
+    pub fn preedit(&self) -> Option<&ui_core::input::ime::Preedit> {
         self.preedit.as_ref()
     }
 
@@ -341,7 +351,7 @@ impl<'a> NodeCx<'a> {
         target: f32,
         stiffness: f32,
         damping: f32,
-    ) -> ui_core::anim::SpringState {
+    ) -> ui_core::reactive::anim::SpringState {
         let state = self.anim.spring(id, target, stiffness, damping, self.now);
         self.record(ui_core::Dep::Value { id, value: state.x });
         state
@@ -365,7 +375,7 @@ impl<'a> NodeCx<'a> {
         stiffness: f32,
         damping: f32,
         hint: f32,
-    ) -> ui_core::anim::SpringState {
+    ) -> ui_core::reactive::anim::SpringState {
         let state = self
             .anim
             .spring_hinted(id, target, stiffness, damping, hint, self.now);
@@ -377,9 +387,9 @@ impl<'a> NodeCx<'a> {
     pub fn animate_colour(
         &mut self,
         id: Id,
-        target: ui_core::geom::Color,
+        target: ui_core::foundation::geom::Color,
         spec: AnimSpec,
-    ) -> ui_core::geom::Color {
+    ) -> ui_core::foundation::geom::Color {
         let v = self.anim.animate_colour(id, target, spec, self.now);
         self.record(ui_core::Dep::AnimColour {
             id,
@@ -391,7 +401,12 @@ impl<'a> NodeCx<'a> {
     }
 
     /// Drive a parameter along keyframes; the last stop is its target.
-    pub fn animate_stops(&mut self, id: Id, stops: &[ui_core::anim::Stop], spec: AnimSpec) -> f32 {
+    pub fn animate_stops(
+        &mut self,
+        id: Id,
+        stops: &[ui_core::reactive::anim::Stop],
+        spec: AnimSpec,
+    ) -> f32 {
         let v = self.anim.animate_stops(id, stops, spec, self.now);
         self.record(ui_core::Dep::AnimStops {
             id,
@@ -425,7 +440,7 @@ impl<'a> NodeCx<'a> {
     }
 
     /// One instance's state; read it *after* retargeting so it describes this frame.
-    pub fn status(&self, id: Id) -> Option<ui_core::anim::Status> {
+    pub fn status(&self, id: Id) -> Option<ui_core::reactive::anim::Status> {
         let status = self.anim.status(id, self.now);
         self.record(ui_core::Dep::Status { id, status });
         status
@@ -501,7 +516,7 @@ mod tests {
         let mut cx = wrap(&mut core, env);
         assert_eq!(cx.motion(), MotionPreference::new(true, 0.5));
         let value_id = Id::str("value");
-        let spec = AnimSpec::new(0.3, ui_core::anim::Easing::Linear);
+        let spec = AnimSpec::new(0.3, ui_core::reactive::anim::Easing::Linear);
         let landed = cx.at(Id::str("button")).animate(value_id, 1.0, spec);
         assert_eq!(
             landed, 1.0,

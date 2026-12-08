@@ -16,8 +16,8 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ui_core::colour::ContentColour;
-use ui_core::draw::{ImageEntry, ImageSource, Sampling};
+use ui_core::foundation::colour::ContentColour;
+use ui_core::render::draw::{ImageEntry, ImageSource, Sampling};
 
 use crate::IDLE_WINDOW;
 use crate::files::FileKind;
@@ -146,12 +146,32 @@ impl FileIcons {
 
     /// The picture for this item: from memory, or a queued request that answers `Loading`.
     /// `Absent` means the caller draws its own mark; that answer is cached like a picture.
-    pub fn get(&self, request: &FileIconRequest) -> FileIconState {
-        match self.pictures.get(request) {
+    /// Read the current answer and track its publication in this build scope.
+    pub fn read(&self, cx: &ui_core::Cx<'_>, request: &FileIconRequest) -> FileIconState {
+        let (answer, stamp) = self.pictures.read(request);
+        cx.track_dependency(&stamp);
+        match answer {
             State::Loading => FileIconState::Loading,
             State::Ready(entry) => FileIconState::Ready(entry),
             State::Absent => FileIconState::Absent,
         }
+    }
+
+    pub fn read_untracked(&self, request: &FileIconRequest) -> FileIconState {
+        match self.pictures.read_untracked(request) {
+            State::Loading => FileIconState::Loading,
+            State::Ready(entry) => FileIconState::Ready(entry),
+            State::Absent => FileIconState::Absent,
+        }
+    }
+
+    #[deprecated(note = "use read(cx, request) in declarations or read_untracked(request)")]
+    pub fn get(&self, request: &FileIconRequest) -> FileIconState {
+        self.read_untracked(request)
+    }
+
+    pub fn publication_revision(&self) -> u64 {
+        self.pictures.publication_revision()
     }
 
     /// Keep the icons through the idle window while the returned claim lives: a window that
@@ -160,7 +180,7 @@ impl FileIcons {
         self.pictures.keep_alive()
     }
 
-    /// How many requests have finished. The loop forces one frame when this moves.
+    /// How many worker requests have finished, independently of invalidation.
     pub fn completed(&self) -> u64 {
         self.pictures.completed()
     }
@@ -340,12 +360,15 @@ mod tests {
         let (provider, calls) = counting(square);
         let icons = FileIcons::new(provider, waker());
         for path in ["/a.txt", "/b.txt"] {
-            assert!(matches!(icons.get(&request(path)), FileIconState::Loading));
+            assert!(matches!(
+                icons.read_untracked(&request(path)),
+                FileIconState::Loading
+            ));
         }
         wait_for(&icons, 2);
         assert_eq!(calls.load(Ordering::Acquire), 2);
-        let first = icons.get(&request("/a.txt"));
-        let second = icons.get(&request("/b.txt"));
+        let first = icons.read_untracked(&request("/a.txt"));
+        let second = icons.read_untracked(&request("/b.txt"));
         let (FileIconState::Ready(first), FileIconState::Ready(second)) = (first, second) else {
             panic!("both items answer a picture");
         };
@@ -363,13 +386,13 @@ mod tests {
         let (provider, calls) = counting(nothing);
         let icons = FileIcons::new(provider, waker());
         assert!(matches!(
-            icons.get(&request("/missing")),
+            icons.read_untracked(&request("/missing")),
             FileIconState::Loading
         ));
         wait_for(&icons, 1);
         for _ in 0..3 {
             assert!(matches!(
-                icons.get(&request("/missing")),
+                icons.read_untracked(&request("/missing")),
                 FileIconState::Absent
             ));
         }
@@ -384,13 +407,13 @@ mod tests {
         let icons = FileIcons::new(provider, waker());
         let small = FileIconRequest::new("/a.txt", FileKind::Text, false, 20);
         let large = FileIconRequest::new("/a.txt", FileKind::Text, false, 80);
-        icons.get(&small);
-        icons.get(&large);
+        icons.read_untracked(&small);
+        icons.read_untracked(&large);
         wait_for(&icons, 2);
-        let FileIconState::Ready(small) = icons.get(&small) else {
+        let FileIconState::Ready(small) = icons.read_untracked(&small) else {
             panic!("the small picture is ready");
         };
-        let FileIconState::Ready(large) = icons.get(&large) else {
+        let FileIconState::Ready(large) = icons.read_untracked(&large) else {
             panic!("the large picture is ready");
         };
         assert_eq!((small.width, small.height), (20, 20));
@@ -405,15 +428,21 @@ mod tests {
         let (provider, _calls) = counting(square);
         let icons = FileIcons::new(provider, waker());
         let request = request("/a.txt");
-        assert!(matches!(icons.get(&request), FileIconState::Loading));
+        assert!(matches!(
+            icons.read_untracked(&request),
+            FileIconState::Loading
+        ));
         wait_for(&icons, 1);
-        let FileIconState::Ready(first) = icons.get(&request) else {
+        let FileIconState::Ready(first) = icons.read_untracked(&request) else {
             panic!("the first picture is ready");
         };
         icons.clear();
-        assert!(matches!(icons.get(&request), FileIconState::Loading));
+        assert!(matches!(
+            icons.read_untracked(&request),
+            FileIconState::Loading
+        ));
         wait_for(&icons, 2);
-        let FileIconState::Ready(second) = icons.get(&request) else {
+        let FileIconState::Ready(second) = icons.read_untracked(&request) else {
             panic!("the re-made picture is ready");
         };
         assert_eq!(first.id, second.id, "one picture, one id");
@@ -437,7 +466,7 @@ mod tests {
         let seen = Arc::new(std::sync::Mutex::new(None));
         let icons = FileIcons::new(Box::new(Where(Arc::clone(&seen))), waker());
         assert!(matches!(
-            icons.get(&request("/a.txt")),
+            icons.read_untracked(&request("/a.txt")),
             FileIconState::Loading
         ));
         wait_for(&icons, 1);

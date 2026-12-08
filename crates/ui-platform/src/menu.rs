@@ -5,7 +5,7 @@
 //! ordinary ones instead of a second painter.
 
 use ui_core::Id;
-use ui_core::geom::{Color, Point};
+use ui_core::foundation::geom::{Color, Point};
 use ui_core::menu::{MenuIcon, MenuItem, MenuRow};
 use ui_core::text::{TextBlock, TextStyle, Variations, Weight};
 
@@ -184,8 +184,11 @@ pub(crate) const CHECK_GAP: f32 = 6.0;
 pub(crate) const REASON_GAP: f32 = 2.0;
 
 /// WinUI's `ControlFastAnimationDuration`, decelerating on (0,0,0,1).
-pub(crate) const ENTRANCE: ui_core::anim::AnimSpec =
-    ui_core::anim::AnimSpec::new(0.167, ui_core::anim::Easing::Cubic(0.0, 0.0, 0.0, 1.0));
+pub(crate) const ENTRANCE: ui_core::reactive::anim::AnimSpec =
+    ui_core::reactive::anim::AnimSpec::new(
+        0.167,
+        ui_core::reactive::anim::Easing::Cubic(0.0, 0.0, 0.0, 1.0),
+    );
 
 /// What Enter did on an open menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -6,13 +6,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use ui_core::collections::{FastHasher, FastMap, FastSet};
+use ui_core::foundation::collections::{FastHasher, FastMap, FastSet};
 
-use ui_core::draw::{
+use ui_core::foundation::geom::Rect;
+use ui_core::render::draw::{
     DrawList, GlyphPrim, LinePrim, MathPrim, Op, PrimKind, RectPrim, TextPrim, Transform,
 };
-use ui_core::geom::Rect;
-use ui_core::math::MathItem;
+use ui_core::text::formula::MathItem;
 use ui_core::timed;
 use ui_core::{Family, TextStyle};
 use ui_text::{FaceId, FontProvider, FontRequest, GenericFamily, Script};
@@ -170,7 +170,7 @@ impl FormulaShaper {
             SHAPE_EM,
             script,
             direction,
-            ui_text::Features::NONE,
+            &ui_text::Features::NONE,
         ))
     }
 
@@ -241,7 +241,7 @@ impl FormulaShaper {
         pen: &mut f32,
     ) {
         let body = text.get(level.range.clone()).unwrap_or("");
-        for (offset, cluster) in ui_core::grapheme::clusters(body) {
+        for (offset, cluster) in ui_core::text::grapheme::clusters(body) {
             let start = level.range.start + offset;
             let end = start + cluster.len();
             let covered = candidates.iter().find_map(|face| {
@@ -319,10 +319,6 @@ pub struct TextPass {
     styled: FastMap<(Family, u16, bool), Vec<FaceId>>,
     /// One shaper per face, because a run must be shaped by the face that covers it.
     shapers: FastMap<FaceId, Shaper>,
-    /// Script to the face found to cover it, within one family.
-    /// Best face per (family, script, weight, italic): keying on the script alone let a bold
-    /// run reuse a regular face, and let an icon face answer for unrelated Latin text.
-    script_face: FastMap<(Family, Script, u16, bool), FaceId>,
     /// Atlas generation: `(rasterized, grows)` when the atlas last changed.
     atlas_mark: (u64, u64),
     version: u64,
@@ -352,7 +348,8 @@ pub struct TextPass {
     math_default_scanned: bool,
     /// Laid-out formulas, keyed by family, source, size and style: a still page rebuilds
     /// its formula nodes every frame, and parsing the MathML again is the whole cost.
-    math_formulas: FastMap<u64, Result<ui_core::math::Formula, ui_core::math::MathError>>,
+    math_formulas:
+        FastMap<u64, Result<ui_core::text::formula::Formula, ui_core::text::formula::MathError>>,
     /// Structural editors by node id, kept across frames while their controls are mounted.
     math_editors: FastMap<ui_core::Id, MathEditorEntry>,
     /// The frame the editors above were last pruned in.
@@ -402,15 +399,15 @@ fn edit_rect(rect: ui_math::EditRect) -> ui_core::MathEditRect {
 /// A plain filled rect: a formula's rule or background.
 /// A display-list segment placed at the formula's origin and baseline.
 fn math_line(
-    origin: ui_core::geom::Point,
+    origin: ui_core::foundation::geom::Point,
     baseline: f32,
     [x1, y1, x2, y2]: [f32; 4],
     thickness: f32,
     colour: ui_core::Color,
 ) -> LinePrim {
     LinePrim {
-        from: ui_core::geom::Point::new(origin.x + x1, baseline + y1),
-        to: ui_core::geom::Point::new(origin.x + x2, baseline + y2),
+        from: ui_core::foundation::geom::Point::new(origin.x + x1, baseline + y1),
+        to: ui_core::foundation::geom::Point::new(origin.x + x2, baseline + y2),
         thickness,
         colour,
     }
@@ -418,7 +415,7 @@ fn math_line(
 
 fn math_rect(x: f32, y: f32, w: f32, h: f32, fill: ui_core::Color) -> RectPrim {
     RectPrim {
-        rect: ui_core::geom::Rect::new(x, y, w, h),
+        rect: ui_core::foundation::geom::Rect::new(x, y, w, h),
         radius: ui_core::Corners::ZERO,
         fill,
         gradient: None,
@@ -432,11 +429,12 @@ fn math_rect(x: f32, y: f32, w: f32, h: f32, fill: ui_core::Color) -> RectPrim {
 struct Prepared {
     flat: String,
     spans: Vec<ui_core::Span>,
+    graphemes: Vec<usize>,
     /// The lines layout already sized; paint draws these instead of wrapping again.
     layout: std::sync::Arc<ui_core::InlineLayout>,
 }
 
-/// One char boundary on a line, and where it sits on the surface.
+/// One grapheme edge on a line, and where it sits on the surface.
 ///
 /// Built from the shaped glyphs, so a click, a caret and a selection all agree about
 /// where byte `n` is — prefix-shaping each of them separately would let them drift.
@@ -445,6 +443,7 @@ struct Boundary {
     byte: usize,
     x: f32,
     rtl: bool,
+    affinity: ui_core::TextAffinity,
 }
 
 impl Default for TextPass {
@@ -516,7 +515,6 @@ impl TextPass {
         // A stack built before the family existed would keep answering "no such face", and
         // a metric cached under the old stack would keep the old advance.
         self.styled.clear();
-        self.script_face.clear();
         self.rebuild_stack();
         self.forget_measurements();
     }
@@ -530,7 +528,6 @@ impl TextPass {
             stack: Vec::new(),
             emoji: Vec::new(),
             shapers: FastMap::default(),
-            script_face: FastMap::default(),
             atlas_mark: (0, 0),
             version: 0,
             unresolved: 0,
@@ -710,32 +707,46 @@ impl TextPass {
                 // Images carry no text, so the resolved list keeps them only for the painter.
                 PrimKind::Shadow => {
                     let owner = list.owners.shadows[prim.index as usize];
+                    out.transform = list.places.get(PrimKind::Shadow, prim.index as usize);
                     out.push_shadow(owner, list.prims.shadows[prim.index as usize]);
+                    out.transform = None;
                 }
                 PrimKind::Image => {
                     let owner = list.owners.images[prim.index as usize];
+                    out.transform = list.places.get(PrimKind::Image, prim.index as usize);
                     out.push_image_prim(owner, list.prims.images[prim.index as usize]);
+                    out.transform = None;
                 }
                 // Arcs and ellipses carry no text either; they only need to survive the pass.
                 PrimKind::Sector => {
                     let owner = list.owners.sectors[prim.index as usize];
+                    out.transform = list.places.get(PrimKind::Sector, prim.index as usize);
                     out.push_sector(owner, list.prims.sectors[prim.index as usize]);
+                    out.transform = None;
                 }
                 PrimKind::Ellipse => {
                     let owner = list.owners.ellipses[prim.index as usize];
+                    out.transform = list.places.get(PrimKind::Ellipse, prim.index as usize);
                     out.push_ellipse(owner, list.prims.ellipses[prim.index as usize]);
+                    out.transform = None;
                 }
                 PrimKind::Line => {
                     let owner = list.owners.lines[prim.index as usize];
+                    out.transform = list.places.get(PrimKind::Line, prim.index as usize);
                     out.push_line(owner, list.prims.lines[prim.index as usize]);
+                    out.transform = None;
                 }
                 PrimKind::Rect => {
                     let owner = list.owners.rects[prim.index as usize];
+                    out.transform = list.places.get(PrimKind::Rect, prim.index as usize);
                     out.push_rect(owner, list.prims.rects[prim.index as usize]);
+                    out.transform = None;
                 }
                 PrimKind::Glyph => {
                     let owner = list.owners.glyphs[prim.index as usize];
+                    out.transform = list.places.get(PrimKind::Glyph, prim.index as usize);
                     out.push_glyph(owner, list.prims.glyphs[prim.index as usize]);
+                    out.transform = None;
                 }
                 PrimKind::Text => {
                     let owner = list.owners.texts[prim.index as usize];
@@ -876,8 +887,8 @@ impl TextPass {
         source: &str,
         size: f32,
         display: bool,
-        style: Option<ui_core::math::MathErrorStyle>,
-    ) -> Result<ui_core::math::Formula, ui_core::math::MathError> {
+        style: Option<ui_core::text::formula::MathErrorStyle>,
+    ) -> Result<ui_core::text::formula::Formula, ui_core::text::formula::MathError> {
         use std::hash::{Hash, Hasher};
         let mut h = FastHasher::default();
         self.fonts_version.hash(&mut h);
@@ -898,8 +909,8 @@ impl TextPass {
             Some(entry) => entry
                 .math
                 .layout_recovering_with(source, size, display, style, Some(&*entry.shaper))
-                .map_err(|error| ui_core::math::MathError::Failed(error.to_string())),
-            None => Err(ui_core::math::MathError::NoFace),
+                .map_err(|error| ui_core::text::formula::MathError::Failed(error.to_string())),
+            None => Err(ui_core::text::formula::MathError::NoFace),
         };
         if self.math_formulas.len() >= MATH_FORMULA_CACHE_MAX {
             self.math_formulas.clear();
@@ -1072,8 +1083,8 @@ impl TextPass {
     pub fn math_edit_formula(
         &mut self,
         id: ui_core::Id,
-        style: Option<ui_core::math::MathErrorStyle>,
-    ) -> Option<ui_core::math::Formula> {
+        style: Option<ui_core::text::formula::MathErrorStyle>,
+    ) -> Option<ui_core::text::formula::Formula> {
         self.math_editors
             .get_mut(&id)
             .map(|entry| entry.editor.formula(style))
@@ -1246,9 +1257,9 @@ impl TextPass {
     fn math_items(
         &mut self,
         family: &str,
-        formula: &ui_core::math::Formula,
+        formula: &ui_core::text::formula::Formula,
         ink: ui_core::Color,
-        origin: ui_core::geom::Point,
+        origin: ui_core::foundation::geom::Point,
         scale: f32,
     ) -> Option<(Vec<RectPrim>, Vec<GlyphPrim>, Vec<LinePrim>)> {
         let (primary, shaper) = {
@@ -1412,11 +1423,17 @@ impl TextPass {
         Vec<LinePrim>,
         Option<RectPrim>,
     ) {
-        let prep = self.prepare(text);
+        let geometry = text.geometry();
+        let prep = self.prepare(&geometry);
         // The caret belongs to the line, not to the glyphs: an empty block draws no ink and
         // still shows where the caret stands, which is the whole of a blank markdown row.
         let caret_rect = text.caret.and_then(|caret| {
-            let rect = self.caret_rect_with(text, &prep, caret.offset, scale)?;
+            let rect = self.caret_rect_with(
+                &geometry,
+                &prep,
+                ui_core::TextPosition::new(caret.offset, caret.affinity),
+                scale,
+            )?;
             Some(RectPrim {
                 rect,
                 radius: ui_core::Corners::ZERO,
@@ -1445,7 +1462,7 @@ impl TextPass {
 
         let mut out = Vec::new();
         let mut lines = Vec::new();
-        let number_style = text.block.runs.first().map(|run| run.style);
+        let number_style = text.block.runs.first().map(|run| &run.style);
         let mut number = text.block.line_numbers.map(|numbers| numbers.start);
         for (index, line) in prep.layout.lines.iter().enumerate() {
             let range = line.range();
@@ -1456,8 +1473,8 @@ impl TextPass {
                 .then(|| format!("{body}{}", ui_text::ELLIPSIS));
             let slice = owned.as_deref().unwrap_or(body);
             // The line's own baseline, from the layout that sized the block.
-            let baseline = self.line_baseline(text, &prep, index);
-            let x = self.line_x(text, &prep, index);
+            let baseline = self.line_baseline(&geometry, &prep, index);
+            let x = self.line_x(&geometry, &prep, index);
             if !slice.is_empty() {
                 self.shape_line(
                     slice,
@@ -1468,7 +1485,7 @@ impl TextPass {
                     x,
                     line,
                     x,
-                    Self::justify_extra(text, &prep, index),
+                    Self::justify_extra(&geometry, &prep, index),
                     scale,
                     text.ink,
                     ink_override,
@@ -1488,13 +1505,13 @@ impl TextPass {
                     let label = value.to_string();
                     let style = ui_core::TextStyle {
                         size: numbers.size,
-                        ..style
+                        ..style.clone()
                     };
                     let before = out.len();
                     let advance = self.shape_span(
                         &label,
                         0,
-                        style,
+                        &style,
                         baseline,
                         x,
                         scale,
@@ -1511,7 +1528,7 @@ impl TextPass {
             }
             // An atom reserves a box; its object fills it. The faint block stays for a box
             // with no object, because an empty gap would read as a missing glyph.
-            let top = Self::line_top(text, &prep) + line.y;
+            let top = Self::line_top(&geometry, &prep) + line.y;
             for atom in &line.atoms {
                 // A held node paints itself in tree order; the pass leaves its bytes blank.
                 // The layout is shared between nodes that measured alike, so the child is
@@ -1523,7 +1540,7 @@ impl TextPass {
                 {
                     continue;
                 }
-                let rect = atom.rect(ui_core::geom::Point::new(x, top));
+                let rect = atom.rect(ui_core::foundation::geom::Point::new(x, top));
                 let object = text
                     .block
                     .atoms
@@ -1559,7 +1576,7 @@ impl TextPass {
                         self.shape_span(
                             glyphs,
                             0,
-                            *style,
+                            style,
                             baseline,
                             x,
                             scale,
@@ -1617,7 +1634,7 @@ impl TextPass {
                 continue;
             };
             out.extend(
-                self.selection_fragments_with(text, prep, span.range.clone(), scale)
+                self.selection_fragments_with(&text.geometry(), prep, span.range.clone(), scale)
                     .into_iter()
                     .map(|f| RectPrim {
                         rect: f.rect,
@@ -1648,33 +1665,91 @@ impl TextPass {
         scale: f32,
         selection: Option<&(std::ops::Range<usize>, ui_core::Color)>,
     ) -> Vec<RectPrim> {
+        let geometry = text.geometry();
         let mut out = Vec::new();
         // A line's boundaries are shaped once, however many spans decorate it.
-        let mut shaped: Vec<Option<Vec<Boundary>>> = vec![None; prep.layout.lines.len()];
-        for span in &prep.spans {
-            if !span.visibility.painted() || !(span.underline.drawn() || span.strikethrough.drawn())
-            {
+        let mut shaped = vec![None; prep.layout.lines.len()];
+        let local = prep
+            .spans
+            .iter()
+            .filter(|span| span.visibility.painted())
+            .map(|span| {
+                (
+                    span.range.clone(),
+                    &span.style,
+                    span.ink.unwrap_or(text.ink),
+                    span.underline,
+                    span.strikethrough,
+                    span.range.start,
+                )
+            });
+        let propagated = text
+            .block
+            .decorations
+            .iter()
+            .map(|decoration| (decoration, &decoration.font))
+            .chain(text.decorations.iter().map(|decoration| {
+                (
+                    decoration,
+                    text.block.base_style.as_ref().unwrap_or(&decoration.font),
+                )
+            }))
+            .flat_map(|(decoration, font)| {
+                prep.spans
+                    .iter()
+                    .filter(|span| span.visibility.painted())
+                    .map(move |span| {
+                        (
+                            span.range.clone(),
+                            font,
+                            decoration.color,
+                            if decoration.lines.underline {
+                                decoration.style.decoration()
+                            } else {
+                                ui_core::Decoration::None
+                            },
+                            if decoration.lines.line_through {
+                                decoration.style.decoration()
+                            } else {
+                                ui_core::Decoration::None
+                            },
+                            0,
+                        )
+                    })
+            });
+        for (range, font, ink, underline, strikethrough, pattern_start) in local.chain(propagated) {
+            if !(underline.drawn() || strikethrough.drawn()) {
                 continue;
             }
-            let Some(metrics) = self.line_metrics(&span.style) else {
+            let Some(metrics) = self.line_metrics(font) else {
                 continue;
             };
-            let size = span.style.size.max(1.0);
-            let ink = span.ink.unwrap_or(text.ink);
+            let size = font.size.max(1.0);
             for (index, line) in prep.layout.lines.iter().enumerate() {
                 let line_range = line.range();
-                let from = span.range.start.max(line_range.start);
-                let to = span.range.end.min(line_range.end);
+                let from = range.start.max(line_range.start);
+                let to = range.end.min(line_range.end);
                 if from >= to {
                     continue;
                 }
-                let bounds =
-                    shaped[index].get_or_insert_with(|| self.boundaries(text, prep, index, scale));
-                let fallback = self.line_x(text, prep, index);
-                let baseline = self.line_baseline(text, prep, index);
+                let fallback = self.line_x(&geometry, prep, index);
+                let (bounds, holes) = shaped[index].get_or_insert_with(|| {
+                    let bounds = self.boundaries(&geometry, prep, index, scale);
+                    let mut holes: Vec<_> = line
+                        .atoms
+                        .iter()
+                        .map(|atom| {
+                            let left = Self::x_at(&bounds, atom.at, fallback);
+                            (left, left + atom.size.w)
+                        })
+                        .collect();
+                    holes.sort_by(|first, second| first.0.total_cmp(&second.0));
+                    (bounds, holes)
+                });
+                let baseline = self.line_baseline(&geometry, prep, index);
                 // The pattern starts where the span does, so a piece the selection cut out
                 // continues the run's dots and waves instead of restarting them.
-                let origin = Self::x_at(bounds, from, fallback);
+                let origin = Self::x_at(bounds, pattern_start.max(line_range.start), fallback);
                 for (range, selected) in ui_core::text::decoration_pieces(from..to, selection) {
                     let x0 = Self::x_at(bounds, range.start, fallback);
                     let x1 = Self::x_at(bounds, range.end, fallback);
@@ -1684,8 +1759,8 @@ impl TextPass {
                     };
                     let (left, width) = (x0.min(x1), (x1 - x0).abs());
                     for (style, decoration) in [
-                        (span.underline, metrics.underline),
-                        (span.strikethrough, metrics.strikeout),
+                        (underline, metrics.underline),
+                        (strikethrough, metrics.strikeout),
                     ] {
                         if !style.drawn() {
                             continue;
@@ -1698,15 +1773,40 @@ impl TextPass {
                         for rect in ui_core::text::decoration_rects(
                             style, left, width, top, thickness, origin,
                         ) {
-                            out.push(RectPrim {
-                                rect,
-                                radius: ui_core::Corners::ZERO,
-                                fill: piece_ink,
-                                gradient: None,
-                                border: None,
-                                border_gradient: None,
-                                notch: None,
-                            });
+                            let end = rect.origin.x + rect.size.w;
+                            let mut start = rect.origin.x;
+                            let mut push = |from: f32, to: f32| {
+                                if from < to {
+                                    out.push(RectPrim {
+                                        rect: Rect::new(
+                                            from,
+                                            rect.origin.y,
+                                            to - from,
+                                            rect.size.h,
+                                        ),
+                                        radius: ui_core::Corners::ZERO,
+                                        fill: piece_ink,
+                                        gradient: None,
+                                        border: None,
+                                        border_gradient: None,
+                                        notch: None,
+                                    });
+                                }
+                            };
+                            for &(left, right) in holes.iter() {
+                                if right <= start {
+                                    continue;
+                                }
+                                if left >= end {
+                                    break;
+                                }
+                                push(start, left);
+                                start = start.max(right);
+                                if start >= end {
+                                    break;
+                                }
+                            }
+                            push(start, end);
                         }
                     }
                 }
@@ -1725,15 +1825,15 @@ impl TextPass {
         let Some(range) = text.composing.clone() else {
             return Vec::new();
         };
-        self.selection_fragments_with(text, prep, range, scale)
+        self.selection_fragments_with(&text.geometry(), prep, range, scale)
             .into_iter()
             .map(|f| RectPrim {
-                rect: ui_core::geom::Rect {
-                    origin: ui_core::geom::Point::new(
+                rect: ui_core::foundation::geom::Rect {
+                    origin: ui_core::foundation::geom::Point::new(
                         f.rect.origin.x,
                         f.rect.origin.y + f.rect.size.h - COMPOSING_UNDERLINE,
                     ),
-                    size: ui_core::geom::Size {
+                    size: ui_core::foundation::geom::Size {
                         w: f.rect.size.w,
                         h: COMPOSING_UNDERLINE,
                     },
@@ -1761,7 +1861,8 @@ impl TextPass {
         let Some(selection) = &text.selection else {
             return (Vec::new(), None);
         };
-        let fragments = self.selection_fragments_with(text, prep, selection.range.clone(), scale);
+        let fragments =
+            self.selection_fragments_with(&text.geometry(), prep, selection.range.clone(), scale);
         if fragments.is_empty() {
             return (Vec::new(), None);
         }
@@ -1780,7 +1881,8 @@ impl TextPass {
     }
 
     /// Flatten and take the wrapped lines; paint and every query start from this.
-    fn prepare(&mut self, text: &TextPrim) -> Prepared {
+    fn prepare(&mut self, text: impl Into<ui_core::text::TextGeometry>) -> Prepared {
+        let text = text.into();
         let (flat, spans) = text.block.flatten();
         // Layout already wrapped this block; a prim built outside layout gets it here once.
         let layout = match &text.layout {
@@ -1788,6 +1890,10 @@ impl TextPass {
             None => self.layout(&text.block, text.max_width),
         };
         Prepared {
+            graphemes: ui_core::text::grapheme::clusters(&flat)
+                .map(|(offset, _)| offset)
+                .chain(std::iter::once(flat.len()))
+                .collect(),
             flat,
             spans,
             layout,
@@ -1795,15 +1901,25 @@ impl TextPass {
     }
 
     /// Left edge of a line, honouring the block's alignment and first-line indent.
-    fn line_x(&self, text: &TextPrim, prep: &Prepared, index: usize) -> f32 {
-        self.line_origin(text, prep, index).x
+    fn line_x(
+        &self,
+        text: impl Into<ui_core::text::TextGeometry>,
+        prep: &Prepared,
+        index: usize,
+    ) -> f32 {
+        self.line_origin(&text.into(), prep, index).x
     }
 
     /// Top-left corner of a line, from the rule layout placement also uses.
     ///
     /// A widget inside a line is placed from this same call, so its rect and the caret
     /// cannot disagree about where the line starts.
-    fn line_origin(&self, text: &TextPrim, prep: &Prepared, index: usize) -> ui_core::geom::Point {
+    fn line_origin(
+        &self,
+        text: &ui_core::text::TextGeometry,
+        prep: &Prepared,
+        index: usize,
+    ) -> ui_core::foundation::geom::Point {
         prep.layout.line_origin(
             index,
             text.origin,
@@ -1820,7 +1936,7 @@ impl TextPass {
     /// forced break — CSS leaves both flush, so the few words before a newline are never
     /// spread across the row. The target is the same box `line_x` aligns inside, so indent
     /// and alignment agree.
-    fn justify_extra(text: &TextPrim, prep: &Prepared, index: usize) -> f32 {
+    fn justify_extra(text: &ui_core::text::TextGeometry, prep: &Prepared, index: usize) -> f32 {
         if text.block.align != ui_core::TextAlign::Justify
             || index + 1 >= prep.layout.lines.len()
             || Self::ends_at_forced_break(&prep.flat, &prep.layout.lines[index])
@@ -1854,7 +1970,7 @@ impl TextPass {
 
     /// Top of the line block: `origin` is the node's box top, and the block sits centred in
     /// a box taller than it, so an icon is not pinned to the top of its 1.4 em slot.
-    fn line_top(text: &TextPrim, prep: &Prepared) -> f32 {
+    fn line_top(text: &ui_core::text::TextGeometry, prep: &Prepared) -> f32 {
         // Line 0 begins at the block's own top, so the shared origin answers for the block.
         prep.layout
             .line_origin(
@@ -1869,22 +1985,29 @@ impl TextPass {
     }
 
     /// Baseline of a line, from the block's origin.
-    fn line_baseline(&self, text: &TextPrim, prep: &Prepared, index: usize) -> f32 {
+    fn line_baseline(
+        &self,
+        text: impl Into<ui_core::text::TextGeometry>,
+        prep: &Prepared,
+        index: usize,
+    ) -> f32 {
         let line = &prep.layout.lines[index];
-        Self::line_top(text, prep) + line.y + line.baseline
+        Self::line_top(&text.into(), prep) + line.y + line.baseline
     }
 
-    /// Every char boundary of one line and where it sits, in visual (left-to-right) order.
+    /// Every legal grapheme edge of one line, in visual (left-to-right) order.
     ///
     /// RTL runs contribute the *end* of a cluster at their left edge: the glyph's left
     /// side is where the reader has finished it, not where they started.
     fn boundaries(
         &mut self,
-        text: &TextPrim,
+        text: impl Into<ui_core::text::TextGeometry>,
         prep: &Prepared,
         index: usize,
         scale: f32,
     ) -> Vec<Boundary> {
+        let geometry = text.into();
+        let text = &geometry;
         let layout = &prep.layout.lines[index];
         let range = layout.range();
         let body = prep.flat.get(range.clone()).unwrap_or("");
@@ -1901,9 +2024,9 @@ impl TextPass {
                 x,
                 layout,
                 x,
-                Self::justify_extra(text, prep, index),
+                Self::justify_extra(&text, prep, index),
                 scale,
-                text.ink,
+                ui_core::Color::BLACK,
                 None,
                 None,
                 Some(&mut out),
@@ -1915,7 +2038,41 @@ impl TextPass {
         for b in &mut out {
             b.byte += start;
         }
+        out.retain(|boundary| prep.graphemes.binary_search(&boundary.byte).is_ok());
+        if out.is_empty() {
+            out.push(Boundary {
+                byte: start,
+                x,
+                rtl: prep.layout.rtl,
+                affinity: ui_core::TextAffinity::Downstream,
+            });
+        }
+        out.sort_by(|first, second| {
+            first
+                .x
+                .total_cmp(&second.x)
+                .then_with(|| first.byte.cmp(&second.byte))
+                .then_with(|| {
+                    (first.affinity == ui_core::TextAffinity::Downstream)
+                        .cmp(&(second.affinity == ui_core::TextAffinity::Downstream))
+                })
+        });
+        out.dedup_by(|first, second| {
+            first.byte == second.byte && first.x == second.x && first.affinity == second.affinity
+        });
         out
+    }
+
+    fn position_x(bounds: &[Boundary], position: ui_core::TextPosition, fallback: f32) -> f32 {
+        bounds
+            .iter()
+            .find(|boundary| {
+                boundary.byte == position.offset && boundary.affinity == position.affinity
+            })
+            .map_or_else(
+                || Self::x_at(bounds, position.offset, fallback),
+                |boundary| boundary.x,
+            )
     }
 
     /// x of `byte` among visual boundaries; a byte inside a cluster takes the nearest one.
@@ -1947,59 +2104,265 @@ impl TextPass {
     /// The caret for `index`, or `None` when the block has no lines at all.
     fn caret_rect_with(
         &mut self,
-        text: &TextPrim,
+        text: &ui_core::text::TextGeometry,
         prep: &Prepared,
-        index: usize,
+        position: ui_core::TextPosition,
         scale: f32,
-    ) -> Option<ui_core::geom::Rect> {
+    ) -> Option<ui_core::foundation::geom::Rect> {
         if prep.layout.lines.is_empty() {
             return None;
         }
-        let at = ui_core::text_input::clamp(&prep.flat, index);
-        // A wrapped boundary belongs to the next line, which is where paint puts it too.
+        let at = ui_core::text::text_input::clamp(&prep.flat, position.offset);
         let lines = &prep.layout.lines;
-        let line = lines
-            .iter()
-            .position(|l| l.range().contains(&at))
-            .or_else(|| lines.iter().position(|l| at <= l.range().end))
-            .unwrap_or(lines.len() - 1);
+        let line = Self::position_line(lines, ui_core::TextPosition::new(at, position.affinity))?;
         let bounds = self.boundaries(text, prep, line, scale);
         let fallback = self.line_x(text, prep, line);
-        let x = Self::x_at(&bounds, at, fallback);
+        let x = Self::position_x(
+            &bounds,
+            ui_core::TextPosition::new(at, position.affinity),
+            fallback,
+        );
         let box_line = &lines[line];
-        Some(ui_core::geom::Rect::new(
+        Some(ui_core::foundation::geom::Rect::new(
             x - CARET_WIDTH * 0.5,
-            Self::line_top(text, prep) + box_line.y,
+            Self::line_top(&text, prep) + box_line.y,
             CARET_WIDTH,
             box_line.height,
         ))
     }
 
     /// The cluster boundary nearest to a surface point; the click-to-caret primitive.
-    pub fn index_at(&mut self, text: &TextPrim, p: ui_core::geom::Point, scale: f32) -> usize {
-        let prep = self.prepare(text);
+    pub fn index_at(
+        &mut self,
+        text: &TextPrim,
+        p: ui_core::foundation::geom::Point,
+        scale: f32,
+    ) -> usize {
+        self.position_at(text, p, scale).offset
+    }
+
+    pub fn position_at(
+        &mut self,
+        text: impl Into<ui_core::text::TextGeometry>,
+        point: ui_core::Point,
+        scale: f32,
+    ) -> ui_core::TextPosition {
+        let text = text.into();
+        let prep = self.prepare(&text);
         let lines = &prep.layout.lines;
         if lines.is_empty() {
-            return 0;
+            return 0.into();
         }
         // Lines can differ in height, so pick by each one's own box, not by a fixed step.
-        let rel = (p.y - Self::line_top(text, &prep)).max(0.0);
+        let rel = (point.y - Self::line_top(&text, &prep)).max(0.0);
         let line = lines
             .iter()
             .position(|l| rel < l.bottom())
             .unwrap_or(lines.len() - 1);
-        let bounds = self.boundaries(text, &prep, line, scale);
+        self.position_on_line(&text, &prep, line, point.x, scale)
+    }
+
+    fn position_line(
+        lines: &[ui_core::InlineLine],
+        position: ui_core::TextPosition,
+    ) -> Option<usize> {
+        if lines.is_empty() {
+            return None;
+        }
+        if position.affinity == ui_core::TextAffinity::Upstream
+            && let Some(line) = lines
+                .iter()
+                .position(|line| line.range().end == position.offset)
+        {
+            return Some(line);
+        }
+        Some(
+            lines
+                .iter()
+                .position(|line| line.range().contains(&position.offset))
+                .or_else(|| {
+                    lines
+                        .iter()
+                        .position(|line| line.range().end >= position.offset)
+                })
+                .unwrap_or(lines.len() - 1),
+        )
+    }
+
+    fn position_on_line(
+        &mut self,
+        text: impl Into<ui_core::text::TextGeometry>,
+        prep: &Prepared,
+        line: usize,
+        horizontal: f32,
+        scale: f32,
+    ) -> ui_core::TextPosition {
+        let bounds = self.boundaries(text, prep, line, scale);
         let Some(first) = bounds.first() else {
-            return lines[line].range().start;
+            return prep.layout.lines[line].range().start.into();
         };
         let mut best = *first;
-        for b in &bounds {
-            if (b.x - p.x).abs() < (best.x - p.x).abs() {
-                best = *b;
+        for boundary in &bounds {
+            if (boundary.x - horizontal).abs() < (best.x - horizontal).abs()
+                || (boundary.x == best.x
+                    && boundary.byte == best.byte
+                    && boundary.affinity == ui_core::TextAffinity::Downstream)
+            {
+                best = *boundary;
             }
         }
-        // Shaped clusters are the boundaries, but a face may split inside one; snap back.
-        ui_core::grapheme::snap(&prep.flat, best.byte)
+        ui_core::TextPosition::new(best.byte, best.affinity)
+    }
+
+    pub(crate) fn position_adjacent(
+        &mut self,
+        text: impl Into<ui_core::text::TextGeometry>,
+        position: ui_core::TextPosition,
+        forward: bool,
+        scale: f32,
+    ) -> Option<ui_core::TextPosition> {
+        let geometry = text.into();
+        let text = &geometry;
+        let prep = self.prepare(text);
+        let line = Self::position_line(&prep.layout.lines, position)?;
+        let bounds = self.boundaries(text, &prep, line, scale);
+        let horizontal = Self::position_x(&bounds, position, self.line_x(text, &prep, line));
+        let nearest = bounds
+            .iter()
+            .filter(|boundary| {
+                if forward {
+                    boundary.x > horizontal
+                } else {
+                    boundary.x < horizontal
+                }
+            })
+            .min_by(|first, second| {
+                (first.x - horizontal)
+                    .abs()
+                    .total_cmp(&(second.x - horizontal).abs())
+            });
+        let (bounds, target) = if let Some(nearest) = nearest {
+            let target = nearest.x;
+            (bounds, target)
+        } else {
+            let next = line.checked_add_signed(if forward { 1 } else { -1 })?;
+            prep.layout.lines.get(next)?;
+            let bounds = self.boundaries(text, &prep, next, scale);
+            let target = if forward {
+                bounds.first()?.x
+            } else {
+                bounds.last()?.x
+            };
+            (bounds, target)
+        };
+        let mut candidates = bounds.iter().filter(|boundary| boundary.x == target);
+        let first = candidates.next()?;
+        let boundary = std::iter::once(first)
+            .chain(candidates)
+            .find(|boundary| {
+                (boundary.affinity == ui_core::TextAffinity::Upstream) == (forward != boundary.rtl)
+            })
+            .unwrap_or(first);
+        Some(ui_core::TextPosition::new(boundary.byte, boundary.affinity))
+    }
+
+    pub(crate) fn position_word(
+        &mut self,
+        text: impl Into<ui_core::text::TextGeometry>,
+        position: ui_core::TextPosition,
+        forward: bool,
+        scale: f32,
+    ) -> Option<ui_core::TextPosition> {
+        let geometry = text.into();
+        let text = &geometry;
+        let prep = self.prepare(text);
+        let start_line = Self::position_line(&prep.layout.lines, position)?;
+        let logical_forward: Vec<_> =
+            ui_core::text::text_input::word_boundaries(&prep.flat, true).collect();
+        let logical_backward: Vec<_> =
+            ui_core::text::text_input::word_boundaries(&prep.flat, false).collect();
+        let mut line = start_line;
+        let mut last = None;
+        loop {
+            let bounds = self.boundaries(text, &prep, line, scale);
+            let horizontal = Self::position_x(&bounds, position, self.line_x(text, &prep, line));
+            let stops: Vec<_> = bounds
+                .chunk_by(|first, second| first.x == second.x)
+                .filter_map(|group| {
+                    group
+                        .iter()
+                        .find(|boundary| {
+                            (boundary.affinity == ui_core::TextAffinity::Upstream)
+                                == (forward != boundary.rtl)
+                        })
+                        .or_else(|| group.first())
+                })
+                .collect();
+            let mut stops = stops.into_iter();
+            while let Some(boundary) = if forward {
+                stops.next()
+            } else {
+                stops.next_back()
+            } {
+                if line == start_line
+                    && if forward {
+                        boundary.x <= horizontal
+                    } else {
+                        boundary.x >= horizontal
+                    }
+                {
+                    continue;
+                }
+                let target = ui_core::TextPosition::new(boundary.byte, boundary.affinity);
+                last = Some(target);
+                if target.offset == position.offset {
+                    continue;
+                }
+                let targets = if forward != boundary.rtl {
+                    &logical_forward
+                } else {
+                    &logical_backward
+                };
+                if targets.binary_search(&boundary.byte).is_ok() {
+                    return Some(target);
+                }
+            }
+            let Some(next) = line.checked_add_signed(if forward { 1 } else { -1 }) else {
+                return last;
+            };
+            if prep.layout.lines.get(next).is_none() {
+                return last;
+            }
+            line = next;
+        }
+    }
+
+    pub(crate) fn selection_edge(
+        &mut self,
+        text: impl Into<ui_core::text::TextGeometry>,
+        selection: ui_core::TextSelection,
+        forward: bool,
+        scale: f32,
+    ) -> Option<ui_core::TextPosition> {
+        let geometry = text.into();
+        let text = &geometry;
+        let prep = self.prepare(text);
+        let anchor_line = Self::position_line(&prep.layout.lines, selection.anchor)?;
+        let caret_line = Self::position_line(&prep.layout.lines, selection.caret)?;
+        let order = anchor_line.cmp(&caret_line).then_with(|| {
+            let bounds = self.boundaries(text, &prep, anchor_line, scale);
+            let fallback = self.line_x(text, &prep, anchor_line);
+            Self::position_x(&bounds, selection.anchor, fallback).total_cmp(&Self::position_x(
+                &bounds,
+                selection.caret,
+                fallback,
+            ))
+        });
+        Some(if order.is_lt() == forward {
+            selection.caret
+        } else {
+            selection.anchor
+        })
     }
 
     /// The offset one line away from `index`, at the column `x`, or `None` when `index` sits
@@ -2017,41 +2380,81 @@ impl TextPass {
         x: f32,
         scale: f32,
     ) -> Option<usize> {
+        self.position_step(text, index.into(), delta, x, scale)
+            .map(|position| position.offset)
+    }
+
+    pub fn position_step(
+        &mut self,
+        text: impl Into<ui_core::text::TextGeometry>,
+        position: ui_core::TextPosition,
+        delta: isize,
+        horizontal: f32,
+        scale: f32,
+    ) -> Option<ui_core::TextPosition> {
+        let text = text.into();
+        let prep = self.prepare(&text);
+        let lines = &prep.layout.lines;
+        let position =
+            ui_core::TextPosition::new(position.offset.min(prep.flat.len()), position.affinity);
+        let from = Self::position_line(lines, position)?;
+        let to = from.checked_add_signed(delta)?;
+        lines.get(to)?;
+        Some(self.position_on_line(&text, &prep, to, horizontal, scale))
+    }
+
+    pub fn line_edge(
+        &mut self,
+        text: impl Into<ui_core::text::TextGeometry>,
+        position: ui_core::TextPosition,
+        end: bool,
+    ) -> Option<ui_core::TextPosition> {
+        let geometry = text.into();
+        let prep = self.prepare(&geometry);
+        let line = Self::position_line(&prep.layout.lines, position)?;
+        let range = prep.layout.lines.get(line)?.range();
+        Some(if end {
+            ui_core::TextPosition::new(range.end, ui_core::TextAffinity::Upstream)
+        } else {
+            range.start.into()
+        })
+    }
+
+    pub(crate) fn position_offset(
+        &mut self,
+        text: impl Into<ui_core::text::TextGeometry>,
+        position: ui_core::TextPosition,
+        vertical: f32,
+        horizontal: f32,
+        scale: f32,
+    ) -> Option<ui_core::TextPosition> {
+        let geometry = text.into();
+        let text = &geometry;
         let prep = self.prepare(text);
         let lines = &prep.layout.lines;
-        if lines.is_empty() {
+        let from = lines.get(Self::position_line(lines, position)?)?;
+        let target = from.y + from.height * 0.5 + vertical;
+        if target < lines.first()?.y || target >= lines.last()?.bottom() {
             return None;
         }
-        let index = index.min(prep.flat.len());
-        let from = lines
-            .iter()
-            .position(|line| line.range().contains(&index))
-            .or_else(|| lines.iter().position(|line| line.range().end >= index))
-            .unwrap_or(lines.len() - 1);
-        let to = from.checked_add_signed(delta)?;
-        let range = lines.get(to)?.range();
-        let bounds = self.boundaries(text, &prep, to, scale);
-        let Some(first) = bounds.first() else {
-            return Some(range.start);
-        };
-        let mut best = *first;
-        for b in &bounds {
-            if (b.x - x).abs() < (best.x - x).abs() {
-                best = *b;
-            }
-        }
-        Some(ui_core::grapheme::snap(&prep.flat, best.byte))
+        let (line, _) = lines.iter().enumerate().min_by(|(_, first), (_, second)| {
+            (first.y + first.height * 0.5 - target)
+                .abs()
+                .total_cmp(&(second.y + second.height * 0.5 - target).abs())
+        })?;
+        Some(self.position_on_line(text, &prep, line, horizontal, scale))
     }
 
     /// Where the caret for `index` sits, in surface coordinates.
     pub fn caret_rect(
         &mut self,
-        text: &TextPrim,
-        index: usize,
+        text: impl Into<ui_core::text::TextGeometry>,
+        position: impl Into<ui_core::TextPosition>,
         scale: f32,
-    ) -> Option<ui_core::geom::Rect> {
-        let prep = self.prepare(text);
-        self.caret_rect_with(text, &prep, index, scale)
+    ) -> Option<ui_core::foundation::geom::Rect> {
+        let text = text.into();
+        let prep = self.prepare(&text);
+        self.caret_rect_with(&text, &prep, position.into(), scale)
     }
 
     /// One rect per visual line piece the selection covers, in surface coordinates.
@@ -2061,14 +2464,15 @@ impl TextPass {
         range: std::ops::Range<usize>,
         scale: f32,
     ) -> Vec<ui_core::SelectionFragment> {
-        let prep = self.prepare(text);
-        self.selection_fragments_with(text, &prep, range, scale)
+        let geometry = text.geometry();
+        let prep = self.prepare(&geometry);
+        self.selection_fragments_with(&geometry, &prep, range, scale)
     }
 
     /// The same fragments, from a block that is already prepared.
     fn selection_fragments_with(
         &mut self,
-        text: &TextPrim,
+        text: &ui_core::text::TextGeometry,
         prep: &Prepared,
         range: std::ops::Range<usize>,
         scale: f32,
@@ -2105,7 +2509,12 @@ impl TextPass {
                 let x0 = Self::x_at(&bounds, from, fallback);
                 let x1 = Self::x_at(&bounds, to, fallback);
                 out.push(ui_core::SelectionFragment {
-                    rect: ui_core::geom::Rect::new(x0.min(x1), top, (x1 - x0).abs(), line.height),
+                    rect: ui_core::foundation::geom::Rect::new(
+                        x0.min(x1),
+                        top,
+                        (x1 - x0).abs(),
+                        line.height,
+                    ),
                     line: index,
                     first: false,
                     last: false,
@@ -2155,7 +2564,7 @@ impl TextPass {
         let side = line.height * BREAK_MARK;
         let rtl = Self::rtl_at(bounds, at);
         ui_core::SelectionFragment {
-            rect: ui_core::geom::Rect::new(
+            rect: ui_core::foundation::geom::Rect::new(
                 if rtl { end_x - side } else { end_x },
                 top,
                 side,
@@ -2185,9 +2594,23 @@ impl TextPass {
             None => {
                 let (flat, spans) = block.flatten();
                 let rtl = ui_text::paragraph_direction(&flat).is_rtl();
-                let w = ui_text::min_content_width(&flat, |_slice, range| {
-                    self.measure_range(&flat, &spans, &block.atoms, range, rtl)
-                });
+                let w = if block.overflow_wrap == ui_core::text::OverflowWrap::Anywhere {
+                    ui_core::text::grapheme::clusters(&flat)
+                        .map(|(offset, cluster)| {
+                            self.measure_range(
+                                &flat,
+                                &spans,
+                                &block.atoms,
+                                offset..offset + cluster.len(),
+                                rtl,
+                            )
+                        })
+                        .fold(0.0, f32::max)
+                } else {
+                    ui_text::min_content_width(&flat, |_slice, range| {
+                        self.measure_range(&flat, &spans, &block.atoms, range, rtl)
+                    })
+                };
                 if self.min_widths.len() >= MEASURE_CACHE_MAX {
                     self.min_widths.clear();
                 }
@@ -2238,10 +2661,14 @@ impl TextPass {
         // Every run empty — a blank line, an empty fence — flattens to no span at all, but
         // the line is still a line box. Without a face it would measure one pixel and the
         // source's blank lines would collapse; the runs' own style names the face to use.
-        let empty_box = match boxes.is_empty() {
+        let base_box = block
+            .base_style
+            .as_ref()
+            .map(|style| self.face_metrics(style));
+        let empty_box = base_box.or_else(|| match boxes.is_empty() {
             true => block.runs.first().map(|run| self.face_metrics(&run.style)),
             false => None,
-        };
+        });
         let lines = self.break_into_lines(
             &flat,
             &spans,
@@ -2250,6 +2677,7 @@ impl TextPass {
             block.max_lines,
             block.indent,
             block.hanging,
+            block.overflow_wrap,
             rtl,
         );
         let mut out: Vec<ui_core::InlineLine> = Vec::with_capacity(lines.len());
@@ -2312,14 +2740,22 @@ impl TextPass {
         // An empty block still owns a caret line: without one, `caret_rect` has no origin
         // and an empty text field could never place the candidate window.
         let height = if out.is_empty() {
-            let height = boxes
-                .first()
-                .map_or(ui_core::TextStyle::default().size * 1.2, |b| b.1 + b.2);
+            let (height, baseline) = match base_box {
+                Some((ascent, descent, height)) => {
+                    ui_core::text::line_metrics(ascent, descent, height, &[])
+                }
+                None => {
+                    let height = boxes
+                        .first()
+                        .map_or(ui_core::TextStyle::default().size * 1.2, |b| b.1 + b.2);
+                    (height, height * 0.8)
+                }
+            };
             out.push(ui_core::InlineLine {
                 range: 0..0,
                 y: 0.0,
                 height,
-                baseline: height * 0.8,
+                baseline,
                 width: 0.0,
                 ellipsis: false,
                 runs: Vec::new(),
@@ -2355,8 +2791,12 @@ impl TextPass {
         let m = self.line_metrics(style);
         let ascent = m.map_or(0.8, |m| m.ascent) * size;
         let descent = m.map_or(0.3, |m| -m.descent) * size;
-        let line_h = m.map_or(1.2, |m| (m.ascent - m.descent + m.line_gap).max(0.0)) * size;
-        (ascent, descent, line_h)
+        let natural = m.map_or(1.2, |m| (m.ascent - m.descent + m.line_gap).max(0.0)) * size;
+        let line_h = style.line_height.resolve(size, natural);
+        // CSS gives the extra (or missing) leading half above and half below the glyphs,
+        // which moves the baseline inside the taller or shorter line box.
+        let half = (line_h - (ascent + descent)) * 0.5;
+        (ascent + half, descent + half, line_h)
     }
 
     /// Metrics of the face that answers `style`'s stack, admitting it on first use.
@@ -2377,23 +2817,25 @@ impl TextPass {
         max_lines: Option<u32>,
         indent: f32,
         hanging: f32,
+        overflow_wrap: ui_core::text::OverflowWrap,
         rtl: bool,
     ) -> Vec<ui_text::Line> {
         // The ellipsis is drawn in the style of the text it replaces: the last span's.
         let ellipsis = self.measure_slice(
             ui_text::ELLIPSIS,
-            ui_core::TextBlock::style_at(spans, text.len()),
+            &ui_core::TextBlock::style_at(spans, text.len()),
             rtl,
         );
         timed!(
             "linebreak",
-            ui_text::wrap_indented(
+            ui_text::linebreak::wrap_with_overflow(
                 text,
                 max_width,
                 max_lines,
                 indent,
                 hanging,
                 ellipsis,
+                overflow_wrap,
                 |_slice, range| { self.measure_range(text, spans, atoms, range, rtl) }
             )
         )
@@ -2451,7 +2893,7 @@ impl TextPass {
             if start > at {
                 total += self.measure_slice(
                     text.get(at..start).unwrap_or(""),
-                    ui_core::TextBlock::style_at(spans, at),
+                    &ui_core::TextBlock::style_at(spans, at),
                     rtl,
                 );
             }
@@ -2467,7 +2909,7 @@ impl TextPass {
                     Some(room) => total += room.width,
                     None => {
                         total +=
-                            self.measure_slice(text.get(start..end).unwrap_or(""), span.style, rtl)
+                            self.measure_slice(text.get(start..end).unwrap_or(""), &span.style, rtl)
                     }
                 }
             }
@@ -2476,15 +2918,15 @@ impl TextPass {
         if at < to {
             total += self.measure_slice(
                 text.get(at..to).unwrap_or(""),
-                ui_core::TextBlock::style_at(spans, at),
+                &ui_core::TextBlock::style_at(spans, at),
                 rtl,
             );
         }
         total
     }
 
-    fn measure_slice(&mut self, line: &str, style: ui_core::TextStyle, rtl: bool) -> f32 {
-        let key = shape_key(line, &style, self.fonts_version, rtl);
+    fn measure_slice(&mut self, line: &str, style: &ui_core::TextStyle, rtl: bool) -> f32 {
+        let key = shape_key(line, style, self.fonts_version, rtl);
         if let Some(&width) = self.slice_widths.get(&key) {
             return width;
         }
@@ -2597,10 +3039,11 @@ impl TextPass {
                 for cut in [range.start, range.end] {
                     // A cut inside a grapheme would shape the mark without its base, which is
                     // UAX #9 L3's detached mark in an RTL run and a lost accent anywhere.
-                    let cut = (base + ui_core::grapheme::ceil(line, cut.saturating_sub(base)))
-                        .min(piece_end);
+                    let cut = (base
+                        + ui_core::text::grapheme::ceil(line, cut.saturating_sub(base)))
+                    .min(piece_end);
                     if cut > from && cut < piece_end && line.is_char_boundary(cut - base) {
-                        pieces.push((from, cut, style, ink_of(from)));
+                        pieces.push((from, cut, style.clone(), ink_of(from)));
                         from = cut;
                     }
                 }
@@ -2634,7 +3077,7 @@ impl TextPass {
                         && cut < stop
                         && line.is_char_boundary(*at)
                     {
-                        split.push((from, cut, style, piece_ink));
+                        split.push((from, cut, style.clone(), piece_ink));
                         from = cut;
                     }
                 }
@@ -2660,7 +3103,7 @@ impl TextPass {
             }
         }
         for index in order {
-            let (start, stop, style, piece_ink) = pieces[index];
+            let (start, stop, style, piece_ink) = pieces[index].clone();
             // The gap that opens after this piece, if a break opportunity sits at its end.
             let gap_after = gaps
                 .iter()
@@ -2685,11 +3128,13 @@ impl TextPass {
                         byte: start,
                         x: left,
                         rtl: false,
+                        affinity: ui_core::TextAffinity::Downstream,
                     });
                     bounds.push(Boundary {
                         byte: start + atom.len,
                         x: right,
                         rtl: false,
+                        affinity: ui_core::TextAffinity::Upstream,
                     });
                 }
                 pen_x = right + gap_after;
@@ -2708,11 +3153,13 @@ impl TextPass {
                         byte: start,
                         x: pen_x,
                         rtl,
+                        affinity: ui_core::TextAffinity::Downstream,
                     });
                     bounds.push(Boundary {
                         byte: stop,
                         x: pen_x,
                         rtl,
+                        affinity: ui_core::TextAffinity::Upstream,
                     });
                 }
                 pen_x += gap_after;
@@ -2726,12 +3173,13 @@ impl TextPass {
             // A roomed run keeps its declared width and lays its glyphs by its alignment,
             // with the room's edges as caret positions whatever the glyphs measure.
             if let Some(room) = ui_core::TextBlock::room_at(spans, start) {
-                let shaped = self.measure_slice(slice, style, paragraph_rtl);
+                let shaped = self.measure_slice(slice, &style, paragraph_rtl);
                 if let Some(bounds) = bounds.as_deref_mut() {
                     bounds.push(Boundary {
                         byte: start,
                         x: pen_x,
                         rtl: false,
+                        affinity: ui_core::TextAffinity::Downstream,
                     });
                 }
                 let glyphs = if visibility.painted() {
@@ -2742,7 +3190,7 @@ impl TextPass {
                 self.shape_span(
                     slice,
                     start - base,
-                    style,
+                    &style,
                     baseline,
                     pen_x + room.offset(shaped),
                     scale,
@@ -2757,6 +3205,7 @@ impl TextPass {
                         byte: stop,
                         x: pen_x,
                         rtl: false,
+                        affinity: ui_core::TextAffinity::Upstream,
                     });
                 }
                 pen_x += gap_after;
@@ -2777,7 +3226,7 @@ impl TextPass {
             pen_x += self.shape_span(
                 slice,
                 start - base,
-                style,
+                &style,
                 baseline,
                 pen_x,
                 scale,
@@ -2799,7 +3248,7 @@ impl TextPass {
         &mut self,
         slice: &str,
         offset: usize,
-        style: ui_core::TextStyle,
+        style: &ui_core::TextStyle,
         baseline: f32,
         mut pen_x: f32,
         scale: f32,
@@ -2808,7 +3257,7 @@ impl TextPass {
         mut bounds: Option<&mut Vec<Boundary>>,
         paragraph_rtl: bool,
     ) -> f32 {
-        let key = shape_key(slice, &style, self.fonts_version, paragraph_rtl);
+        let key = shape_key(slice, style, self.fonts_version, paragraph_rtl);
         let shaped = match self.shaped_spans.get(&key) {
             Some(hit) => std::rc::Rc::clone(hit),
             None => {
@@ -2835,7 +3284,6 @@ impl TextPass {
             };
             for (face, run, from, to, script) in ordered {
                 let base = offset + *from;
-                let run_len = to - from;
                 let placed = place_run_scaled(
                     run,
                     pen_x,
@@ -2875,7 +3323,14 @@ impl TextPass {
                     }
                 }
                 if let Some(bounds) = bounds.as_deref_mut() {
-                    record_boundaries(run, base, run_len, rtl, pen_x, bounds);
+                    record_boundaries(
+                        run,
+                        base,
+                        slice.get(*from..*to).unwrap_or(""),
+                        rtl,
+                        pen_x,
+                        bounds,
+                    );
                 }
                 pen_x += run.width;
             }
@@ -2888,7 +3343,7 @@ impl TextPass {
         &mut self,
         whole: &str,
         range: std::ops::Range<usize>,
-        style: TextStyle,
+        style: &TextStyle,
         script: Script,
         direction: ui_text::Direction,
     ) -> Vec<(FaceId, ShapedRun, usize, usize)> {
@@ -2899,7 +3354,12 @@ impl TextPass {
         {
             return vec![(
                 face,
-                track(shaped, style.letter_spacing),
+                track(
+                    shaped,
+                    whole.get(range.clone()).unwrap_or(""),
+                    style.letter_spacing,
+                    style.word_spacing,
+                ),
                 range.start,
                 range.end,
             )];
@@ -2907,7 +3367,17 @@ impl TextPass {
         self.shape_covering_split(whole, range, style, script, direction)
             .into_iter()
             .map(|(face, shaped, start, end)| {
-                (face, track(shaped, style.letter_spacing), start, end)
+                (
+                    face,
+                    track(
+                        shaped,
+                        whole.get(start..end).unwrap_or(""),
+                        style.letter_spacing,
+                        style.word_spacing,
+                    ),
+                    start,
+                    end,
+                )
             })
             .collect()
     }
@@ -2916,7 +3386,7 @@ impl TextPass {
     fn build_shaped(
         &mut self,
         slice: &str,
-        style: ui_core::TextStyle,
+        style: &ui_core::TextStyle,
         paragraph_rtl: bool,
     ) -> Vec<Vec<ShapedPiece>> {
         let logical = ui_text::itemize(slice, base_direction(paragraph_rtl));
@@ -3018,18 +3488,15 @@ impl TextPass {
         &mut self,
         whole: &str,
         range: std::ops::Range<usize>,
-        style: TextStyle,
+        style: &TextStyle,
         script: Script,
         direction: ui_text::Direction,
         emoji_first: bool,
     ) -> Option<(FaceId, ShapedRun)> {
         timed!("shape", {
-            let key = (style.family, script, style.weight.0, style.italic);
             let candidates = self.face_candidates(style, script, emoji_first);
 
             for base in candidates {
-                // Coverage does not depend on the axes, so the cache above keys on the base
-                // face; the instance is what shapes and rasterises.
                 let face = self.provider.borrow_mut().instance(base, style.variations);
                 let Some(shaper) = self.shaper_for(face) else {
                     continue;
@@ -3040,13 +3507,12 @@ impl TextPass {
                     style.size,
                     script,
                     direction,
-                    style.features,
+                    &style.features,
                 );
                 if run.is_empty() {
                     continue;
                 }
                 if run.glyphs.iter().all(|g| g.glyph_id != 0) {
-                    self.script_face.insert(key, base);
                     return Some((face, run));
                 }
             }
@@ -3057,23 +3523,15 @@ impl TextPass {
     /// The faces to try for one run, in order; `emoji_first` puts emoji presentation ahead.
     fn face_candidates(
         &mut self,
-        style: TextStyle,
+        style: &TextStyle,
         script: Script,
         emoji_first: bool,
     ) -> Vec<FaceId> {
-        let key = (style.family, script, style.weight.0, style.italic);
         let mut out: Vec<FaceId> = Vec::new();
         fn push(face: FaceId, out: &mut Vec<FaceId>) {
             if !out.contains(&face) {
                 out.push(face);
             }
-        }
-        // A remembered face answers only runs of its own presentation: an emoji face would
-        // otherwise claim the plain clusters beside an emoji and draw them as empty components.
-        if let Some(&known) = self.script_face.get(&key)
-            && self.emoji.contains(&known) == emoji_first
-        {
-            out.push(known);
         }
         if emoji_first {
             for face in self.emoji.clone() {
@@ -3102,7 +3560,7 @@ impl TextPass {
         &mut self,
         whole: &str,
         range: std::ops::Range<usize>,
-        style: TextStyle,
+        style: &TextStyle,
         script: Script,
         direction: ui_text::Direction,
     ) -> Vec<(FaceId, ShapedRun, usize, usize)> {
@@ -3113,7 +3571,7 @@ impl TextPass {
         };
         let mut groups: Vec<(usize, usize, FaceId)> = Vec::new();
         let body = whole.get(range.clone()).unwrap_or("");
-        for (i, cluster) in ui_core::grapheme::clusters(body) {
+        for (i, cluster) in ui_core::text::grapheme::clusters(body) {
             let start = range.start + i;
             let end = start + cluster.len();
             // Presentation belongs to the cluster, not to the run: `❤` stays text beside `❤️`.
@@ -3147,7 +3605,7 @@ impl TextPass {
                 style.size,
                 script,
                 direction,
-                style.features,
+                &style.features,
             );
             if run.is_empty() {
                 continue;
@@ -3264,6 +3722,11 @@ fn measure_key(block: &ui_core::TextBlock, max_width: f32, fonts_version: u64) -
     block.line_gap.to_bits().hash(&mut h);
     block.indent.to_bits().hash(&mut h);
     block.hanging.to_bits().hash(&mut h);
+    block.overflow_wrap.hash(&mut h);
+    block.base_style.is_some().hash(&mut h);
+    if let Some(style) = &block.base_style {
+        hash_style(style, &mut h);
+    }
     for run in &block.runs {
         run.text.hash(&mut h);
         hash_style(&run.style, &mut h);
@@ -3288,27 +3751,35 @@ fn measure_key(block: &ui_core::TextBlock, max_width: f32, fonts_version: u64) -
     h.finish()
 }
 
-/// The style fields that reach face selection, shaping and metrics.
-/// CSS `letter-spacing`: an extra advance after every cluster, the last one included.
+/// Add CSS `letter-spacing` and `word-spacing` to a shaped run's advances.
 ///
 /// Baking it into the shaped advances is what keeps the wrap, the painted glyphs and the
 /// caret boundaries on one width; a separate spacing channel would drift between them.
-fn track(mut run: ShapedRun, spacing: f32) -> ShapedRun {
-    if spacing == 0.0 || run.glyphs.is_empty() {
+fn track(mut run: ShapedRun, text: &str, letter_spacing: f32, word_spacing: f32) -> ShapedRun {
+    if (letter_spacing == 0.0 && word_spacing == 0.0) || run.glyphs.is_empty() {
         return run;
     }
-    let mut clusters = 0.0f32;
+    let mut lettered = 0.0f32;
+    let mut words = 0.0f32;
     for index in 0..run.glyphs.len() {
         let last = run
             .glyphs
             .get(index + 1)
             .is_none_or(|next| next.cluster != run.glyphs[index].cluster);
         if last {
-            run.glyphs[index].advance += spacing;
-            clusters += 1.0;
+            let cluster = run.glyphs[index].cluster as usize;
+            let word = text
+                .get(cluster..)
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(|ch| ch == ' ' || ch == '\u{a0}');
+            run.glyphs[index].advance += letter_spacing + if word { word_spacing } else { 0.0 };
+            lettered += 1.0;
+            if word {
+                words += 1.0;
+            }
         }
     }
-    run.width += spacing * clusters;
+    run.width += letter_spacing * lettered + word_spacing * words;
     run
 }
 
@@ -3331,20 +3802,32 @@ fn hash_style(style: &TextStyle, h: &mut impl std::hash::Hasher) {
     // step instead of minting a key — and a reshape — on every frame.
     style.variations.quantized().hash(h);
     style.letter_spacing.to_bits().hash(h);
-    for (tag, value) in style.features.iter() {
-        tag.hash(h);
-        value.hash(h);
+    style.word_spacing.to_bits().hash(h);
+    match style.line_height {
+        ui_core::LineHeight::Normal => 0u8.hash(h),
+        ui_core::LineHeight::Factor(factor) => {
+            1u8.hash(h);
+            factor.to_bits().hash(h);
+        }
+        ui_core::LineHeight::Px(px) => {
+            2u8.hash(h);
+            px.to_bits().hash(h);
+        }
+    }
+    for feature in style.features.iter() {
+        feature.tag.hash(h);
+        feature.value.hash(h);
     }
 }
 
-/// Record where each glyph's cluster starts, in visual order.
+/// Record grapheme edges from the advances of whole shaped clusters.
 ///
 /// A glyph's left edge is the boundary *before* it in LTR and the boundary *after* its
 /// cluster in RTL, because an RTL run is laid out left to right while reading right to left.
 fn record_boundaries(
     run: &ShapedRun,
     base: usize,
-    run_len: usize,
+    text: &str,
     rtl: bool,
     pen_x: f32,
     out: &mut Vec<Boundary>,
@@ -3352,31 +3835,52 @@ fn record_boundaries(
     if run.glyphs.is_empty() {
         return;
     }
-    let mut clusters: Vec<u32> = run.glyphs.iter().map(|g| g.cluster).collect();
+    let mut clusters: Vec<usize> = run
+        .glyphs
+        .iter()
+        .map(|glyph| glyph.cluster as usize)
+        .collect();
     clusters.sort_unstable();
-    let after = |c: u32| {
-        clusters
+    clusters.dedup();
+    let mut cursor = 0;
+    let mut horizontal = pen_x;
+    while let Some(glyph) = run.glyphs.get(cursor) {
+        let start = glyph.cluster as usize;
+        let count = run.glyphs[cursor..]
             .iter()
-            .copied()
-            .find(|s| *s > c)
-            .unwrap_or(run_len as u32)
-    };
-    let mut gx = pen_x;
-    for glyph in &run.glyphs {
-        let byte = if rtl {
-            base + after(glyph.cluster) as usize
-        } else {
-            base + glyph.cluster as usize
-        };
-        out.push(Boundary { byte, x: gx, rtl });
-        gx += glyph.advance;
+            .take_while(|glyph| glyph.cluster as usize == start)
+            .count();
+        let advance: f32 = run.glyphs[cursor..cursor + count]
+            .iter()
+            .map(|glyph| glyph.advance)
+            .sum();
+        let end = clusters.partition_point(|offset| *offset <= start);
+        let end = clusters.get(end).copied().unwrap_or(text.len());
+        let source = text.get(start..end).unwrap_or("");
+        let graphemes: Vec<(usize, &str)> = ui_core::text::grapheme::clusters(source).collect();
+        let total = graphemes.len().max(1) as f32;
+        for (index, (offset, grapheme)) in graphemes.iter().enumerate() {
+            let leading = index as f32 / total;
+            let trailing = (index + 1) as f32 / total;
+            for (byte, fraction, affinity) in [
+                (start + offset, leading, ui_core::TextAffinity::Downstream),
+                (
+                    start + offset + grapheme.len(),
+                    trailing,
+                    ui_core::TextAffinity::Upstream,
+                ),
+            ] {
+                out.push(Boundary {
+                    byte: base + byte,
+                    x: horizontal + advance * if rtl { 1.0 - fraction } else { fraction },
+                    rtl,
+                    affinity,
+                });
+            }
+        }
+        horizontal += advance;
+        cursor += count;
     }
-    let tail = if rtl { base } else { base + run_len };
-    out.push(Boundary {
-        byte: tail,
-        x: gx,
-        rtl,
-    });
 }
 
 #[cfg(test)]

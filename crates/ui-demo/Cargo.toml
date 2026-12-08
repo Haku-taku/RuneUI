@@ -5,9 +5,18 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+icu-segmentation = ["ui-host/icu-segmentation"]
+
 [dependencies]
 ui-core = { path = "../ui-core" }
+ui-css = { workspace = true }
+ui-i18n = { workspace = true }
 # The window and its loop are the host's; this crate only configures them.
 ui-host = { path = "../ui-host" }
 # The wallpaper is decoded by the host, not the engine: one decoder per format it accepts.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+[dev-dependencies]
+log = "0.4"
+ui-widgets = { path = "../ui-widgets" }

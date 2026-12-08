@@ -1,0 +1,49 @@
+/* Application-level layout only. Control appearance and the --ui-* tokens come
+   from ui-widgets' compiled default sheet; this sheet is composed after it. */
+
+.muted {
+  color: var(--ui-text-muted, #5c5f66);
+}
+
+.card {
+  background-color: var(--ui-surface, #ffffff);
+  border: 1px solid var(--ui-border, #d9d9d4);
+  border-radius: var(--ui-radius-panel, 12px);
+}
+
+.row {
+  background-color: var(--ui-surface-muted, #fafaf9);
+  border-radius: var(--ui-radius-small, 6px);
+}
+
+.badge {
+  background-color: var(--ui-danger, #c33a3a);
+  color: #ffffff;
+  border-radius: 10px;
+  padding: 2px 7px;
+  font-size: 12px;
+}
+
+.badge-text {
+  color: #ffffff;
+}
+
+.badge-host {
+  width: 56px;
+  height: 40px;
+}
+
+.dot {
+  background-color: var(--ui-accent, #315cd8);
+  border-radius: 4px;
+}
+
+.scroll-demo {
+  background-color: var(--ui-surface-muted, #fafaf9);
+  border-radius: var(--ui-radius-small, 6px);
+  padding: 8px;
+}
+
+.press-row {
+  padding: 8px 12px;
+}

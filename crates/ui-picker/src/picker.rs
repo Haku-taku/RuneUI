@@ -6,44 +6,46 @@
 //! click does. That split is what lets the model be driven from a table in a test and lets a
 //! picker on Windows browse a namespace the Linux one cannot see.
 //!
-//! [`Picker`] is the `App` a dialog surface runs. [`PickerState`] is the same picker without
-//! the window, for an app that must fall back to showing it in a modal of its own: the surface
-//! capability is not on every platform, and a picker must never disappear because a window
-//! could not be opened.
+//! [`Picker`] is the component a dialog window draws. [`PickerState`] is the model
+//! behind it: the listing, the selection and the change table, without a view of its own.
 
 mod chooser;
 mod icons;
+mod ids;
+mod metrics;
 mod model;
+mod style;
 mod view;
 
 pub use chooser::{Chooser, ChooserOpened, drawn_capabilities};
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
-use ui_core::change::Change;
-use ui_core::geom::Point;
+use ui_core::Env;
+use ui_core::foundation::geom::Point;
+use ui_core::input::change::Change;
+use ui_core::input::dnd::{DragData, DropEffect, DropEffects};
 use ui_core::{Id, Key, KeyChord, Modifiers, ShortcutId};
+use ui_platform::KeepAlive;
 use ui_platform::chooser::{
-    ChooserChoice, ChooserPlace, ChooserSelection, ChoiceKind, FileTypeFilter, OverwritePolicy,
+    ChoiceKind, ChooserChoice, ChooserPlace, ChooserSelection, FileTypeFilter, OverwritePolicy,
 };
+use ui_platform::file_icons::FileIcons;
 use ui_platform::file_operation::{
     ConflictPolicy, DeleteMode, FileOperations, LinkKind, OperationRequest,
 };
-use ui_platform::file_icons::FileIcons;
 use ui_platform::places::{Device, Place};
 use ui_platform::search::{SearchRequest, SearchState, Searches};
 use ui_platform::thumbnails::Thumbnails;
 use ui_platform::uri_list;
-use ui_platform::view::App;
 use ui_platform::volumes::{Volumes, VolumesState};
 use ui_platform::watch::{Watch, Watches};
-use ui_platform::{Element, KeepAlive};
-use ui_core::Env;
 use ui_style::{Style, StyleScope};
-use ui_widgets::RowHeights;
 
-use crate::model::{typed_path, Action, Model, RangeShape, Subfolders};
+use crate::model::{Action, Model, RangeShape, Subfolders, typed_path};
 
 pub use crate::model::{FileFilter, ListingSource, Mode, ThumbnailPolicy};
 /// The appearance a pack is resolved for; a picker follows its env's scope.
@@ -51,14 +53,6 @@ pub use ui_design::Appearance;
 
 /// A pack family: one resolved style per appearance, as each kit's `pack_of` is.
 pub type PackOf = fn(Appearance) -> &'static Style;
-
-/// A pack family's engine-menu material for an appearance, as each kit's `menu_style_of` is.
-///
-/// The dialog's context menus are the engine's, and the engine asks the `App` for their look:
-/// a picker drawing with a pack must name that pack's menu material or its menus keep the
-/// engine's fixed default.
-pub type MenuStyleOf = fn(Appearance) -> ui_platform::menu::MenuStyle;
-
 
 /// The smallest dialog the drawn picker asks to be sized to, in logical units.
 ///
@@ -77,6 +71,13 @@ const SPRING_DELAY: f64 = 1.0;
 const DRAG_SCROLL_EDGE: f32 = 36.0;
 /// The edge scroll's fastest speed, in points per second at the very edge.
 const DRAG_SCROLL_SPEED: f32 = 1200.0;
+
+#[derive(Default)]
+struct DragPayloadCache {
+    selection_revision: Option<u64>,
+    all_selected: Option<Rc<DragData>>,
+    rows: std::collections::HashMap<usize, Rc<DragData>>,
+}
 
 /// The shortcut that accepts the selection, as `Enter` or the accept button.
 pub const OPEN: ShortcutId = ShortcutId("picker.open");
@@ -255,8 +256,6 @@ pub(crate) struct RowGesture {
 pub(crate) enum RowTrigger {
     /// A completed click, carrying its burst length: two presses open the row.
     Click { clicks: u32 },
-    /// Enter or Space on the focused row.
-    Key,
 }
 
 /// The decision a right drag asks for, once the target knows what landed on it.
@@ -386,6 +385,12 @@ fn moves_into(source: &Path, destination: &Path) -> bool {
     source.parent() != Some(destination) && !destination.starts_with(source)
 }
 
+/// Sort a batch the way every file list in the dialog reads it: by the spelled path, with
+/// case folded so `Beta` and `alpha` do not split into two runs.
+pub(crate) fn sort_paths(paths: &mut [PathBuf]) {
+    paths.sort_by_cached_key(|path| path.to_string_lossy().to_lowercase());
+}
+
 /// The facts a Properties panel shows, captured when it opened.
 pub(crate) struct Properties {
     /// The single item's name, or the count's word when several are selected.
@@ -434,6 +439,7 @@ struct Job {
 /// A destination collision the worker is waiting on.
 #[derive(Clone)]
 pub(crate) struct ConflictAsk {
+    pub(crate) identity: Rc<()>,
     pub(crate) conflict: ui_platform::Conflict,
     pub(crate) apply_all: bool,
     /// The Rename answer's field: `Some` while the user is naming the newcomer.
@@ -530,7 +536,6 @@ impl RowTrigger {
     pub(crate) fn opens(self) -> bool {
         match self {
             RowTrigger::Click { clicks } => clicks >= 2,
-            RowTrigger::Key => true,
         }
     }
 }
@@ -562,9 +567,6 @@ pub struct PickerOptions {
     /// The pack family the dialog draws with; the opening app picks the design system, and
     /// the appearance comes from `env`'s [`StyleScope`].
     pub pack_of: PackOf,
-    /// The same pack family's material for the engine's context menus, which the dialog opens
-    /// over its rows; it follows the same appearance.
-    pub menu_style_of: MenuStyleOf,
     /// The scope the dialog's messages resolve in; it must carry a language, and its
     /// appearance decides which pack the dialog draws with (light when it states none).
     pub env: Arc<Env>,
@@ -623,7 +625,6 @@ impl PickerOptions {
         source: impl ListingSource + 'static,
         start: impl Into<PathBuf>,
         pack_of: PackOf,
-        menu_style_of: MenuStyleOf,
         env: Arc<Env>,
     ) -> Self {
         Self {
@@ -631,7 +632,6 @@ impl PickerOptions {
             start: start.into(),
             mode: Mode::OpenFile,
             pack_of,
-            menu_style_of,
             env,
             places: Vec::new(),
             extra_places: Vec::new(),
@@ -776,16 +776,12 @@ impl PickerOptions {
 
 /// The picker without a window: the model, the services it draws from, and what a click means.
 ///
-/// An app that cannot open a dialog surface puts this in a modal of its own and calls
-/// [`view`](Self::view), [`changed`](Self::changed) and [`shortcut`](Self::shortcut) from its
-/// own implementations of the same `App` methods. [`Picker`] is that wiring for a dialog
-/// window.
+/// [`Picker`] owns one of these and turns its view into the dialog. The model stays public
+/// because tests and embedders drive the same `changed`/`shortcut` table, but it is not a
+/// drawable view by itself.
 pub struct PickerState {
     pub(crate) model: Model,
     pub(crate) pack: &'static Style,
-    /// The pack's engine-menu material, asked for every frame so a theme change reaches it.
-    pub(crate) menu_style_of: MenuStyleOf,
-    pub(crate) env: Arc<Env>,
     pub(crate) places: Vec<Place>,
     pub(crate) extra_places: Vec<ChooserPlace>,
     pub(crate) devices: Vec<Device>,
@@ -821,10 +817,10 @@ pub struct PickerState {
     /// The rows a drag that began here carries, kept for the move a Wayland source must
     /// finish after the drop.
     drag_paths: Vec<PathBuf>,
+    /// The row payloads last built for this selection, reused across frames.
+    drag_payloads: RefCell<DragPayloadCache>,
     /// The decision menu a right drag opened, waiting for an answer.
     pub(crate) drop_menu: Option<DropMenu>,
-    /// The full name a hovered row's cut label stands for, drawn as a tooltip.
-    pub(crate) name_tooltip: Option<(Id, String)>,
     /// A drag entered a folder row; the next build stamps when the hold began.
     spring_pending: Option<PathBuf>,
     /// The live hold: the folder and the frame time the drag entered it.
@@ -861,6 +857,12 @@ pub struct PickerState {
     menu_read: Option<MenuRead>,
     /// The menu the rows above replace when the read answers late.
     pub(crate) menu_open: Option<OpenMenu>,
+    pub(crate) menu_epoch: u64,
+    pub(crate) crumb_menu_entry: ui_widgets::control::MenuEntryFocus,
+    /// The full name a cut row's tooltip shows, and the label it hangs off.
+    pub(crate) name_tooltip: Option<(ui_core::ElementRef, String, ui_core::ElementRef)>,
+    pub(crate) name_tooltip_candidate: Option<ui_core::ElementRef>,
+    pub(crate) name_tooltip_dismissed: Option<ui_core::ElementRef>,
     /// The shell rows the open menu merges, when its read was faithful.
     pub(crate) shell_rows: Option<ShellRows>,
     /// The shell command each of the open menu's rows runs.
@@ -888,12 +890,6 @@ pub struct PickerState {
     /// Which view the list region draws, and the cells per grid row last frame measured.
     pub(crate) layout: Layout,
     pub(crate) columns: usize,
-    /// Row heights the scroll window measures; the rows are one height, so this mostly keeps
-    /// the scroll container's contract rather than tracking wrapping.
-    pub(crate) heights: RowHeights,
-    /// The grid's own table: its rows are one cell tall, and a view keeps its own scroller,
-    /// so the two tables never describe the same rows.
-    pub(crate) grid_heights: RowHeights,
     /// The next build must scroll the selected row into view; a keyboard move sets it, a
     /// directory change clears it.
     pub(crate) reveal: bool,
@@ -943,7 +939,8 @@ impl PickerState {
             .chain(options.thumbnails.as_ref().map(Thumbnails::keep_alive))
             .chain(options.file_icons.as_ref().map(FileIcons::keep_alive))
             .collect();
-        let mut model = Model::new(options.source, options.start, options.mode);        model.set_filters(options.filters, options.default_filter);
+        let mut model = Model::new(options.source, options.start, options.mode);
+        model.set_filters(options.filters, options.default_filter);
         model.set_default_extension(options.default_extension);
         model.set_save_names(options.save_names);
         model.set_save_policy(options.overwrite, options.strict_types);
@@ -971,8 +968,6 @@ impl PickerState {
         let state = Self {
             model,
             pack,
-            menu_style_of: options.menu_style_of,
-            env: options.env,
             places: options.places,
             extra_places: options.extra_places,
             devices: options.devices,
@@ -998,6 +993,7 @@ impl PickerState {
             shell_menu: options.shell_menu,
             touched: Vec::new(),
             drag_paths: Vec::new(),
+            drag_payloads: RefCell::default(),
             drop_menu: None,
             spring_pending: None,
             spring: None,
@@ -1009,7 +1005,6 @@ impl PickerState {
             conflict: None,
             failures: None,
             delete_ask: None,
-            name_tooltip: None,
             rename: None,
             context_menu: None,
             menu_key: false,
@@ -1018,6 +1013,11 @@ impl PickerState {
             shell_menu_ask: None,
             menu_read: None,
             menu_open: None,
+            menu_epoch: 0,
+            crumb_menu_entry: ui_widgets::control::MenuEntryFocus::First,
+            name_tooltip: None,
+            name_tooltip_candidate: None,
+            name_tooltip_dismissed: None,
             shell_rows: None,
             shell_tokens: std::collections::HashMap::new(),
             shell_invocations,
@@ -1032,8 +1032,6 @@ impl PickerState {
             transfer: None,
             layout: Layout::Rows,
             columns: 1,
-            heights: RowHeights::new(view::ROW_HEIGHT),
-            grid_heights: RowHeights::new(view::GRID_ROW_PITCH),
             reveal: false,
             dirty: false,
             name_focus_requested: false,
@@ -1065,6 +1063,33 @@ impl PickerState {
         })
     }
 
+    fn row_drag_payload(&self, index: usize) -> Rc<DragData> {
+        let revision = self.model.selection_revision();
+        let mut cache = self.drag_payloads.borrow_mut();
+        if cache.selection_revision != Some(revision) {
+            cache.selection_revision = Some(revision);
+            cache.all_selected = None;
+            cache.rows.clear();
+        }
+        if self.model.is_selected(index) {
+            if let Some(payload) = &cache.all_selected {
+                return Rc::clone(payload);
+            }
+            let payload = encoded_drag_payload(&self.model.drag_paths(index));
+            cache.all_selected = Some(Rc::clone(&payload));
+            return payload;
+        }
+        let Some(entry) = self.model.rows().get(index) else {
+            return encoded_drag_payload(&[]);
+        };
+        if let Some(payload) = cache.rows.get(&index) {
+            return Rc::clone(payload);
+        }
+        let payload = encoded_drag_payload(std::slice::from_ref(&entry.path));
+        cache.rows.insert(index, Rc::clone(&payload));
+        payload
+    }
+
     fn choice_values(&self) -> Vec<(String, String)> {
         self.choices
             .iter()
@@ -1082,7 +1107,7 @@ impl PickerState {
         if segment != self.model.path() {
             return true;
         }
-        matches!(self.model.subfolders(segment), Subfolders::Ready(dirs) if !dirs.is_empty())
+        self.model.has_subfolders(segment)
     }
 
     /// The folder whose subfolder menu is showing, once it still heads a crumb on the trail.
@@ -1099,20 +1124,10 @@ impl PickerState {
         alive.then_some(menu)
     }
 
-    /// Build the picker's tree at `width`×`height` logical units.
+    /// Bring the services and the widgets' chrome up to date before a tree is built.
     ///
-    /// The clickable regions are elements, not declarations: a `Decl` has nowhere to report
-    /// a click, so a tree built only from declarations paints and answers the keyboard's
-    /// shortcuts but never the pointer.
-    pub fn view(
-        &mut self,
-        cx: &mut ui_core::cx::Cx<'_>,
-        width: f32,
-        height: f32,
-    ) -> Box<dyn Element> {
-        // A field's Enter and Escape are node shortcuts, which the caret would otherwise
-        // swallow; the engine reports them here before the frame is built.
-        self.field_shortcut(cx);
+    /// The work belongs to the model and the platform, not to the drawing lane.
+    pub(crate) fn prepare(&mut self, cx: &mut ui_core::cx::Cx<'_>) {
         self.dismiss_path_entry(cx);
         self.run_spring(cx);
         self.apply_watch();
@@ -1154,26 +1169,24 @@ impl PickerState {
         // elsewhere is not pulled back.
         if self.model.mode() == Mode::SaveFile && !self.name_focus_requested {
             self.name_focus_requested = true;
-            cx.request_focus(view::answer_id());
+            cx.request_focus(ids::answer_id());
         }
         if let Some(entry) = &mut self.path_entry
             && entry.focus_requested
         {
             entry.focus_requested = false;
-            cx.request_focus(view::path_entry_id());
+            cx.request_focus(ids::path_entry_id());
         }
         if let Some(search) = &mut self.search
             && search.focus_requested
         {
             search.focus_requested = false;
-            cx.request_focus(view::search_id());
+            cx.request_focus(ids::search_id());
         }
         self.reveal_selection(cx);
         // Before the build: the list windows its rows from the offset, and a request set
         // after it would move only the next frame's rows.
         self.drag_autoscroll(cx);
-        let mut widgets = ui_widgets::Cx::new(cx, self.env.clone());
-        view::build(self, &mut widgets, width, height)
     }
 
     /// An answer a field's Enter produced while building; the dialog delivers it next.
@@ -1184,24 +1197,21 @@ impl PickerState {
         self.pending.take()
     }
 
-    /// A node shortcut reported by the field that owns it.
-    fn field_shortcut(&mut self, cx: &mut ui_core::cx::Cx<'_>) {
-        let Some((owner, shortcut)) = cx.shortcut() else {
-            return;
-        };
+    /// Answer a shortcut a text field declared for itself.
+    fn field_command(&mut self, owner: Id, shortcut: ShortcutId) -> Option<PickerOutcome> {
         // A modal question takes the keyboard: a field behind it must not answer Enter,
         // and the conflict's own name field is the one that belongs to the question.
-        if self.modal_open() && owner != view::conflict_name_id() {
-            return;
+        if self.modal_question_open() && owner != ids::conflict_name_id() {
+            return None;
         }
-        if owner == view::path_entry_id() {
+        if owner == ids::path_entry_id() {
             self.dirty = true;
             if shortcut == OPEN {
                 self.commit_path();
             } else if shortcut == CANCEL {
                 self.path_entry = None;
             }
-        } else if owner == view::search_id() {
+        } else if owner == ids::search_id() {
             self.dirty = true;
             if shortcut == CANCEL {
                 self.close_search();
@@ -1209,18 +1219,19 @@ impl PickerState {
                 self.pending = self.accept();
                 self.leave_search_if_navigated();
             }
-        } else if owner == view::answer_id() && shortcut == OPEN {
+        } else if owner == ids::answer_id() && shortcut == OPEN {
             self.pending = self.accept();
-        } else if owner == view::rename_id() {
+        } else if owner == ids::rename_id() {
             self.dirty = true;
             if shortcut == OPEN {
                 self.commit_rename();
             } else if shortcut == CANCEL {
                 self.cancel_rename();
             }
-        } else if owner == view::conflict_name_id() && shortcut == OPEN {
+        } else if owner == ids::conflict_name_id() && shortcut == OPEN {
             self.answer_conflict_named();
         }
+        self.pending.take()
     }
 
     /// A press anywhere but the path field ends the edit without committing it: the field is
@@ -1232,7 +1243,7 @@ impl PickerState {
         // The click that just opened the field is the one press it must not answer.
         if entry.focus_requested
             || cx.pressed().is_none()
-            || cx.pressed_within(view::path_entry_id())
+            || cx.pressed_within(ids::path_entry_id())
         {
             return;
         }
@@ -1280,7 +1291,7 @@ impl PickerState {
             return None;
         };
         list.iter()
-            .find(|volume| view::mountable_id(&volume.id) == id)
+            .find(|volume| ids::mountable_id(&volume.id) == id)
             .map(|volume| volume.id.clone())
     }
 
@@ -1458,13 +1469,13 @@ impl PickerState {
         // The grid keeps its own scroller, so each view reveals into the offsets the user
         // left behind in that view.
         let (id, row, pitch) = match self.layout {
-            Layout::Rows => (view::list_id(self.model.path()), index, view::ROW_HEIGHT),
+            Layout::Rows => (ids::list_id(self.model.path()), index, metrics::ROW_HEIGHT),
             Layout::Grid => {
                 let columns = self.columns.max(1);
                 (
-                    view::grid_id(self.model.path()),
+                    ids::grid_id(self.model.path()),
                     index / columns,
-                    view::GRID_ROW_PITCH,
+                    metrics::GRID_ROW_PITCH,
                 )
             }
         };
@@ -1472,8 +1483,8 @@ impl PickerState {
             return;
         };
         let height = match self.layout {
-            Layout::Rows => view::ROW_HEIGHT,
-            Layout::Grid => view::GRID_CELL_HEIGHT,
+            Layout::Rows => metrics::ROW_HEIGHT,
+            Layout::Grid => metrics::GRID_CELL_HEIGHT,
         };
         let top = row as f32 * pitch;
         let bottom = top + height;
@@ -1484,41 +1495,108 @@ impl PickerState {
         }
     }
 
+    /// All hidden-file writers invalidate the same directory-derived state.
+    pub(crate) fn set_show_hidden(&mut self, show: bool) {
+        if self.model.show_hidden() == show {
+            return;
+        }
+        self.dirty = true;
+        self.crumb_menu = None;
+        self.model.set_show_hidden(show);
+        if self.search.is_some() {
+            self.restart_search();
+        }
+        self.reveal = false;
+    }
+
+    pub(crate) fn set_conflict_apply_all(
+        &mut self,
+        identity: &Rc<()>,
+        before: bool,
+        proposed: bool,
+    ) {
+        let Some(ask) = &mut self.conflict else {
+            return;
+        };
+        if !Rc::ptr_eq(identity, &ask.identity) || ask.apply_all != before {
+            return;
+        }
+        if before == proposed {
+            return;
+        }
+        ask.apply_all = proposed;
+        self.dirty = true;
+    }
+
+    pub(crate) fn set_boolean_choice(
+        &mut self,
+        index: usize,
+        basis: &ChooserChoice,
+        before: bool,
+        proposed: bool,
+    ) {
+        if self.choices.get(index) != Some(basis) || !matches!(basis.kind, ChoiceKind::Boolean) {
+            return;
+        }
+        let Some(value) = self.choice_values.get_mut(index) else {
+            return;
+        };
+        if (*value == "true") != before {
+            return;
+        }
+        *value = proposed.to_string();
+        self.filter_menu = false;
+        self.choice_menu = None;
+        self.dirty = true;
+    }
+
     /// A control reported a change; `Some` is the dialog's answer.
     pub fn changed(&mut self, id: Id, change: Change) -> Option<PickerOutcome> {
         // The rows a menu merged belong to that menu; a later pick cannot run them.
         if matches!(change, Change::MenuClosed) {
-            self.menu_read = None;
-            self.menu_open = None;
-            self.shell_rows = None;
-            self.shell_tokens.clear();
+            self.close_menu_state();
             return None;
         }
         // The subfolder menu's window reports the engine's press-outside and its Escape chord
         // as one dismissal; closing the menu is everything the dialog does about them.
         if matches!(change, Change::Dismissed) {
-            if id == view::crumb_menu_id() && self.crumb_menu.take().is_some() {
+            if id == ids::crumb_menu_id() && self.crumb_menu.take().is_some() {
                 self.dirty = true;
             }
-            if id == view::filter_menu_id() && std::mem::take(&mut self.filter_menu) {
+            if id == ids::filter_menu_id() && std::mem::take(&mut self.filter_menu) {
                 self.dirty = true;
             }
             if let Some(index) = self.choice_menu
-                && id == view::choice_menu_id(index)
+                && id == ids::choice_menu_id(index)
             {
                 self.choice_menu = None;
                 self.dirty = true;
             }
-            if id == view::drop_menu_id() && self.drop_menu.take().is_some() {
+            if id == ids::drop_menu_id() && self.drop_menu.take().is_some() {
                 self.dirty = true;
             }
             // The reading windows report Escape, Enter, a press outside (in the popup fallback)
             // and their close box as one dismissal. The questions answer through their buttons.
-            if id == view::failures_id() {
+            if id == ids::failures_id() {
                 self.dismiss_failures();
             }
-            if id == view::properties_id() {
+            if id == ids::properties_id() {
                 self.dismiss_properties();
+            }
+            if id == ids::overwrite_id() && self.overwrite_confirm.take().is_some() {
+                self.dirty = true;
+            }
+            if id == ids::delete_ask_id() && self.delete_ask.take().is_some() {
+                self.dirty = true;
+            }
+            if id == ids::undo_ask_id() {
+                self.cancel_undo_ask();
+            }
+            if id == ids::conflict_id() {
+                self.cancel_conflict();
+            }
+            if id == ids::transfer_id() {
+                self.dismiss_transfer();
             }
             return None;
         }
@@ -1526,20 +1604,20 @@ impl PickerState {
         // the model keeps it until accept joins it to the folder on screen. The search and
         // path fields report the same way.
         if let Change::Text(text) = change {
-            if id == view::answer_id() {
+            if id == ids::answer_id() {
                 self.dirty = true;
                 self.model.set_answer(text);
-            } else if id == view::search_id() {
+            } else if id == ids::search_id() {
                 self.set_search_query(text);
-            } else if id == view::path_entry_id() {
+            } else if id == ids::path_entry_id() {
                 if let Some(entry) = &mut self.path_entry {
                     entry.text = text;
                     entry.error = false;
                 }
                 self.dirty = true;
-            } else if id == view::rename_id() {
+            } else if id == ids::rename_id() {
                 self.set_rename_buffer(text);
-            } else if id == view::conflict_name_id()
+            } else if id == ids::conflict_name_id()
                 && let Some(ask) = &mut self.conflict
             {
                 ask.rename = Some(text);
@@ -1655,32 +1733,32 @@ impl PickerState {
         }
         // The right-drag menu answered; the folder and the files were captured when the
         // release opened it, so a later frame cannot change what the rows refer to.
-        if let Some(effect) = view::drop_menu_effect(id) {
+        if let Some(effect) = ids::drop_menu_effect(id) {
             self.dirty = true;
             if let Some(menu) = self.drop_menu.take() {
                 self.start_operation(menu.paths, menu.destination, effect);
             }
             return None;
         }
-        if id == view::drop_menu_cancel_id() {
+        if id == ids::drop_menu_cancel_id() {
             self.dirty = true;
             self.drop_menu = None;
             return None;
         }
         // The conflict panel's rows answer the worker; the job waits until one does.
-        if id == view::conflict_replace_id() {
+        if id == ids::conflict_replace_id() {
             self.answer_conflict(ConflictPolicy::Replace);
             return None;
         }
-        if id == view::conflict_skip_id() {
+        if id == ids::conflict_skip_id() {
             self.answer_conflict(ConflictPolicy::Skip);
             return None;
         }
-        if id == view::conflict_keep_both_id() {
+        if id == ids::conflict_keep_both_id() {
             self.answer_conflict(ConflictPolicy::KeepBoth);
             return None;
         }
-        if id == view::conflict_rename_id() {
+        if id == ids::conflict_rename_id() {
             // Naming the newcomer opens a field, and only its own answer leaves the panel.
             if let Some(ask) = &mut self.conflict
                 && ask.rename.is_none()
@@ -1690,59 +1768,60 @@ impl PickerState {
             self.dirty = true;
             return None;
         }
-        if id == view::conflict_rename_ok_id() {
+        if id == ids::conflict_rename_ok_id() {
             self.answer_conflict_named();
             return None;
         }
-        if id == view::conflict_apply_all_id() {
-            if let Some(ask) = &mut self.conflict {
-                ask.apply_all = !ask.apply_all;
+        if id == ids::conflict_apply_all_id() {
+            if let Some(ask) = &self.conflict {
+                let identity = Rc::clone(&ask.identity);
+                let before = ask.apply_all;
+                self.set_conflict_apply_all(&identity, before, !before);
             }
-            self.dirty = true;
             return None;
         }
-        if id == view::conflict_cancel_id() {
+        if id == ids::conflict_cancel_id() {
             self.cancel_conflict();
             return None;
         }
-        if id == view::operation_cancel_id() {
+        if id == ids::operation_cancel_id() {
             self.cancel_running();
             return None;
         }
-        if id == view::failures_close_id() {
+        if id == ids::failures_close_id() {
             self.dismiss_failures();
             return None;
         }
-        if id == view::delete_confirm_id() {
+        if id == ids::delete_confirm_id() {
             self.confirm_delete();
             return None;
         }
-        if id == view::delete_cancel_id() {
+        if id == ids::delete_cancel_id() {
             self.delete_ask = None;
             self.dirty = true;
             return None;
         }
-        if id == view::undo_confirm_id() {
+        if id == ids::undo_confirm_id() {
             self.confirm_undo_copy();
             return None;
         }
-        if id == view::undo_cancel_id() {
+        if id == ids::undo_cancel_id() {
             self.cancel_undo_ask();
             return None;
         }
-        if id == view::properties_close_id() {
+        if id == ids::properties_close_id() {
             self.dismiss_properties();
             return None;
         }
-        if id == view::transfer_accept_id() {
+        if id == ids::transfer_accept_id() {
             self.confirm_transfer();
             return None;
         }
-        if id == view::transfer_cancel_id() {
+        if id == ids::transfer_cancel_id() {
             self.dismiss_transfer();
             return None;
         }
-        if id == view::transfer_up_id() {
+        if id == ids::transfer_up_id() {
             self.transfer_up();
             return None;
         }
@@ -1750,31 +1829,20 @@ impl PickerState {
             self.transfer_into(path);
             return None;
         }
-        if id == view::up_id() {
+        if id == ids::up_id() {
             self.dirty = true;
             self.go_up();
             return None;
         }
-        if id == view::crumb_space_id() {
+        if id == ids::crumb_space_id() {
             self.open_path_entry();
             return None;
         }
-        if id == view::hidden_id() {
-            self.dirty = true;
-            // The menu lists directories through the hidden-files setting, so an answer given
-            // under the old one is not the list the dialog now stands behind.
-            self.crumb_menu = None;
-            let show = !self.model.show_hidden();
-            self.model.set_show_hidden(show);
-            // A search walked under the old rule would keep hidden matches the toggle just
-            // turned off, so it walks again.
-            if self.search.is_some() {
-                self.restart_search();
-            }
-            self.reveal = false;
+        if id == ids::hidden_id() {
+            self.set_show_hidden(!self.model.show_hidden());
             return None;
         }
-        if id == view::retry_id() {
+        if id == ids::retry_id() {
             self.dirty = true;
             if self.search.is_some() {
                 self.restart_search();
@@ -1784,7 +1852,7 @@ impl PickerState {
             self.reveal = false;
             return None;
         }
-        if id == view::search_button_id() {
+        if id == ids::search_button_id() {
             self.dirty = true;
             if self.search.is_some() {
                 self.close_search();
@@ -1793,19 +1861,19 @@ impl PickerState {
             }
             return None;
         }
-        if id == view::open_id() {
+        if id == ids::open_id() {
             self.dirty = true;
             return self.accept();
         }
-        if id == view::cancel_id() {
+        if id == ids::cancel_id() {
             return Some(PickerOutcome::Cancelled);
         }
-        if id == view::options_id() {
+        if id == ids::options_id() {
             self.options_open = !self.options_open;
             self.dirty = true;
             return None;
         }
-        if id == view::view_id() {
+        if id == ids::view_id() {
             self.layout = match self.layout {
                 Layout::Rows => Layout::Grid,
                 Layout::Grid => Layout::Rows,
@@ -1813,14 +1881,14 @@ impl PickerState {
             self.dirty = true;
             return None;
         }
-        if id == view::filter_id() {
+        if id == ids::filter_id() {
             self.filter_menu = !self.filter_menu;
             self.choice_menu = None;
             self.dirty = true;
             return None;
         }
         if let Some(index) =
-            (0..self.model.filters().len()).find(|index| view::filter_item_id(*index) == id)
+            (0..self.model.filters().len()).find(|index| ids::filter_item_id(*index) == id)
         {
             self.filter_menu = false;
             self.model.set_active_filter(index);
@@ -1828,21 +1896,20 @@ impl PickerState {
             return None;
         }
         if let Some(index) =
-            (0..self.choices.len()).find(|index| view::choice_button_id(*index) == id)
+            (0..self.choices.len()).find(|index| ids::choice_button_id(*index) == id)
         {
-            self.dirty = true;
-            self.filter_menu = false;
-            // A checkbox has no menu to open: its button is the whole control.
-            if matches!(self.choices[index].kind, ChoiceKind::Boolean) {
-                let value = &mut self.choice_values[index];
-                *value = if value == "true" {
-                    "false".to_string()
+            if let Some(choice) = self.choices.get(index).cloned() {
+                if matches!(choice.kind, ChoiceKind::Boolean) {
+                    let before = self
+                        .choice_values
+                        .get(index)
+                        .is_some_and(|value| value == "true");
+                    self.set_boolean_choice(index, &choice, before, !before);
                 } else {
-                    "true".to_string()
-                };
-                self.choice_menu = None;
-            } else {
-                self.choice_menu = (self.choice_menu != Some(index)).then_some(index);
+                    self.dirty = true;
+                    self.filter_menu = false;
+                    self.choice_menu = (self.choice_menu != Some(index)).then_some(index);
+                }
             }
             return None;
         }
@@ -1850,7 +1917,7 @@ impl PickerState {
             let picked = match &self.choices[index].kind {
                 ChoiceKind::Select(options) => options
                     .iter()
-                    .find(|option| view::choice_item_id(index, &option.value) == id)
+                    .find(|option| ids::choice_item_id(index, &option.value) == id)
                     .map(|option| option.value.clone()),
                 ChoiceKind::Boolean => None,
             };
@@ -1861,10 +1928,10 @@ impl PickerState {
                 return None;
             }
         }
-        if id == view::overwrite_replace_id() {
+        if id == ids::overwrite_replace_id() {
             return self.replace_overwrite();
         }
-        if id == view::overwrite_cancel_id() {
+        if id == ids::overwrite_cancel_id() {
             self.overwrite_confirm = None;
             self.dirty = true;
             return None;
@@ -1899,7 +1966,7 @@ impl PickerState {
         let current = self.model.path().to_path_buf();
         if let Some(path) = current
             .ancestors()
-            .find(|segment| view::crumb_arrow_id(segment) == id)
+            .find(|segment| ids::crumb_arrow_id(segment) == id)
             .map(Path::to_path_buf)
         {
             self.dirty = true;
@@ -1911,7 +1978,7 @@ impl PickerState {
             && let Subfolders::Ready(folders) = self.model.subfolders(&menu)
             && let Some(path) = folders
                 .iter()
-                .find(|entry| view::crumb_item_id(&entry.path) == id)
+                .find(|entry| ids::crumb_item_id(&entry.path) == id)
                 .map(|entry| entry.path.clone())
         {
             self.dirty = true;
@@ -1923,7 +1990,7 @@ impl PickerState {
         // carries that path; clicking the trail jumps to whatever the segment names.
         if let Some(path) = current
             .ancestors()
-            .find(|segment| view::crumb_id(segment) == id)
+            .find(|segment| ids::crumb_id(segment) == id)
             .map(Path::to_path_buf)
         {
             self.dirty = true;
@@ -1944,9 +2011,10 @@ impl PickerState {
     /// The list's rows and the grid's cells are separate nodes with separate ids, and either
     /// view can be the drag's source.
     fn row_index(&self, id: Id) -> Option<usize> {
-        self.model.rows().iter().position(|entry| {
-            view::row_id(entry) == id || view::grid_cell_id(entry) == id
-        })
+        self.model
+            .rows()
+            .iter()
+            .position(|entry| ids::row_id(entry) == id || ids::grid_cell_id(entry) == id)
     }
 
     /// What a drop on `id` means: the folder a directory row names, the folder a breadcrumb
@@ -1974,7 +2042,7 @@ impl PickerState {
         self.model
             .path()
             .ancestors()
-            .find(|segment| view::crumb_id(segment) == id)
+            .find(|segment| ids::crumb_id(segment) == id)
             .map(Path::to_path_buf)
     }
 
@@ -1983,18 +2051,18 @@ impl PickerState {
     fn sidebar_path(&self, id: Id) -> Option<PathBuf> {
         self.extra_places
             .iter()
-            .find(|place| view::extra_place_id(place) == id)
+            .find(|place| ids::extra_place_id(place) == id)
             .map(|place| place.path.clone())
             .or_else(|| {
                 self.places
                     .iter()
-                    .find(|place| view::place_id(place) == id)
+                    .find(|place| ids::place_id(place) == id)
                     .map(|place| place.path.clone())
             })
             .or_else(|| {
                 self.devices
                     .iter()
-                    .find(|device| view::device_id(device) == id)
+                    .find(|device| ids::device_id(device) == id)
                     .map(|device| device.path.clone())
             })
     }
@@ -2186,6 +2254,7 @@ impl PickerState {
                 ui_platform::OperationEvent::Conflict(conflict) => {
                     if self.conflict.is_none() {
                         self.conflict = Some(ConflictAsk {
+                            identity: Rc::new(()),
                             conflict,
                             apply_all: false,
                             rename: None,
@@ -2244,7 +2313,11 @@ impl PickerState {
             return;
         }
         self.cut_paste = None;
-        let moved: Vec<&PathBuf> = report.succeeded.iter().map(|outcome| &outcome.source).collect();
+        let moved: Vec<&PathBuf> = report
+            .succeeded
+            .iter()
+            .map(|outcome| &outcome.source)
+            .collect();
         let destinations: Vec<PathBuf> = report
             .succeeded
             .iter()
@@ -2300,16 +2373,13 @@ impl PickerState {
         let size = if single {
             (!first.directory).then_some(first.len)
         } else {
-            entries
-                .iter()
-                .any(|entry| !entry.directory)
-                .then(|| {
-                    entries
-                        .iter()
-                        .filter(|entry| !entry.directory)
-                        .map(|entry| entry.len)
-                        .sum()
-                })
+            entries.iter().any(|entry| !entry.directory).then(|| {
+                entries
+                    .iter()
+                    .filter(|entry| !entry.directory)
+                    .map(|entry| entry.len)
+                    .sum()
+            })
         };
         self.properties = Some(Properties {
             name: single.then(|| first.name.clone()),
@@ -2334,7 +2404,7 @@ impl PickerState {
             .ok()
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
         self.properties = Some(Properties {
-            name: Some(view::crumb_label(&path)),
+            name: Some(ids::crumb_label(&path)),
             // A single subject, named: the panel's heading is the folder's own name.
             count: 1,
             folder: true,
@@ -2415,7 +2485,7 @@ impl PickerState {
     /// nothing and the chooser stays where it is.
     fn transfer_target(&self, id: Id) -> Option<PathBuf> {
         let ask = self.transfer.as_ref()?;
-        if id == view::transfer_up_id() {
+        if id == ids::transfer_up_id() {
             return ask.folder.parent().map(Path::to_path_buf);
         }
         // The panel draws a shortcut only when it names a folder outside this one.
@@ -2423,21 +2493,21 @@ impl PickerState {
         if let Some(place) = self
             .places
             .iter()
-            .find(|place| outside(&place.path) && view::transfer_place_id(&place.path) == id)
+            .find(|place| outside(&place.path) && ids::transfer_place_id(&place.path) == id)
         {
             return Some(place.path.clone());
         }
         if let Some(place) = self
             .extra_places
             .iter()
-            .find(|place| outside(&place.path) && view::transfer_extra_place_id(&place.path) == id)
+            .find(|place| outside(&place.path) && ids::transfer_extra_place_id(&place.path) == id)
         {
             return Some(place.path.clone());
         }
         if let Some(device) = self
             .devices
             .iter()
-            .find(|device| outside(&device.path) && view::transfer_device_id(&device.path) == id)
+            .find(|device| outside(&device.path) && ids::transfer_device_id(&device.path) == id)
         {
             return Some(device.path.clone());
         }
@@ -2445,9 +2515,9 @@ impl PickerState {
             return None;
         };
         folders
-            .into_iter()
-            .find(|entry| view::transfer_folder_id(&entry.path) == id)
-            .map(|entry| entry.path)
+            .iter()
+            .find(|entry| ids::transfer_folder_id(&entry.path) == id)
+            .map(|entry| entry.path.clone())
     }
 
     /// Hand the selection to the platform's own menu.
@@ -2476,7 +2546,7 @@ impl PickerState {
     /// rows are the picker's own.
     pub(crate) fn begin_menu_read(
         &mut self,
-        cx: &mut ui_widgets::Cx<'_, '_>,
+        cx: &mut ui_core::cx::Cx<'_>,
         at: Point,
         target: MenuTarget,
     ) -> bool {
@@ -2516,10 +2586,7 @@ impl PickerState {
     /// same menu a host that cannot merge them offers — and its rows still join it when the
     /// host wakes the window with the answer, however late. Extension code that blocks for a
     /// second must not cost the menu its shell rows, which was the first press's whole point.
-    pub(crate) fn poll_menu_read(
-        &mut self,
-        cx: &mut ui_widgets::Cx<'_, '_>,
-    ) -> Option<MenuReadStep> {
+    pub(crate) fn poll_menu_read(&mut self, cx: &mut ui_core::cx::Cx<'_>) -> Option<MenuReadStep> {
         let mut pending = self.menu_read.take()?;
         let answer = self
             .shell_menu
@@ -2573,7 +2640,7 @@ impl PickerState {
 
     /// Re-read the folder when a platform command has finished, since a shell verb may have
     /// changed it.
-    pub(crate) fn poll_shell_invocations(&mut self, cx: &mut ui_widgets::Cx<'_, '_>) {
+    pub(crate) fn poll_shell_invocations(&mut self, cx: &mut ui_core::cx::Cx<'_>) {
         let Some(host) = &self.shell_menu else {
             return;
         };
@@ -2594,12 +2661,15 @@ impl PickerState {
     /// The properties and failures windows only report, so they are not here: they stay
     /// open beside a list that keeps working.
     fn modal_open(&self) -> bool {
+        self.modal_question_open() || self.rename.is_some()
+    }
+
+    fn modal_question_open(&self) -> bool {
         self.conflict.is_some()
             || self.delete_ask.is_some()
             || self.undo_ask.is_some()
             || self.overwrite_confirm.is_some()
             || self.transfer.is_some()
-            || self.rename.is_some()
     }
 
     /// Answer the open question with its default, as Enter does in a native dialog.
@@ -2659,12 +2729,19 @@ impl PickerState {
         // answer the dialog, and the field can only stand in one row.
         let path = match self.model.selection_paths().as_slice() {
             [one] => one.clone(),
-            _ => match self.model.cursor.and_then(|index| self.model.rows().get(index)) {
+            _ => match self
+                .model
+                .cursor
+                .and_then(|index| self.model.rows().get(index))
+            {
                 Some(entry) => entry.path.clone(),
                 None => return,
             },
         };
-        let Some(name) = path.file_name().map(|name| name.to_string_lossy().into_owned()) else {
+        let Some(name) = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
             return;
         };
         self.open_rename(path, name);
@@ -2692,16 +2769,21 @@ impl PickerState {
         };
         // The field lives on a listed row. A folder that was just created has none until
         // the refresh lands, and the engine drops a focus request for a node no build made.
-        if !self.model.rows().iter().any(|entry| entry.path == field.path) {
+        if !self
+            .model
+            .rows()
+            .iter()
+            .any(|entry| entry.path == field.path)
+        {
             return;
         }
         if field.focus_requested {
             if let Some(field) = &mut self.rename {
                 field.focus_requested = false;
             }
-            cx.request_focus(view::rename_id());
+            cx.request_focus(ids::rename_id());
         }
-        let focused = ui_platform::WidgetState::of(cx, view::rename_id()).focused;
+        let focused = cx.caret_for(ids::rename_id()).is_some();
         if !focused {
             if self.rename.as_ref().is_some_and(|field| field.had_focus) {
                 self.commit_rename();
@@ -2715,7 +2797,7 @@ impl PickerState {
                 let base = base_name_len(&field.buffer);
                 // The selection is an edit with no bytes: the engine moves the caret and
                 // the extension stays unselected, which is what a rename starts with.
-                cx.edit_input_selecting(view::rename_id(), 0..0, "", (0, base));
+                cx.edit_input_selecting(ids::rename_id(), 0..0, "", (0, base));
             }
         }
     }
@@ -2735,10 +2817,10 @@ impl PickerState {
         };
         let scrollers = [
             match self.layout {
-                Layout::Grid => view::grid_id(self.model.path()),
-                Layout::Rows => view::list_id(self.model.path()),
+                Layout::Grid => ids::grid_id(self.model.path()),
+                Layout::Rows => ids::list_id(self.model.path()),
             },
-            view::sidebar_scroll_id(),
+            ids::sidebar_scroll_id(),
         ];
         for id in scrollers {
             let Some(rect) = cx.rect_of(id) else {
@@ -2813,8 +2895,8 @@ impl PickerState {
             .and_then(|index| self.model.rows().get(index))
             .and_then(|entry| {
                 let id = match self.layout {
-                    Layout::Grid => view::grid_cell_id(entry),
-                    Layout::Rows => view::row_id(entry),
+                    Layout::Grid => ids::grid_cell_id(entry),
+                    Layout::Rows => ids::row_id(entry),
                 };
                 cx.rect_of(id)
             });
@@ -2823,7 +2905,7 @@ impl PickerState {
         let anchor = row_rect
             .map(|rect| Point::new(rect.min_x(), rect.max_y()))
             .or_else(|| {
-                cx.rect_of(view::list_id(self.model.path()))
+                cx.rect_of(ids::list_id(self.model.path()))
                     .map(|rect| Point::new(rect.min_x() + 8.0, rect.origin.y + 8.0))
             })
             .unwrap_or(Point::ZERO);
@@ -2876,10 +2958,8 @@ impl PickerState {
         }
         let target = parent.join(&name);
         // A case-only change names the same file on Windows, and its destination "exists".
-        let case_only = source
-            .to_string_lossy()
-            .to_lowercase()
-            == target.to_string_lossy().to_lowercase();
+        let case_only =
+            source.to_string_lossy().to_lowercase() == target.to_string_lossy().to_lowercase();
         if !case_only && target.exists() {
             self.rename_refused(RenameError::Taken(name.clone()));
             return;
@@ -2958,12 +3038,12 @@ impl PickerState {
 
     /// A file list arrived from the clipboard: land it where the paste asked for, or in
     /// the folder on screen.
-    fn paste_clipboard(&mut self, content: ui_core::clipboard::ClipboardContent) {
+    fn paste_clipboard(&mut self, content: ui_core::input::clipboard::ClipboardContent) {
         if self.modal_open() {
             return;
         }
         let requested_destination = self.paste_destination.take();
-        let ui_core::clipboard::ClipboardContent::Files { paths, effect } = content else {
+        let ui_core::input::clipboard::ClipboardContent::Files { paths, effect } = content else {
             // Text and bytes are an editor's; the dialog has no field holding the keyboard
             // here, and a name field keeps its own paste to itself.
             return;
@@ -3101,6 +3181,17 @@ impl PickerState {
         }
     }
 
+    /// Drop every trace of the open menu, including the key table the drawn rows left.
+    fn close_menu_state(&mut self) {
+        if self.menu_open.take().is_none() {
+            return;
+        }
+        self.menu_read = None;
+        self.shell_rows = None;
+        self.shell_tokens.clear();
+        self.dirty = true;
+    }
+
     /// A row of the context menu was chosen; `owner` names the node whose menu it was, so a
     /// command that acts on what the menu stands for can tell a folder's background and a
     /// sidebar row from a list row.
@@ -3159,7 +3250,7 @@ impl PickerState {
                 // does; a row's menu speaks for the selection it was opened on.
                 let folder = match &target {
                     Some(MenuTarget::Folder) => Some(self.model.path().to_path_buf()),
-                    None if owner == view::list_id(self.model.path()) => {
+                    None if owner == ids::list_id(self.model.path()) => {
                         Some(self.model.path().to_path_buf())
                     }
                     _ => None,
@@ -3179,12 +3270,7 @@ impl PickerState {
                 self.model.invert_selection();
             }
             MenuCommand::ShowHidden => {
-                self.dirty = true;
-                let show = !self.model.show_hidden();
-                self.model.set_show_hidden(show);
-                if self.search.is_some() {
-                    self.restart_search();
-                }
+                self.set_show_hidden(!self.model.show_hidden());
             }
             MenuCommand::Refresh => {
                 self.dirty = true;
@@ -3249,7 +3335,7 @@ impl PickerState {
     }
 
     /// Make a folder named `base`, unique in this folder, and start renaming it.
-    fn create_folder(&mut self, base: &str) {
+    pub(crate) fn create_folder(&mut self, base: &str) {
         if self.model.searching() {
             // A search's rows belong to many folders; the new one has no row to stand in.
             return;
@@ -3330,9 +3416,7 @@ impl PickerState {
         let Some(current) = self.model.cursor else {
             return Some(if direction > 0 { 0 } else { last });
         };
-        if vertical
-            && let Layout::Grid = self.layout
-        {
+        if vertical && let Layout::Grid = self.layout {
             let columns = self.columns.max(1);
             let row = current / columns;
             let target = row as isize + direction;
@@ -3359,6 +3443,11 @@ impl PickerState {
     /// A shortcut this picker does not answer leaves the state untouched, so an embedding app
     /// can offer the keys to something else instead.
     pub fn shortcut(&mut self, id: ShortcutId, held: Modifiers) -> Option<PickerOutcome> {
+        // The context menu owns the keyboard while it is up: its own binding warns the menu
+        // keys first, and no list key may act behind the panel.
+        if self.menu_open.is_some() {
+            return None;
+        }
         // A modal question is the innermost scope: the list's keys wait until it is
         // answered, and only Enter and Escape still mean anything.
         if self.modal_open() && !matches!(id, OPEN | CANCEL) {
@@ -3615,10 +3704,22 @@ impl PickerState {
             (KeyChord::new(Key::Enter, alt), PROPERTIES),
             (KeyChord::new(Key::Escape, Modifiers::NONE), CANCEL),
             (KeyChord::new(Key::Backspace, Modifiers::NONE), UP),
-            (KeyChord::new(Key::Up, Modifiers::NONE).allowing(SHIFT_OR_CTRL), PREVIOUS),
-            (KeyChord::new(Key::Down, Modifiers::NONE).allowing(SHIFT_OR_CTRL), NEXT),
-            (KeyChord::new(Key::Left, Modifiers::NONE).allowing(SHIFT_OR_CTRL), PREVIOUS_COLUMN),
-            (KeyChord::new(Key::Right, Modifiers::NONE).allowing(SHIFT_OR_CTRL), NEXT_COLUMN),
+            (
+                KeyChord::new(Key::Up, Modifiers::NONE).allowing(SHIFT_OR_CTRL),
+                PREVIOUS,
+            ),
+            (
+                KeyChord::new(Key::Down, Modifiers::NONE).allowing(SHIFT_OR_CTRL),
+                NEXT,
+            ),
+            (
+                KeyChord::new(Key::Left, Modifiers::NONE).allowing(SHIFT_OR_CTRL),
+                PREVIOUS_COLUMN,
+            ),
+            (
+                KeyChord::new(Key::Right, Modifiers::NONE).allowing(SHIFT_OR_CTRL),
+                NEXT_COLUMN,
+            ),
             (KeyChord::new(Key::Home, Modifiers::NONE), FIRST),
             (KeyChord::new(Key::End, Modifiers::NONE), LAST),
             (KeyChord::new(Key::Space, Modifiers::NONE), TOGGLE),
@@ -3642,16 +3743,12 @@ impl PickerState {
         ];
         // Shift is allowed so a capital jumps like its lowercase: the platform reports the
         // shifted character and the chord matching compares letters case-insensitively.
-        bindings.extend(
-            TYPE_AHEAD
-                .iter()
-                .map(|(letter, shortcut)| {
-                    (
-                        KeyChord::new(Key::Char(*letter), Modifiers::NONE).allowing(shift),
-                        *shortcut,
-                    )
-                }),
-        );
+        bindings.extend(TYPE_AHEAD.iter().map(|(letter, shortcut)| {
+            (
+                KeyChord::new(Key::Char(*letter), Modifiers::NONE).allowing(shift),
+                *shortcut,
+            )
+        }));
         bindings
     }
 
@@ -3710,22 +3807,13 @@ impl PickerState {
 
 /// The dialog: a [`PickerState`] on a surface of its own, closed once it has answered.
 pub struct Picker {
-    state: PickerState,
-    on_done: Option<Box<dyn FnOnce(PickerOutcome)>>,
-    /// The answer was given; the next frame closes the window.
-    closing: bool,
-    /// The surface built at least one frame. A picker whose dialog could not open is
-    /// dropped without ever drawing, and must not answer as if the user had closed it.
-    started: bool,
+    runtime: std::rc::Rc<view::Runtime>,
 }
 
 impl Picker {
     pub fn new(options: PickerOptions, on_done: impl FnOnce(PickerOutcome) + 'static) -> Self {
         Self {
-            state: PickerState::new(options),
-            on_done: Some(Box::new(on_done)),
-            closing: false,
-            started: false,
+            runtime: view::Runtime::new(PickerState::new(options), Box::new(on_done)),
         }
     }
 
@@ -3733,71 +3821,19 @@ impl Picker {
     pub fn shortcuts() -> Vec<(KeyChord, ShortcutId)> {
         PickerState::shortcuts()
     }
+}
 
-    fn answer(&mut self, outcome: PickerOutcome) {
-        if let Some(on_done) = self.on_done.take() {
-            on_done(outcome);
-        }
-        self.closing = true;
+impl PartialEq for Picker {
+    fn eq(&self, other: &Self) -> bool {
+        std::rc::Rc::ptr_eq(&self.runtime, &other.runtime)
     }
 }
 
-impl Drop for Picker {
-    /// A dialog the host retires without an answer — its parent closed, the process is
-    /// tearing down — still answers once. The callback has seen exactly the same contract
-    /// as the native provider's, whose entry the host flushes when the parent goes.
-    fn drop(&mut self) {
-        if !self.started {
-            return;
-        }
-        if let Some(on_done) = self.on_done.take() {
-            on_done(PickerOutcome::Cancelled);
-        }
-    }
-}
+impl ui_core::view::ComponentDefinition for Picker {}
 
-impl App for Picker {
-    fn view(&mut self, cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn Element> {
-        self.started = true;
-        if self.closing {
-            // The answer is delivered; the window goes as soon as this frame is done.
-            cx.close_window();
-        }
-        let (width, height) = (cx.width() as f32, cx.height() as f32);
-        let tree = self.state.view(cx, width, height);
-        // A field's Enter may have accepted while the tree was built; the answer goes out
-        // after the frame that shows the result.
-        if let Some(outcome) = self.state.take_outcome() {
-            self.answer(outcome);
-        }
-        tree
-    }
-
-    fn changed(&mut self, id: Id, change: Change) -> bool {
-        let outcome = self.state.changed(id, change);
-        let dirty = std::mem::take(&mut self.state.dirty);
-        if let Some(outcome) = outcome {
-            self.answer(outcome);
-            return true;
-        }
-        dirty
-    }
-
-    fn shortcut(&mut self, id: ShortcutId, held: Modifiers) -> bool {
-        let outcome = self.state.shortcut(id, held);
-        let dirty = std::mem::take(&mut self.state.dirty);
-        if let Some(outcome) = outcome {
-            self.answer(outcome);
-            return true;
-        }
-        dirty
-    }
-
-    /// The rows' context menus are the engine's, so the pack that draws the dialog names
-    /// their material; the appearance is the one the caller scoped `env` with.
-    fn menu_style(&self) -> Option<ui_platform::menu::MenuStyle> {
-        let appearance = StyleScope::of(&self.state.env).appearance;
-        Some((self.state.menu_style_of)(appearance))
+impl ui_core::view::Component for Picker {
+    fn view(&self, cx: &mut ui_core::cx::Cx<'_>) -> impl Into<ui_core::view::View> {
+        view::build(&self.runtime, cx)
     }
 }
 
@@ -3820,10 +3856,11 @@ fn base_name_len(name: &str) -> usize {
     }
 }
 
-/// Sort paths the way the dialog lists them: case-insensitively by the whole path, so one
-/// batch reads in one order wherever it is shown.
-pub(crate) fn sort_paths(paths: &mut [PathBuf]) {
-    paths.sort_by_cached_key(|path| path.to_string_lossy().to_lowercase());
+fn encoded_drag_payload(paths: &[PathBuf]) -> Rc<DragData> {
+    Rc::new(
+        DragData::bytes(uri_list::MIME, uri_list::encode(paths))
+            .with_effects(DropEffects::ALL, DropEffect::Move),
+    )
 }
 
 #[cfg(test)]
@@ -3832,13 +3869,18 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::HashMap;
 
-    use ui_platform::listing::{ListingRequest, ListingState};
     use ui_platform::Entry;
+    use ui_platform::listing::{ListingRequest, ListingState};
+
+    pub(crate) fn pack_of(_appearance: Appearance) -> &'static Style {
+        static PACK: std::sync::OnceLock<Style> = std::sync::OnceLock::new();
+        PACK.get_or_init(ui_style::legacy_pack)
+    }
 
     struct Answers(RefCell<HashMap<ListingRequest, ListingState>>);
 
     impl ListingSource for Answers {
-        fn get(&self, request: &ListingRequest) -> ListingState {
+        fn read_untracked(&self, request: &ListingRequest) -> ListingState {
             match self.0.borrow().get(request) {
                 Some(state) => state.clone(),
                 None => ListingState::Loading,
@@ -3878,23 +3920,23 @@ mod tests {
         }
     }
 
-    fn state_at(root: &str) -> PickerState {
-        let answers = Answers(RefCell::new(HashMap::from([
-            (
-                ListingRequest::new(root),
-                ListingState::Ready(Arc::new(vec![entry(&format!("{root}/one"))])),
-            ),
-        ])));
+    pub(super) fn state_with(root: &str, names: &[&str]) -> PickerState {
+        let entries = names
+            .iter()
+            .map(|name| entry(&format!("{root}/{name}")))
+            .collect();
+        let answers = Answers(RefCell::new(HashMap::from([(
+            ListingRequest::new(root),
+            ListingState::Ready(Arc::new(entries)),
+        )])));
         PickerState::new(
-            PickerOptions::new(
-                answers,
-                root,
-                ui_widgets_md3::pack_of,
-                ui_widgets_md3::menu_style_of,
-                ui_core::Env::root(),
-            )
-            .searches(Matches(std::sync::Mutex::new(SearchState::Idle))),
+            PickerOptions::new(answers, root, pack_of, ui_core::Env::root())
+                .searches(Matches(std::sync::Mutex::new(SearchState::Idle))),
         )
+    }
+
+    fn state_at(root: &str) -> PickerState {
+        state_with(root, &["one"])
     }
 
     fn searching_state() -> PickerState {
@@ -3907,6 +3949,37 @@ mod tests {
         assert_eq!(state.model.rows().len(), 1);
         assert_eq!(state.model.rows()[0].name, "hit");
         state
+    }
+
+    #[test]
+    fn selected_rows_share_one_drag_payload_until_the_selection_changes() {
+        let mut state = state_with("/root", &["one", "two", "three"]);
+        state.model.poll();
+        state.model.select_all();
+
+        let first = state.row_drag_payload(0);
+        let second = state.row_drag_payload(1);
+        assert!(
+            Rc::ptr_eq(&first, &second),
+            "every selected row carries the one encoded selection"
+        );
+        assert!(
+            Rc::ptr_eq(&first, &state.row_drag_payload(0)),
+            "a later frame reuses the payload instead of encoding it again"
+        );
+
+        state.model.clear_selection();
+        let cleared = state.row_drag_payload(0);
+        assert!(
+            !Rc::ptr_eq(&first, &cleared),
+            "clearing the selection invalidates the payload"
+        );
+        let last = state.row_drag_payload(2);
+        state.row_drag_payload(0);
+        assert!(
+            Rc::ptr_eq(&last, &state.row_drag_payload(2)),
+            "visiting an earlier row cannot evict a later row's payload"
+        );
     }
 
     /// A folder whose child is another folder, so a drag has somewhere to spring into.
@@ -3934,8 +4007,7 @@ mod tests {
         PickerState::new(PickerOptions::new(
             answers,
             "/root",
-            ui_widgets_md3::pack_of,
-            ui_widgets_md3::menu_style_of,
+            pack_of,
             ui_core::Env::root(),
         ))
     }
@@ -3943,7 +4015,7 @@ mod tests {
     /// Build one frame at `now`, which is what a hold's clock comes from.
     fn frame_at(state: &mut PickerState, store: &mut ui_core::AnimStore, now: f64) {
         let mut cx = ui_core::cx::Cx::new(store, 0, 900, 600, now, 1.0 / 60.0, 1.0, None);
-        let _ = state.view(&mut cx, 900.0, 600.0);
+        state.prepare(&mut cx);
     }
 
     /// Spring-loading: a drag that rests on a folder opens it after the hold, and Space
@@ -3955,14 +4027,16 @@ mod tests {
         frame_at(&mut state, &mut store, 10.0);
         let folder = state.model.rows()[0].clone();
         assert!(folder.directory, "the premise: a folder row");
-        assert!(state
-            .changed(
-                view::row_id(&folder),
-                Change::DragEntered {
-                    types: vec!["text/uri-list".to_string()],
-                },
-            )
-            .is_none());
+        assert!(
+            state
+                .changed(
+                    ids::row_id(&folder),
+                    Change::DragEntered {
+                        types: vec!["text/uri-list".to_string()],
+                    },
+                )
+                .is_none()
+        );
         frame_at(&mut state, &mut store, 10.0);
         frame_at(&mut state, &mut store, 10.9);
         assert_eq!(
@@ -3983,7 +4057,7 @@ mod tests {
         frame_at(&mut state, &mut store, 20.0);
         let folder = state.model.rows()[0].clone();
         state.changed(
-            view::row_id(&folder),
+            ids::row_id(&folder),
             Change::DragEntered {
                 types: vec!["text/uri-list".to_string()],
             },
@@ -4011,18 +4085,42 @@ mod tests {
             !state.drop_accepts(Path::new("/root/sub/child")),
             "the destination is inside the dragged folder"
         );
-        assert!(state.drop_accepts(Path::new("/")), "another folder takes it");
+        assert!(
+            state.drop_accepts(Path::new("/")),
+            "another folder takes it"
+        );
         state.model.poll();
         let folder = state.model.rows()[0].clone();
         assert_eq!(
-            state.spring_folder(view::row_id(&folder)),
+            state.spring_folder(ids::row_id(&folder)),
             Some(PathBuf::from("/root/sub")),
             "entering is navigation: the folder the sources sit in still opens"
         );
         assert_eq!(
-            state.drop_destination(view::crumb_id(Path::new("/"))),
+            state.drop_destination(ids::crumb_id(Path::new("/"))),
             Some(PathBuf::from("/")),
             "a breadcrumb names the folder it stands for"
+        );
+    }
+
+    /// A secondary press is the row's menu: it marks the row it hit before the menu opens,
+    /// so every command the menu offers acts on what the user now sees selected.
+    #[test]
+    fn a_secondary_press_opens_the_menu_on_the_row_it_hit() {
+        let mut store = ui_core::AnimStore::new();
+        let mut state = state_at("/root");
+        frame_at(&mut state, &mut store, 10.0);
+        let row = state.model.rows()[0].clone();
+        let at = Point::new(12.0, 8.0);
+        state.changed(ids::row_id(&row), Change::MenuRequested(at));
+        assert_eq!(
+            state.context_menu,
+            Some((at, MenuTarget::Row(0))),
+            "the press opened the row's menu at the pointer"
+        );
+        assert!(
+            state.model.is_selected(0),
+            "the press marks the row its commands will act on"
         );
     }
 
@@ -4058,12 +4156,12 @@ mod tests {
         let mut state = state_at("/root");
         state.model.poll();
         state.model.select_first();
-        let at = ui_core::geom::Point::new(12.0, 34.0);
+        let at = ui_core::foundation::geom::Point::new(12.0, 34.0);
         state.menu_point = at;
         state.show_shell_menu();
 
         let mut cx = ui_core::cx::Cx::new(&mut store, 0, 900, 600, 10.0, 1.0 / 60.0, 1.0, None);
-        let _ = state.view(&mut cx, 900.0, 600.0);
+        state.prepare(&mut cx);
         let request = cx
             .take_shell_menu_request()
             .expect("the build hands the popup to the host");
@@ -4072,7 +4170,7 @@ mod tests {
 
         // The host runs the popup after this frame; the build that follows is where a verb
         // it ran shows, so the listing is read again rather than kept stale.
-        let _ = state.view(&mut cx, 900.0, 600.0);
+        state.prepare(&mut cx);
         assert!(
             cx.take_shell_menu_request().is_none(),
             "one command asks for one popup"
@@ -4080,261 +4178,6 @@ mod tests {
         assert!(
             state.model.selection_paths().is_empty(),
             "the rows may have moved under the selection, so it is dropped"
-        );
-    }
-
-    /// A platform menu whose answer the test decides.
-    struct FakeShell {
-        answer: std::sync::Mutex<Option<ui_platform::ShellMenuRead>>,
-        reads: std::sync::Mutex<Vec<Vec<PathBuf>>>,
-        invoked: std::sync::Mutex<Vec<u32>>,
-        invocations: std::sync::atomic::AtomicU64,
-    }
-
-    impl FakeShell {
-        /// A host that also left `omitted` rows out of the merge.
-        fn answering_partial(rows: Vec<ui_platform::ShellMenuRow>, omitted: usize) -> Arc<Self> {
-            Arc::new(Self {
-                answer: std::sync::Mutex::new(Some(ui_platform::ShellMenuRead { rows, omitted })),
-                reads: std::sync::Mutex::new(Vec::new()),
-                invoked: std::sync::Mutex::new(Vec::new()),
-                invocations: std::sync::atomic::AtomicU64::new(0),
-            })
-        }
-
-        /// A read that has not answered yet; one no test lands never answers at all.
-        fn pending() -> Arc<Self> {
-            Arc::new(Self {
-                answer: std::sync::Mutex::new(None),
-                reads: std::sync::Mutex::new(Vec::new()),
-                invoked: std::sync::Mutex::new(Vec::new()),
-                invocations: std::sync::atomic::AtomicU64::new(0),
-            })
-        }
-
-        /// Land the answer now, as a read that finished after the menu had opened.
-        fn answer_with(&self, rows: Vec<ui_platform::ShellMenuRow>, omitted: usize) {
-            *self.answer.lock().expect("the answer") =
-                Some(ui_platform::ShellMenuRead { rows, omitted });
-        }
-    }
-
-    impl ui_platform::ShellMenuHost for FakeShell {
-        fn available(&self, paths: &[PathBuf]) -> bool {
-            !paths.is_empty()
-        }
-
-        fn read(&self, paths: Vec<PathBuf>) -> u64 {
-            self.reads.lock().expect("the reads").push(paths);
-            1
-        }
-
-        fn take_rows(&self, _ticket: u64) -> Option<ui_platform::ShellMenuRead> {
-            self.answer.lock().expect("the answer").take()
-        }
-
-        fn invoke(&self, _paths: Vec<PathBuf>, token: u32) {
-            self.invoked.lock().expect("the invokes").push(token);
-            self.invocations
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
-        }
-
-        fn invocations(&self) -> u64 {
-            self.invocations.load(std::sync::atomic::Ordering::Acquire)
-        }
-
-        fn show_native(&self, _paths: &[PathBuf], _at: (f32, f32)) -> bool {
-            false
-        }
-    }
-
-    fn shell_row(
-        label: &str,
-        token: u32,
-        submenu: Option<Vec<ui_platform::ShellMenuRow>>,
-    ) -> ui_platform::ShellMenuRow {
-        ui_platform::ShellMenuRow {
-            label: label.to_string(),
-            token,
-            enabled: true,
-            checked: false,
-            separator: false,
-            submenu,
-        }
-    }
-
-    /// The shell's rows join the row menu, and a merged row runs the command it names.
-    #[test]
-    fn the_shells_rows_join_the_menu_and_run_by_token() {
-        let mut store = ui_core::AnimStore::new();
-        let mut state = state_at("/root");
-        state.model.poll();
-        state.model.select_first();
-        let host = FakeShell::answering_partial(
-            vec![
-                shell_row(
-                    "Send to",
-                    0,
-                    Some(vec![shell_row("Compressed folder", 3, None)]),
-                ),
-                shell_row("Pin to Quick access", 4, None),
-            ],
-            1,
-        );
-        state.shell_menu = Some(host.clone());
-        let at = ui_core::geom::Point::new(12.0, 34.0);
-        state.context_menu = Some((at, MenuTarget::Row(0)));
-
-        let mut cx = ui_core::cx::Cx::new(&mut store, 0, 900, 600, 10.0, 1.0 / 60.0, 1.0, None);
-        let _ = state.view(&mut cx, 900.0, 600.0);
-        let request = cx
-            .take_menu_requests()
-            .into_iter()
-            .next()
-            .expect("the menu opens once the rows are in");
-        let shell = request
-            .items
-            .iter()
-            .find(|item| item.label == "Shell Menu")
-            .expect("the shell's rows joined the menu");
-        let ui_core::menu::MenuRow::Submenu(children) = &shell.kind else {
-            panic!("the shell's rows hang behind one row");
-        };
-        let ui_core::menu::MenuRow::Submenu(send_to) = &children[0].kind else {
-            panic!("the shell's own cascade is carried as a cascade");
-        };
-        let merged = &send_to[0];
-        assert_eq!(merged.label, "Compressed folder");
-        let note = children.last().expect("the omitted rows are accounted for");
-        assert_eq!(
-            note.label, "Some items are only in the system menu",
-            "the merge says what the native menu still holds"
-        );
-        assert!(!note.enabled, "the note is not a command");
-
-        state.changed(Id::default(), Change::MenuItem(merged.id));
-        assert_eq!(
-            *host.invoked.lock().expect("the invokes"),
-            [3],
-            "the row runs the command id the read reported"
-        );
-
-        // A finished command may have changed the folder; the next build reads it again.
-        let _ = state.view(&mut cx, 900.0, 600.0);
-        assert!(
-            state.model.selection_paths().is_empty(),
-            "the listing starts over after the command"
-        );
-    }
-
-    /// A menu with nothing readable, or one the host is too slow over, opens with the native
-    /// row.
-    #[test]
-    fn an_unreadable_shell_menu_opens_with_the_native_row() {
-        let mut store = ui_core::AnimStore::new();
-        let at = ui_core::geom::Point::new(12.0, 34.0);
-
-        // The read answered, but no row could be carried.
-        let mut state = state_at("/root");
-        state.model.poll();
-        state.model.select_first();
-        state.shell_menu = Some(FakeShell::answering_partial(Vec::new(), 2));
-        state.context_menu = Some((at, MenuTarget::Row(0)));
-        let mut cx = ui_core::cx::Cx::new(&mut store, 0, 900, 600, 10.0, 1.0 / 60.0, 1.0, None);
-        let _ = state.view(&mut cx, 900.0, 600.0);
-        let request = cx
-            .take_menu_requests()
-            .into_iter()
-            .next()
-            .expect("the menu opens anyway");
-        assert!(
-            request.items.iter().all(|item| item.label != "Shell Menu"),
-            "no rows to merge"
-        );
-        assert!(
-            request
-                .items
-                .iter()
-                .any(|item| item.id == MenuCommand::ShellMenu.id()),
-            "the native menu stays one row of ours"
-        );
-
-        // A read that never answers must not hold the menu for good.
-        let mut state = state_at("/root");
-        state.model.poll();
-        state.model.select_first();
-        state.shell_menu = Some(FakeShell::pending());
-        let mut cx = ui_core::cx::Cx::new(&mut store, 0, 900, 600, 20.0, 1.0 / 60.0, 1.0, None);
-        state.context_menu = Some((at, MenuTarget::Row(0)));
-        let _ = state.view(&mut cx, 900.0, 600.0);
-        assert!(
-            cx.take_menu_requests().is_empty(),
-            "a slow read holds the menu back for a moment"
-        );
-        let mut cx = ui_core::cx::Cx::new(&mut store, 0, 900, 600, 20.3, 1.0 / 60.0, 1.0, None);
-        let _ = state.view(&mut cx, 900.0, 600.0);
-        assert!(
-            cx.take_menu_requests()
-                .into_iter()
-                .next()
-                .is_some_and(|request| request
-                    .items
-                    .iter()
-                    .any(|item| item.id == MenuCommand::ShellMenu.id())),
-            "the wait ends and the native row is what the menu offers"
-        );
-    }
-
-    /// A read that answers after the menu opened still merges, without a second press.
-    ///
-    /// The first read of a file type is the slow one, because the shell loads its extensions
-    /// for it; the ticket used to be dropped at the wait's end, so that press showed no
-    /// "Shell Menu" row and only the next one did.
-    #[test]
-    fn a_shell_read_that_answers_late_joins_the_open_menu() {
-        let mut store = ui_core::AnimStore::new();
-        let mut state = state_at("/root");
-        state.model.poll();
-        state.model.select_first();
-        let host = FakeShell::pending();
-        state.shell_menu = Some(host.clone());
-        let at = ui_core::geom::Point::new(12.0, 34.0);
-        state.context_menu = Some((at, MenuTarget::Row(0)));
-
-        let mut cx = ui_core::cx::Cx::new(&mut store, 0, 900, 600, 20.0, 1.0 / 60.0, 1.0, None);
-        let _ = state.view(&mut cx, 900.0, 600.0);
-        assert!(
-            cx.take_menu_requests().is_empty(),
-            "the read holds the menu back while it runs"
-        );
-        let mut cx = ui_core::cx::Cx::new(&mut store, 0, 900, 600, 20.3, 1.0 / 60.0, 1.0, None);
-        let _ = state.view(&mut cx, 900.0, 600.0);
-        let opened = cx
-            .take_menu_requests()
-            .into_iter()
-            .next()
-            .expect("the wait ends and the menu opens without the rows");
-        assert!(
-            opened
-                .items
-                .iter()
-                .all(|item| item.label != "Shell Menu"),
-            "nothing was read yet"
-        );
-
-        host.answer_with(vec![shell_row("Pin to Quick access", 4, None)], 0);
-        let mut cx = ui_core::cx::Cx::new(&mut store, 0, 900, 600, 20.4, 1.0 / 60.0, 1.0, None);
-        let _ = state.view(&mut cx, 900.0, 600.0);
-        let update = cx
-            .take_menu_update()
-            .expect("the late rows replace the open menu's rows");
-        assert_eq!(update.owner, view::row_id(&state.model.rows()[0]));
-        assert!(
-            update
-                .items
-                .iter()
-                .any(|item| item.label == "Shell Menu"),
-            "the merge reaches the menu the press opened"
         );
     }
 

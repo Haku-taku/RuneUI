@@ -544,7 +544,7 @@ mod tests {
             state_guid(""),
             GUID::from_u128(0x6c62_272e_07bb_0142_62b8_2175_6295_c58d)
         );
-        assert_eq!(state_guid("crabsnap.picker"), state_guid("crabsnap.picker"));
-        assert_ne!(state_guid("crabsnap.picker"), state_guid("crabsnap.other"));
+        assert_eq!(state_guid("ui.picker"), state_guid("ui.picker"));
+        assert_ne!(state_guid("ui.picker"), state_guid("ui.other"));
     }
 }

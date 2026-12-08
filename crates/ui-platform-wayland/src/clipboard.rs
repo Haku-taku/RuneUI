@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ui_core::clipboard::ClipboardContent;
-use ui_core::dnd::DropEffect;
+use ui_core::input::clipboard::{ClipboardContent, ClipboardReadError, ClipboardRequestId};
+use ui_core::input::dnd::DropEffect;
 use wayland_client::protocol::{
     wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_surface,
 };
@@ -42,7 +42,10 @@ pub(crate) enum Contents {
         data: std::sync::Arc<Vec<u8>>,
     },
     /// Copied files, served as a URI list and the desktop's cut marks.
-    Files { paths: Vec<PathBuf>, cut: bool },
+    Files {
+        paths: Vec<PathBuf>,
+        cut: bool,
+    },
 }
 
 impl Contents {
@@ -98,6 +101,12 @@ struct ReadJob {
     mime: String,
     bytes: Vec<u8>,
     deadline: Instant,
+}
+
+struct TextRead {
+    job: ReadJob,
+    surface: wl_surface::WlSurface,
+    request: ClipboardRequestId,
 }
 
 /// A pipe a peer asked us to write our clipboard text into.
@@ -268,8 +277,10 @@ impl SelectionSource {
     }
 
     /// Queue our payload for a peer's `send` request.
-    pub(crate) fn serve(&mut self, mime: &str, fd: OwnedFd) {
-        self.payload.serve(mime, fd);
+    pub(crate) fn serve(&mut self, source: &wl_data_source::WlDataSource, mime: &str, fd: OwnedFd) {
+        if self.source.as_ref() == Some(source) {
+            self.payload.serve(mime, fd);
+        }
     }
 
     /// Move pending writes along. Safe to call every frame; it never blocks.
@@ -286,7 +297,10 @@ impl SelectionSource {
     }
 
     /// Someone else took the selection: stop serving and let the source go.
-    pub(crate) fn cancelled(&mut self) {
+    pub(crate) fn cancelled(&mut self, source: &wl_data_source::WlDataSource) {
+        if self.source.as_ref() != Some(source) {
+            return;
+        }
         self.payload.clear();
         if let Some(source) = self.source.take() {
             source.destroy();
@@ -325,6 +339,7 @@ pub(crate) struct Clipboard {
     /// Serial of the latest input event; `set_selection` is ignored without a fresh one.
     serial: u32,
     read: Option<ReadJob>,
+    text_reads: Vec<TextRead>,
     /// Paths read before the KDE cut mark that follows them.
     pending_paths: Option<Vec<PathBuf>>,
     /// The effect a marker already read states, waiting for the paths or a second marker.
@@ -351,6 +366,7 @@ impl Clipboard {
             source: SelectionSource::new(),
             serial: 0,
             read: None,
+            text_reads: Vec::new(),
             pending_paths: None,
             pending_effect: None,
             paste_for: None,
@@ -377,6 +393,11 @@ impl Clipboard {
         if let Some(read) = &self.read {
             out.push((read.fd.as_fd(), false));
         }
+        out.extend(
+            self.text_reads
+                .iter()
+                .map(|read| (read.job.fd.as_fd(), false)),
+        );
         out.extend(self.source.fds());
         out
     }
@@ -387,10 +408,14 @@ impl Clipboard {
             .read
             .as_ref()
             .map(|r| r.deadline.saturating_duration_since(Instant::now()));
-        match (read, self.source.timeout()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        read.into_iter()
+            .chain(self.source.timeout())
+            .chain(
+                self.text_reads
+                    .iter()
+                    .map(|read| read.job.deadline.saturating_duration_since(Instant::now())),
+            )
+            .min()
     }
 
     /// The serial a `set_selection` needs: the latest input event this window saw.
@@ -435,6 +460,80 @@ impl Clipboard {
             let _ = conn.flush();
         }
         started
+    }
+
+    pub(crate) fn read_text(
+        &mut self,
+        conn: &Connection,
+        surface: &wl_surface::WlSurface,
+        request: ClipboardRequestId,
+    ) -> Result<bool, ClipboardReadError> {
+        let offer = self.offer.as_ref().ok_or(ClipboardReadError::Unavailable)?;
+        let Some(mime) = MIMES.iter().find_map(|mime| {
+            self.mimes
+                .iter()
+                .find(|offered| offered.eq_ignore_ascii_case(mime))
+                .cloned()
+        }) else {
+            return Ok(false);
+        };
+        let (read_fd, write_fd) = rustix::pipe::pipe_with(
+            rustix::pipe::PipeFlags::NONBLOCK | rustix::pipe::PipeFlags::CLOEXEC,
+        )
+        .map_err(|error| ClipboardReadError::Transfer(error.to_string()))?;
+        offer.receive(mime.clone(), write_fd.as_fd());
+        drop(write_fd);
+        conn.flush()
+            .map_err(|error| ClipboardReadError::Transfer(error.to_string()))?;
+        self.text_reads.push(TextRead {
+            job: ReadJob {
+                fd: File::from(read_fd),
+                mime,
+                bytes: Vec::new(),
+                deadline: Instant::now() + READ_TIMEOUT,
+            },
+            surface: surface.clone(),
+            request,
+        });
+        Ok(true)
+    }
+
+    pub(crate) fn service_text(&mut self) -> Vec<(wl_surface::WlSurface, ui_core::Event)> {
+        let mut completed = Vec::new();
+        self.text_reads.retain_mut(|read| {
+            let mut buffer = [0u8; 8192];
+            let result = loop {
+                match read.job.fd.read(&mut buffer) {
+                    Ok(0) => {
+                        break Some(
+                            String::from_utf8(std::mem::take(&mut read.job.bytes))
+                                .map(Some)
+                                .map_err(|error| ClipboardReadError::Transfer(error.to_string())),
+                        );
+                    }
+                    Ok(count) => read.job.bytes.extend_from_slice(&buffer[..count]),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break None,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => break Some(Err(ClipboardReadError::Transfer(error.to_string()))),
+                }
+            };
+            let result = result.or_else(|| {
+                (Instant::now() >= read.job.deadline).then_some(Err(ClipboardReadError::Timeout))
+            });
+            if let Some(result) = result {
+                completed.push((
+                    read.surface.clone(),
+                    ui_core::Event::ClipboardRead {
+                        request: read.request,
+                        result,
+                    },
+                ));
+                false
+            } else {
+                true
+            }
+        });
+        completed
     }
 
     /// Open one pipe for `mime` on the current offer.
@@ -681,13 +780,18 @@ impl Clipboard {
     }
 
     /// Queue a peer's request for our selection's bytes.
-    pub(crate) fn serve_source(&mut self, mime: &str, fd: OwnedFd) {
-        self.source.serve(mime, fd);
+    pub(crate) fn serve_source(
+        &mut self,
+        source: &wl_data_source::WlDataSource,
+        mime: &str,
+        fd: OwnedFd,
+    ) {
+        self.source.serve(source, mime, fd);
     }
 
     /// The compositor took the selection away from us.
-    pub(crate) fn cancel_source(&mut self) {
-        self.source.cancelled();
+    pub(crate) fn cancel_source(&mut self, source: &wl_data_source::WlDataSource) {
+        self.source.cancelled(source);
     }
 }
 

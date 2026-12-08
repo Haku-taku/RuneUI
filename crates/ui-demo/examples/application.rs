@@ -3,39 +3,42 @@
 //!
 //! The counter's count is a reactive leaf, so pressing the button rebuilds only that
 //! leaf; the buttons and the page are not re-declared. The theme button writes the
-//! signal a `Provider::Theme` node carries, so the style pass re-resolves and repaints
+//! signal a `Provider::theme` node carries, so the style pass re-resolves and repaints
 //! without running a scope.
 
 use ui_host::{
-    Application, Component, Cx, LaunchCx, Options, Provider, Signal, ThemePreference, View,
-    ViewBuilder, launch,
+    Component, Cx, Interactive, NodeElement, Options, ParentElement, Provider, Signal, StyleEnv,
+    Styled, ThemePreference, View, WindowCx, launch,
 };
 
 const EN: &str = include_str!("../locales/en-US/application.ftl");
 const ZH: &str = include_str!("../locales/zh-CN/application.ftl");
 
-const SHEET: &str = r#"
+const SHEET_SRC: &str = r#"
 @button {
     background-color: #2563eb;
     padding: 10px 18px;
     border-radius: 10px;
     cursor: pointer;
-    transition: backgroud-color 1s;
+    transition: background-color 3000ms linear;
 }
 @button:hover {
     background-color: #1d4ed8;
 }
-@button:pressed {
+@button:active {
     background-color: #66ccff;
 }
 .page {
     background-color: #ffffff;
+    transition: background-color 3000ms linear, color 400ms linear;
 }
 .title {
     color: #111827;
+    transition: color 400ms linear;
 }
 .count {
     color: #374151;
+    transition: color 400ms linear;
 }
 @media (prefers-color-scheme: dark) {
     .page {
@@ -52,46 +55,25 @@ const SHEET: &str = r#"
     }
 }
 "#;
-
 fn main() {
+    let sheet = StyleEnv::parse(SHEET_SRC).expect("the demo sheet is in the subset");
     let options = Options::new("The application API")
         .size(640.0, 420.0)
         .min_size(480.0, 360.0)
         .fonts(["Segoe UI", "Noto Sans CJK SC"])
         .locales("en-US", &[("en-US", EN), ("zh-CN", ZH)])
-        .stylesheet(SHEET);
-    if let Err(error) = launch(options, |cx| CounterApp::new(cx)) {
+        .stylesheet(sheet);
+    if let Err(error) = launch(options, |window: &mut WindowCx<'_>| {
+        let count = window.signal(0_i64);
+        let theme = window.signal(window.theme());
+        View::provide(Provider::theme(theme.clone()), Counter { count, theme })
+    }) {
         eprintln!("application: {error}");
         std::process::exit(1);
     }
 }
 
-struct CounterApp {
-    count: Signal<i64>,
-    theme: Signal<ThemePreference>,
-}
-
-impl CounterApp {
-    fn new(cx: &mut LaunchCx) -> Self {
-        Self {
-            count: cx.signal(0_i64),
-            theme: cx.signal(cx.theme()),
-        }
-    }
-}
-
-impl Application for CounterApp {
-    fn view(&self, _cx: &mut Cx<'_>) -> impl Into<View> {
-        // The provider is the root's child: the page resolves colors against the theme
-        // signal, and a write repaints without running this view again.
-        View::provide(Provider::Theme(self.theme.clone())).child(Counter {
-            count: self.count.clone(),
-            theme: self.theme.clone(),
-        })
-    }
-}
-
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Component, PartialEq)]
 struct Counter {
     count: Signal<i64>,
     theme: Signal<ThemePreference>,

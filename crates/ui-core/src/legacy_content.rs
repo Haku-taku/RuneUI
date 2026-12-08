@@ -6,29 +6,30 @@
 use std::any::Any;
 
 use crate::content::{
-    Content, MeasureCtx, Measured, PaintCtx, PlaceCtx, WrapWidth, measure_block, place_text_holders,
-    push_math, push_text, resolve_wrap_width, text_hit_behavior, text_size_class,
+    ContentChanges, MeasureCtx, Measured, PaintCtx, PlaceCtx, RuntimeContent as Content, WrapWidth,
+    measure_block, place_text_holders, push_math, push_text, resolve_wrap_width, text_hit_behavior,
+    text_size_class,
 };
-use crate::geom::{Rect, Size};
-use crate::hit::HitBehavior;
-use crate::id::NodeId;
+use crate::foundation::geom::{Rect, Size};
+use crate::foundation::id::NodeId;
+use crate::input::hit::HitBehavior;
+use crate::input::sense::Sense;
 use crate::layout::SizeClass;
-use crate::math::Formula;
-use crate::sense::Sense;
+use crate::text::formula::Formula;
 use crate::tree::NodeData;
 
 impl Content for NodeData {
-    fn diff(&mut self, new: Box<dyn Content>) -> bool {
+    fn update(&mut self, new: Box<dyn Content>) -> ContentChanges {
         let Ok(new) = new.into_any().downcast::<NodeData>() else {
-            return true;
+            return ContentChanges::all();
         };
         // Equality ignores the lines a previous measure stored, so a real declaration
         // change drops them; the engine measures again and stores fresh ones.
         if *self == *new {
-            return false;
+            return ContentChanges::empty();
         }
         *self = *new;
-        true
+        ContentChanges::all()
     }
 
     fn measure(&mut self, ctx: &mut MeasureCtx<'_>) -> Measured {
@@ -129,7 +130,7 @@ impl Content for NodeData {
         self
     }
 
-    fn as_any_mut(&mut self) -> &mut dyn Any {
+    fn state(&self) -> &dyn Any {
         self
     }
 }
@@ -137,7 +138,7 @@ impl Content for NodeData {
 fn measure_math(formula: &Formula, ctx: &MeasureCtx<'_>) -> Measured {
     // A formula cannot reflow: its width is what it is, so min and max coincide and a
     // narrow parent does not ask it to wrap.
-    let pad = ctx.box_model.padding;
+    let pad = ctx.box_model.padding.resolve_width_or_zero(ctx.available.w);
     let content = Size::new(
         formula.width + pad.left + pad.right,
         formula.height() + pad.top + pad.bottom,

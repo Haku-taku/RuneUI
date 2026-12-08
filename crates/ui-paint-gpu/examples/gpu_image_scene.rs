@@ -7,8 +7,10 @@
 
 use std::sync::Arc;
 
-use ui_core::draw::{CanvasId, DrawList, ImageEntry, ImagePrim, ImageSource, RectPrim, Sampling};
-use ui_core::geom::{Color, Corners, Rect};
+use ui_core::foundation::geom::{Color, Corners, Rect};
+use ui_core::render::draw::{
+    CanvasId, DrawList, ImageEntry, ImagePrim, ImageSource, RectPrim, Sampling,
+};
 use ui_core::{Damage, NodeId};
 use ui_gpu_egl::{EglContext, output_render_node};
 use ui_paint::{CpuRenderer, Pixels};
@@ -79,8 +81,8 @@ fn add_image(
         width: TEX,
         height: TEX,
         source: ImageSource::Pixels(Arc::clone(data)),
-        colour: ui_core::colour::ContentColour::SDR,
-        sampling: ui_core::draw::Sampling::Smooth,
+        colour: ui_core::foundation::colour::ContentColour::SDR,
+        sampling: ui_core::render::draw::Sampling::Smooth,
     });
     list.push_image_prim(
         NodeId::from_raw(2, 0),
@@ -239,7 +241,7 @@ fn canvas_scene(sampling: Sampling, rect: Rect, id: u64) -> DrawList {
         width: 2,
         height: 2,
         source: ImageSource::Canvas(CANVAS_ID),
-        colour: ui_core::colour::ContentColour::SDR,
+        colour: ui_core::foundation::colour::ContentColour::SDR,
         sampling,
     });
     scene.push_image_prim(
@@ -451,8 +453,8 @@ fn main() {
         width: 2,
         height: 1,
         source: ImageSource::Pixels(Arc::new(vec![255, 0, 0, 0, 0, 0, 255, 255])),
-        colour: ui_core::colour::ContentColour::SDR,
-        sampling: ui_core::draw::Sampling::Smooth,
+        colour: ui_core::foundation::colour::ContentColour::SDR,
+        sampling: ui_core::render::draw::Sampling::Smooth,
     });
     seam.push_image_prim(
         NodeId::from_raw(2, 0),
@@ -579,7 +581,7 @@ fn main() {
         width: 2,
         height: 2,
         source: ImageSource::Canvas(CANVAS_ID),
-        colour: ui_core::colour::ContentColour::SDR,
+        colour: ui_core::foundation::colour::ContentColour::SDR,
         sampling: Sampling::Smooth,
     });
     sampled.push_image_prim(

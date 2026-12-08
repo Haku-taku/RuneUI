@@ -87,7 +87,7 @@ impl Style {
     pub fn colour(
         &self,
         role: ui_design::CommonColor,
-    ) -> ui_design::Resolution<ui_design::Resolved<ui_core::geom::Color>> {
+    ) -> ui_design::Resolution<ui_design::Resolved<ui_core::foundation::geom::Color>> {
         match &self.common {
             Some(plane) => plane.colour(role),
             None => ui_design::Resolution::Absent(ui_design::Reason::NotAConcept),
@@ -109,8 +109,8 @@ impl Style {
     pub fn colour_or(
         &self,
         role: ui_design::CommonColor,
-        fallback: ui_core::geom::Color,
-    ) -> ui_core::geom::Color {
+        fallback: ui_core::foundation::geom::Color,
+    ) -> ui_core::foundation::geom::Color {
         self.colour(role)
             .value()
             .map(|r| r.value)
@@ -134,8 +134,8 @@ impl Style {
     pub fn opaque_or(
         &self,
         role: ui_design::CommonColor,
-        fallback: ui_core::geom::Color,
-    ) -> ui_core::geom::Color {
+        fallback: ui_core::foundation::geom::Color,
+    ) -> ui_core::foundation::geom::Color {
         let base = self.colour_or(ui_design::CommonColor::Surface, fallback);
         self.colour_or(role, base).over(base)
     }
@@ -165,12 +165,12 @@ impl Style {
     ///
     /// Returning `None` — never `TRANSPARENT` — makes a forgotten token a visible bug, not a
     /// silently blank pixel. Widgets that must draw something pick their own honest fallback.
-    pub fn ink(&self, id: &'static str) -> Option<ui_core::geom::Color> {
+    pub fn ink(&self, id: &'static str) -> Option<ui_core::foundation::geom::Color> {
         if let Some(c) = self.roles.get(crate::roles::RoleName(id)) {
             return Some(c);
         }
         let argb = self.palette.as_ref()?.0.native_colour(id).value()?.argb();
-        Some(ui_core::geom::Color::from_rgba8(
+        Some(ui_core::foundation::geom::Color::from_rgba8(
             (argb >> 16) as u8,
             (argb >> 8) as u8,
             argb as u8,
@@ -215,7 +215,7 @@ impl StyleBuilder {
     }
 
     /// A colour the pack computed itself, e.g. a component-composed wash.
-    pub fn role(mut self, role: &'static str, colour: ui_core::geom::Color) -> Self {
+    pub fn role(mut self, role: &'static str, colour: ui_core::foundation::geom::Color) -> Self {
         self.roles.set(RoleName(role), colour);
         self
     }
@@ -254,7 +254,7 @@ impl StyleBuilder {
             radius,
             corner: scale.curvature.corner_shape(),
             border: 1.0,
-            padding: ui_core::geom::Insets {
+            padding: ui_core::foundation::geom::Insets {
                 left: 8.0,
                 right: 8.0,
                 top: 4.0,
@@ -382,8 +382,8 @@ impl ui_design::Palette for BlendedPalette {
     }
 }
 
-fn colour_of_argb(argb: u32) -> ui_core::geom::Color {
-    ui_core::geom::Color::from_rgba8(
+fn colour_of_argb(argb: u32) -> ui_core::foundation::geom::Color {
+    ui_core::foundation::geom::Color::from_rgba8(
         (argb >> 16) as u8,
         (argb >> 8) as u8,
         argb as u8,
@@ -391,7 +391,7 @@ fn colour_of_argb(argb: u32) -> ui_core::geom::Color {
     )
 }
 
-fn rgba_of_colour(c: ui_core::geom::Color) -> ui_design::Rgba {
+fn rgba_of_colour(c: ui_core::foundation::geom::Color) -> ui_design::Rgba {
     let q = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u32;
     ui_design::Rgba((q(c.a) << 24) | (q(c.r) << 16) | (q(c.g) << 8) | q(c.b))
 }
@@ -476,7 +476,7 @@ impl Style {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ui_core::geom::Color;
+    use ui_core::foundation::geom::Color;
     use ui_design::{Rgba, StyleSystem};
 
     fn pack_with(roles: &[(&'static str, Color)], palette: Option<PaletteHandle>) -> Style {

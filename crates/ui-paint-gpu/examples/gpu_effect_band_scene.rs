@@ -3,9 +3,9 @@
 //! Run: `cargo run -p ui-paint-gpu --example gpu_effect_band_scene`
 
 use ui_core::NodeId;
-use ui_core::damage::Damage;
-use ui_core::draw::{DrawList, RectPrim};
-use ui_core::geom::{Color, Corners, Rect};
+use ui_core::foundation::geom::{Color, Corners, Rect};
+use ui_core::render::damage::Damage;
+use ui_core::render::draw::{DrawList, RectPrim};
 
 use ui_gpu_egl::{EglContext, output_render_node};
 use ui_paint_gpu::{GlDevice, GpuRenderer, OffscreenFbo};
@@ -14,25 +14,25 @@ const W: u32 = 200;
 const H: u32 = 80;
 
 const LEFT: Rect = Rect {
-    origin: ui_core::geom::Point { x: 30.0, y: 20.0 },
-    size: ui_core::geom::Size { w: 20.0, h: 20.0 },
+    origin: ui_core::foundation::geom::Point { x: 30.0, y: 20.0 },
+    size: ui_core::foundation::geom::Size { w: 20.0, h: 20.0 },
 };
 const RIGHT: Rect = Rect {
-    origin: ui_core::geom::Point { x: 140.0, y: 20.0 },
-    size: ui_core::geom::Size { w: 20.0, h: 20.0 },
+    origin: ui_core::foundation::geom::Point { x: 140.0, y: 20.0 },
+    size: ui_core::foundation::geom::Size { w: 20.0, h: 20.0 },
 };
 const MOVER_A: Rect = Rect {
-    origin: ui_core::geom::Point { x: 10.0, y: 60.0 },
-    size: ui_core::geom::Size { w: 10.0, h: 10.0 },
+    origin: ui_core::foundation::geom::Point { x: 10.0, y: 60.0 },
+    size: ui_core::foundation::geom::Size { w: 10.0, h: 10.0 },
 };
 const MOVER_B: Rect = Rect {
-    origin: ui_core::geom::Point { x: 10.0, y: 66.0 },
-    size: ui_core::geom::Size { w: 10.0, h: 10.0 },
+    origin: ui_core::foundation::geom::Point { x: 10.0, y: 66.0 },
+    size: ui_core::foundation::geom::Size { w: 10.0, h: 10.0 },
 };
 /// The blurred square moved two pixels, which a two-sigma blur spreads past its old box.
 const LEFT_MOVED: Rect = Rect {
-    origin: ui_core::geom::Point { x: 32.0, y: 22.0 },
-    size: ui_core::geom::Size { w: 20.0, h: 20.0 },
+    origin: ui_core::foundation::geom::Point { x: 32.0, y: 22.0 },
+    size: ui_core::foundation::geom::Size { w: 20.0, h: 20.0 },
 };
 
 /// The layer box the painter would give this subtree: both squares grown by the blur's reach.

@@ -3,8 +3,8 @@
 //! Grammar is the freedesktop Shortcuts spec: `CTRL`/`ALT`/`SHIFT`/`NUM`/`LOGO` joined by `+`,
 //! then a keysym name from `xkbcommon-keysyms.h` minus the `XKB_KEY_` prefix.
 
-use ui_core::event::{Key, Modifiers};
-use ui_core::shortcut::KeyChord;
+use ui_core::input::event::{Key, Modifiers};
+use ui_core::input::shortcut::KeyChord;
 
 /// Modifier token for the control key.
 const CTRL: &str = "CTRL";

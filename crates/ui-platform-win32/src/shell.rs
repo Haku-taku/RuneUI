@@ -449,7 +449,7 @@ fn overlay_lists(requested: u32) -> Vec<IImageList> {
 /// The pixels of an icon, reading both the colour bitmap and the mask beneath it.
 ///
 /// SAFETY: `icon` must be a live `HICON` for the duration of the call.
-unsafe fn icon_picture(icon: HICON) -> Option<ThumbnailPicture> {
+pub(crate) unsafe fn icon_picture(icon: HICON) -> Option<ThumbnailPicture> {
     let mut info = ICONINFO::default();
     // SAFETY: the icon is live and `info` is writable for the whole call.
     unsafe { GetIconInfo(icon, &mut info) }.ok()?;

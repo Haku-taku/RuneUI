@@ -24,14 +24,14 @@ fn windows_main() -> Result<(), String> {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use ui_core::event::{Key, Modifiers};
-    use ui_core::shortcut::{KeyChord, ShortcutId};
+    use ui_core::input::event::{Key, Modifiers};
+    use ui_core::input::shortcut::{KeyChord, ShortcutId};
     use ui_core::{Id, NodeKind};
-    use ui_platform::app::{App, AppCtx, AppOptions, Root, WindowCtx};
     use ui_platform::Container;
+    use ui_platform::app::{App, AppCtx, AppOptions, Root, WindowCtx};
     use ui_platform_win32::Win32Backend;
 
-    const PIPE: &str = "crabsnap-host-services-probe";
+    const PIPE: &str = "ui-host-services-probe";
     const HOTKEY: ShortcutId = ShortcutId("probe.hotkey");
 
     /// A process with no window: it exists for its channel and its global hotkey. The
@@ -54,7 +54,10 @@ fn windows_main() -> Result<(), String> {
         fn view(&mut self, _window: &mut WindowCtx, _cx: &mut ui_core::cx::Cx<'_>) -> Root {
             // A daemon opens no surface, so this root is never drawn; it exists because
             // every app must be able to draw one.
-            Root::Element(Box::new(Container::new(Id::str("daemon"), NodeKind::Column)))
+            Root::Element(Box::new(Container::new(
+                Id::str("daemon"),
+                NodeKind::Column,
+            )))
         }
 
         fn message(

@@ -1,28 +1,28 @@
 //! Elevation: a soft shadow is drawn under its shape, not through it, and an inset one stays
 //! inside its surface.
 //!
-//! Run: `WAYLAND_DISPLAY=wayland-2 cargo run -p ui-paint-gpu --example gpu_shadow_scene`
+//! Run: `cargo run --release -p ui-paint-gpu --example gpu_shadow_scene --features egl-probes`
 
 use ui_core::NodeId;
-use ui_core::draw::{DrawList, PrimKind, RectPrim, ShadowBound, ShadowPrim, ShadowSide};
-use ui_core::geom::{Color, Corners, Rect};
+use ui_core::foundation::geom::{Color, Corners, Rect};
+use ui_core::render::draw::{DrawList, PrimKind, RectPrim, ShadowBound, ShadowPrim, ShadowSide};
 use ui_gpu_egl::EglContext;
 use ui_paint_gpu::{GlDevice, GpuRenderer, OffscreenFbo};
 
-const W: u32 = 300;
+const W: u32 = 640;
 const H: u32 = 320;
 const ROUND: Rect = Rect {
-    origin: ui_core::geom::Point { x: 80.0, y: 60.0 },
-    size: ui_core::geom::Size { w: 140.0, h: 100.0 },
+    origin: ui_core::foundation::geom::Point { x: 80.0, y: 60.0 },
+    size: ui_core::foundation::geom::Size { w: 140.0, h: 100.0 },
 };
 /// A translucent surface on the left and an inset one on the right, both below `ROUND`.
 const CLEAR: Rect = Rect {
-    origin: ui_core::geom::Point { x: 20.0, y: 230.0 },
-    size: ui_core::geom::Size { w: 120.0, h: 60.0 },
+    origin: ui_core::foundation::geom::Point { x: 20.0, y: 230.0 },
+    size: ui_core::foundation::geom::Size { w: 120.0, h: 60.0 },
 };
 const INSET: Rect = Rect {
-    origin: ui_core::geom::Point { x: 160.0, y: 230.0 },
-    size: ui_core::geom::Size { w: 120.0, h: 60.0 },
+    origin: ui_core::foundation::geom::Point { x: 160.0, y: 230.0 },
+    size: ui_core::foundation::geom::Size { w: 120.0, h: 60.0 },
 };
 const BLUR: f32 = 10.0;
 const ALPHA: f32 = 0.5;
@@ -51,9 +51,14 @@ fn cast(list: &mut DrawList, rect: Rect, side: ShadowSide) {
             corners: Corners::all(RADIUS),
             colour: Color::rgba(0.0, 0.0, 0.0, ALPHA),
             blur: BLUR,
+            dx: if side == ShadowSide::Inset { 8.0 } else { 0.0 },
             dy: 0.0,
             ring: 0.0,
-            bound: Some(ShadowBound { rect, side }),
+            bound: Some(ShadowBound {
+                rect,
+                corners: Corners::all(RADIUS),
+                side,
+            }),
         },
     );
 }
@@ -66,6 +71,7 @@ fn scene() -> DrawList {
         Rect::new(0.0, 0.0, W as f32, H as f32),
         Color::WHITE,
     );
+    list.prims.rects.last_mut().expect("page background").radius = Corners::ZERO;
     // The surface itself: opaque, and must stay untinted by its own shadow.
     cast(&mut list, ROUND, ShadowSide::Outer);
     surface(&mut list, ROUND, Color::WHITE);
@@ -75,6 +81,63 @@ fn scene() -> DrawList {
     // An inset shadow is painted above its surface and cut at the surface's edge.
     surface(&mut list, INSET, Color::WHITE);
     cast(&mut list, INSET, ShadowSide::Inset);
+    let base = Color::from_rgba8(0xe6, 0xe7, 0xee, 255);
+    surface(&mut list, Rect::new(320.0, 0.0, 320.0, H as f32), base);
+    list.prims
+        .rects
+        .last_mut()
+        .expect("reference background")
+        .radius = Corners::ZERO;
+    let raised = ui_core::render::paint::ShadowList::new([
+        ui_core::tree::ShadowSpec::new(
+            Color::from_rgba8(0xb8, 0xb9, 0xbe, 255),
+            6.0,
+            6.0,
+            12.0,
+            0.0,
+            false,
+        ),
+        ui_core::tree::ShadowSpec::new(Color::WHITE, -6.0, -6.0, 12.0, 0.0, false),
+    ]);
+    let recessed = ui_core::render::paint::ShadowList::new([
+        ui_core::tree::ShadowSpec::new(
+            Color::from_rgba8(0xb8, 0xb9, 0xbe, 255),
+            2.0,
+            2.0,
+            5.0,
+            0.0,
+            true,
+        ),
+        ui_core::tree::ShadowSpec::new(Color::WHITE, -3.0, -3.0, 7.0, 0.0, true),
+    ]);
+    for (rect, shadows) in [
+        (Rect::new(350.0, 35.0, 250.0, 100.0), raised),
+        (Rect::new(350.0, 180.0, 250.0, 100.0), recessed),
+    ] {
+        let corners = Corners::all(9.0);
+        let shape = ui_core::render::draw::Shape::Box {
+            corners,
+            fill: base,
+            gradient: None,
+            border: None,
+            shadow: Some(shadows.clone()),
+            image: None,
+        };
+        let paint = ui_core::render::paint::PaintState::at(ui_core::render::paint::PaintStyle {
+            fill: base,
+            radius: corners,
+            shadows,
+            ..ui_core::render::paint::PaintStyle::BASE
+        });
+        ui_core::render::draw::push_shapes_of(
+            &mut list,
+            NodeId::from_raw(1, 2),
+            &[shape],
+            &paint,
+            rect,
+            |_, _| None,
+        );
+    }
     list
 }
 
@@ -205,6 +268,12 @@ fn main() {
         0.995,
         false,
     );
+    check(
+        "a horizontal offset darkens the inset left edge more than the right",
+        luma(278, 260) - luma(161, 260),
+        0.20,
+        false,
+    );
 
     // 8. The CPU presenter evaluates the same distance and the same CDF, so its picture must
     // match the GPU's at every probe rather than merely looking like a shadow.
@@ -227,10 +296,45 @@ fn main() {
         (161, 260),
         (159, 260),
         (220, 260),
+        (278, 260),
     ] {
         worst = worst.max((cpu_luma(x, y) - luma(x, y)).abs());
     }
     check("CPU and GPU agree at every probe", worst, 0.01, true);
+    check(
+        "opposed outer shadows lift the reference card",
+        luma(345, 80) - luma(605, 80),
+        0.04,
+        false,
+    );
+    check(
+        "opposed inset shadows recess the reference well",
+        luma(598, 230) - luma(351, 230),
+        0.04,
+        false,
+    );
+    let mut reference_difference = 0.0_f32;
+    let mut difference_at = (0, 0);
+    for y in 0..H {
+        for x in 320..W {
+            let difference = (cpu_luma(x, y) - luma(x, y)).abs();
+            if difference > reference_difference {
+                reference_difference = difference;
+                difference_at = (x, y);
+            }
+        }
+    }
+    println!(
+        "largest reference difference at {difference_at:?}: CPU {:?}, GPU {:?}",
+        cpu_target.get(difference_at.0, difference_at.1),
+        &out[((difference_at.1 * W + difference_at.0) * 4) as usize..][..4]
+    );
+    check(
+        "multi-layer reference CPU/GPU pixels agree",
+        reference_difference,
+        0.02,
+        true,
+    );
 
     println!(
         "  stats: rects {} shadows_drawn {} draw_calls {}",
@@ -239,14 +343,14 @@ fn main() {
     check(
         "every shadow primitive was drawn",
         stats.shadows_drawn as f32,
-        3.0,
+        7.0,
         false,
     );
     let kinds = list.prims.len_of(PrimKind::Shadow);
     check(
-        "three shadow primitives in the list",
+        "seven shadow primitives in the list",
         kinds as f32,
-        3.0,
+        7.0,
         false,
     );
 

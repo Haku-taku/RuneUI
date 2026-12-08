@@ -11,9 +11,11 @@ use std::mem::ManuallyDrop;
 use std::rc::Rc;
 
 use ui_core::Event;
-use ui_core::dnd::{DndEvent, DragData, DragItem, DropEffect, DropEffects, DropOutcome, Performer};
-use ui_core::geom::{Point, Rect};
-use ui_platform::view::{DragImage, NativeDrag};
+use ui_core::foundation::geom::{Point, Rect};
+use ui_core::input::dnd::{
+    DndEvent, DragData, DragItem, DropEffect, DropEffects, DropOutcome, Performer,
+};
+use ui_platform::session::{DragImage, NativeDrag};
 use windows::Win32::Foundation::{
     COLORREF, DV_E_FORMATETC, E_FAIL, E_NOTIMPL, E_OUTOFMEMORY, HGLOBAL, HWND, POINT, POINTL,
     S_FALSE, S_OK, SIZE,
@@ -505,16 +507,8 @@ fn image_bitmap(image: &DragImage) -> Option<(HBITMAP, i32, i32, (i32, i32))> {
     let (bitmap, bits) = section?;
     // SAFETY: the section is `width * height` pixels of four bytes, top down.
     let pixels = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), length) };
-    for (source, pixel) in image.bgra[..length]
-        .chunks_exact(4)
-        .zip(pixels.chunks_exact_mut(4))
-    {
-        let alpha = u32::from(source[3]);
-        pixel[0] = (u32::from(source[0]) * alpha / 255) as u8;
-        pixel[1] = (u32::from(source[1]) * alpha / 255) as u8;
-        pixel[2] = (u32::from(source[2]) * alpha / 255) as u8;
-        pixel[3] = source[3];
-    }
+    // InitializeFromBitmap performs alpha multiplication itself.
+    pixels.copy_from_slice(&image.bgra[..length]);
     Some((bitmap, width, height, image.hotspot))
 }
 

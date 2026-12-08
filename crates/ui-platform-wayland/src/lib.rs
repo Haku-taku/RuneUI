@@ -3,8 +3,8 @@
 #![cfg(unix)]
 
 pub mod backend;
-pub(crate) mod clipboard;
 pub(crate) mod chooser;
+pub(crate) mod clipboard;
 pub mod clipboard_host;
 pub mod colour;
 pub(crate) mod conn;
@@ -42,12 +42,12 @@ pub use link::WaylandLink;
 #[cfg(feature = "global-hotkeys")]
 pub use portal_hotkeys::PortalHotkeys;
 pub use session::Session;
-pub use ui_platform::session::{HostSession, SessionOptions, Tick};
 pub use shm::ShmBuffer;
 pub use theme::PortalThemeWatcher;
 pub use thumbnails::DesktopThumbnailer;
 #[cfg(feature = "gpu")]
 pub use ui_paint_gpu::partial_frames;
+pub use ui_platform::session::{HostSession, SessionOptions, Tick};
 pub use window::{HdrSurface, WaylandWindow, WindowError};
 
 /// Let an outside debugger attach to this process.

@@ -32,7 +32,7 @@ struct Blank;
 #[cfg(windows)]
 impl ui_platform::view::App for Blank {
     fn view(&mut self, cx: &mut ui_core::cx::Cx<'_>) -> Box<dyn ui_platform::Element> {
-        use ui_core::geom::{Color, Corners};
+        use ui_core::foundation::geom::{Color, Corners};
         use ui_core::{Id, NodeKind, SizeClass};
 
         Box::new(
@@ -62,7 +62,7 @@ fn windows_main() -> Result<(), String> {
     let mut ok = true;
 
     let options = SessionOptions {
-        surface: SurfaceSpec::window("crabsnap-resize", "crabsnap — resize probe", (420, 300))
+        surface: SurfaceSpec::window("ui-resize", "ui — resize probe", (420, 300))
             .with_min_size((420, 300)),
         uncapped: false,
         cpu_presenter: false,
@@ -111,7 +111,7 @@ fn windows_main() -> Result<(), String> {
 
     // The frame the drag presented was built for the new size, not stretched from the old
     // one: the readback is the size the swap chain holds.
-    let path = std::env::temp_dir().join("crabsnap-resize-probe.ppm");
+    let path = std::env::temp_dir().join("ui-resize-probe.ppm");
     session.dump_frame_ppm(&path)?;
     let presented = ppm_size(&path);
     ok &= expect(

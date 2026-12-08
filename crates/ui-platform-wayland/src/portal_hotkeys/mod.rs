@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use ui_core::shortcut::{KeyChord, ShortcutId};
+use ui_core::input::shortcut::{KeyChord, ShortcutId};
 use ui_platform::hotkeys::{GlobalHotkeyError, GlobalHotkeys};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
@@ -31,7 +31,7 @@ const REGISTRY_IFACE: &str = "org.freedesktop.host.portal.Registry";
 /// Portal version that first defines the methods we use.
 const MIN_VERSION: u32 = 1;
 /// The id portals attribute this process to; it must name the desktop entry we ship.
-const APP_ID: &str = "crabsnap";
+const APP_ID: &str = "ui";
 
 /// The shared mailbox between the D-Bus reader thread and the frame's `poll`.
 #[derive(Default)]

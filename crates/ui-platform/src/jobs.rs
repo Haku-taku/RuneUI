@@ -8,11 +8,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-/// Wakes the loop from another thread. The platform implements it; portable code only
-/// calls it.
-pub trait Waker: Send + Sync {
-    fn wake(&self);
-}
+pub use ui_core::Waker;
 
 type Task = Box<dyn FnOnce() + Send + 'static>;
 

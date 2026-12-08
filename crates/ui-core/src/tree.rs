@@ -1,13 +1,25 @@
 //! The retained tree: persistent structure, immediate declarations.
 
-use crate::collections::FastMap;
+pub mod attributes;
+pub mod element;
+pub mod inspect;
+pub(crate) mod output;
+pub mod reconcile;
+pub mod reference;
+pub mod slot;
+pub mod state;
+pub mod template;
+
+use crate::foundation::collections::FastMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::geom::{Corners, Insets, Rect, Size};
-use crate::id::{Id, NodeId};
+use crate::foundation::geom::{Corners, Insets, Rect, Size};
+use crate::foundation::id::{Id, NodeId};
 use crate::layout::{BoxModel, Constraints, SizeClass};
-pub use crate::paint::{PaintDecl, PaintProperty, PaintState, PaintStyle, PaintTransitions};
+pub use crate::render::paint::{
+    PaintDecl, PaintProperty, PaintState, PaintStyle, PaintTransitions,
+};
 
 /// What a node is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +77,7 @@ pub struct BackdropBlur {
     pub radius: u32,
     pub sigma: f32,
     /// How the blurred result is shaded; `Plain` keeps it untouched.
-    pub material: crate::draw::BackdropMaterial,
+    pub material: crate::render::draw::BackdropMaterial,
 }
 
 impl BackdropBlur {
@@ -74,12 +86,12 @@ impl BackdropBlur {
         Self {
             radius: (3.0 * sigma).ceil().max(1.0) as u32,
             sigma,
-            material: crate::draw::BackdropMaterial::PLAIN,
+            material: crate::render::draw::BackdropMaterial::PLAIN,
         }
     }
 
     /// Shade the blur with a named material instead of writing it back untouched.
-    pub fn with_material(mut self, material: crate::draw::BackdropMaterial) -> Self {
+    pub fn with_material(mut self, material: crate::render::draw::BackdropMaterial) -> Self {
         self.material = material;
         self
     }
@@ -133,15 +145,18 @@ impl ImageFit {
     }
 }
 
-/// A soft shadow: what colour it casts, how far it fades and how deep it sits.
+/// A soft shadow: what colour it casts, how far it fades and where it sits.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShadowSpec {
     /// The cast colour; its alpha is the peak alpha at the shape's edge.
-    pub colour: crate::geom::Color,
+    pub colour: crate::foundation::geom::Color,
     /// Falloff width in logical units.
     pub blur: f32,
     /// How far the cast shape grows before blurring, as CSS `box-shadow` spread.
     pub spread: f32,
+    /// Horizontal offset in logical units; positive is right, as CSS `box-shadow`'s first
+    /// length.
+    pub dx: f32,
     /// Vertical offset in logical units.
     pub dy: f32,
     /// Paints within the surface's own edge instead of outside it: CSS's inset box-shadow.
@@ -149,26 +164,40 @@ pub struct ShadowSpec {
 }
 
 impl ShadowSpec {
-    /// A black shadow at peak `alpha`: the elevation every WinUI and MD surface casts.
-    pub const fn black(blur: f32, alpha: f32, dy: f32) -> Self {
-        Self {
-            colour: crate::geom::Color::rgba(0.0, 0.0, 0.0, alpha),
-            blur,
-            spread: 0.0,
-            dy,
-            inset: false,
-        }
-    }
-
-    /// A coloured halo that grows `spread` beyond the shape, centred on it.
-    pub const fn glow(colour: crate::geom::Color, blur: f32, spread: f32) -> Self {
+    /// A cast with an explicit colour, offset, blur, spread and side.
+    pub const fn new(
+        colour: crate::foundation::geom::Color,
+        dx: f32,
+        dy: f32,
+        blur: f32,
+        spread: f32,
+        inset: bool,
+    ) -> Self {
         Self {
             colour,
             blur,
             spread,
-            dy: 0.0,
-            inset: false,
+            dx,
+            dy,
+            inset,
         }
+    }
+
+    /// A black shadow at peak `alpha`: the elevation every WinUI and MD surface casts.
+    pub const fn black(blur: f32, alpha: f32, dy: f32) -> Self {
+        Self::new(
+            crate::foundation::geom::Color::rgba(0.0, 0.0, 0.0, alpha),
+            0.0,
+            dy,
+            blur,
+            0.0,
+            false,
+        )
+    }
+
+    /// A coloured halo that grows `spread` beyond the shape, centred on it.
+    pub const fn glow(colour: crate::foundation::geom::Color, blur: f32, spread: f32) -> Self {
+        Self::new(colour, 0.0, 0.0, blur, spread, false)
     }
 
     /// WinUI's elevation ramp (`ThemeShadow`): deeper panels fade wider and sit lower.
@@ -188,7 +217,7 @@ pub struct ImageSpec {
     pub fit: ImageFit,
     /// How the sampler reads between texels. It belongs to the drawing, not the picture: one
     /// file drawn enlarged in two pins may want both.
-    pub sampling: crate::draw::Sampling,
+    pub sampling: crate::render::draw::Sampling,
 }
 
 /// What a modal surface covers, and therefore what it dims and blocks.
@@ -211,31 +240,35 @@ pub enum ModalTarget {
 /// previous state to travel from (CSS says the same with `@starting-style`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Presence {
-    pub spec: crate::anim::AnimSpec,
+    pub spec: crate::reactive::anim::AnimSpec,
     /// The scale runs on its own clock when the two differ, as WinUI's dialog does: its
     /// opacity lands in 83 ms while its scale travels for 250.
-    pub scale_spec: Option<crate::anim::AnimSpec>,
+    pub scale_spec: Option<crate::reactive::anim::AnimSpec>,
     pub opacity: f32,
     /// Visual displacement at that end, in logical units; layout ignores it.
-    pub offset: crate::geom::Point,
+    pub offset: crate::foundation::geom::Point,
     /// Scale at that end about the node's own centre; 1 is its laid-out size.
     pub scale: f32,
 }
 
 impl Presence {
     /// Fade from/to `opacity`, in place.
-    pub fn fade(spec: crate::anim::AnimSpec, opacity: f32) -> Self {
+    pub fn fade(spec: crate::reactive::anim::AnimSpec, opacity: f32) -> Self {
         Self {
             spec,
             scale_spec: None,
             opacity,
-            offset: crate::geom::Point::ZERO,
+            offset: crate::foundation::geom::Point::ZERO,
             scale: 1.0,
         }
     }
 
     /// Fade while displaced: `offset` is where that end sits relative to the final one.
-    pub fn slide(spec: crate::anim::AnimSpec, opacity: f32, offset: crate::geom::Point) -> Self {
+    pub fn slide(
+        spec: crate::reactive::anim::AnimSpec,
+        opacity: f32,
+        offset: crate::foundation::geom::Point,
+    ) -> Self {
         Self {
             spec,
             scale_spec: None,
@@ -252,7 +285,7 @@ impl Presence {
     }
 
     /// The same end scale, travelled on `spec` instead of the presence's own clock.
-    pub fn scaled_over(mut self, scale: f32, spec: crate::anim::AnimSpec) -> Self {
+    pub fn scaled_over(mut self, scale: f32, spec: crate::reactive::anim::AnimSpec) -> Self {
         self.scale = scale;
         self.scale_spec = Some(spec);
         self
@@ -280,7 +313,7 @@ impl Presence {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PresenceValues {
     pub alpha: f32,
-    pub shift: crate::geom::Point,
+    pub shift: crate::foundation::geom::Point,
     pub scale: f32,
 }
 
@@ -323,9 +356,9 @@ pub struct ContainerParams {
     /// zoomable pin needs; `1.0` paints as laid out.
     pub scale: f32,
     /// Effect chain applied to the whole subtree, in order.
-    pub effects: Vec<crate::effect::Effect>,
+    pub effects: Vec<crate::render::effect::Effect>,
     /// Travel for this node's *fixed* size when the declared value changes; `None` jumps.
-    pub size_transition: Option<crate::anim::AnimSpec>,
+    pub size_transition: Option<crate::reactive::anim::AnimSpec>,
     /// Start values this node is painted from when it first appears; `None` appears settled.
     pub enter: Option<Presence>,
     /// Values this node is painted toward when it leaves; `None` disappears at once.
@@ -362,12 +395,12 @@ pub struct ContainerParams {
     /// leaves the axis free. A wheel burst turns one page, a release lands on the nearest.
     pub snap: [f32; 2],
     /// Press ink the engine splats where a press lands on this node or its descendants.
-    pub press_ink: Option<crate::draw::PressInk>,
+    pub press_ink: Option<crate::render::draw::PressInk>,
     /// The focus adorner to draw around this node while it holds visible focus.
     ///
     /// Drawn after the subtree, so it is never hidden by children, and outside the box,
     /// which is why it lives here rather than among the shapes.
-    pub focus_visual: Option<crate::draw::FocusVisual>,
+    pub focus_visual: Option<crate::render::draw::FocusVisual>,
     /// Whether this node is a Tab stop even though it paints no ink of its own.
     ///
     /// A control that draws its ring on a child still has to say it takes focus.
@@ -392,7 +425,7 @@ pub struct ContainerParams {
     ///
     /// It outranks the first box shape wherever the engine infers a curve, since a shape
     /// that comes and goes (a hover layer) cannot decide a curve that must not move.
-    pub corners: Option<crate::geom::Corners>,
+    pub corners: Option<crate::foundation::geom::Corners>,
     /// The buffer this node edits, when it accepts text; the engine reports edits as
     /// `Change::Text` and remembers the caret. The app still owns the value.
     pub text_input: Option<Arc<str>>,
@@ -406,11 +439,14 @@ pub struct ContainerParams {
     /// told not to learn from it. The app still sees the real value in `Change::Text`.
     pub text_input_hidden: bool,
     /// What the input is for, so the input method can offer the right actions.
-    pub text_input_purpose: crate::ime::ContentPurpose,
+    pub text_input_purpose: crate::input::ime::ContentPurpose,
     /// Shortcuts this node answers while it or a descendant holds focus.
     ///
     /// The engine resolves the chord and reports `Change::Shortcut`; the node never sees a key.
-    pub shortcuts: Vec<(crate::shortcut::KeyChord, crate::shortcut::ShortcutId)>,
+    pub shortcuts: Vec<(
+        crate::input::shortcut::KeyChord,
+        crate::input::shortcut::ShortcutId,
+    )>,
     /// Shortcuts this node's surface answers wherever the keyboard is.
     ///
     /// Rows a secondary click on this node opens, most specific node first.
@@ -460,14 +496,14 @@ pub enum ScrollAxis {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScrollbarBar {
     /// The thumb's rect, which a press may grab.
-    pub thumb: crate::geom::Rect,
+    pub thumb: crate::foundation::geom::Rect,
     /// The whole track; a press outside the thumb jumps the thumb there.
-    pub track: crate::geom::Rect,
+    pub track: crate::foundation::geom::Rect,
     /// Track colour; a transparent track is not painted.
-    pub track_fill: crate::geom::Color,
-    pub thumb_fill: crate::geom::Color,
-    pub track_corners: crate::geom::Corners,
-    pub thumb_corners: crate::geom::Corners,
+    pub track_fill: crate::foundation::geom::Color,
+    pub thumb_fill: crate::foundation::geom::Color,
+    pub track_corners: crate::foundation::geom::Corners,
+    pub thumb_corners: crate::foundation::geom::Corners,
 }
 
 impl Default for ContainerParams {
@@ -509,7 +545,7 @@ impl Default for ContainerParams {
             text_input_multiline: false,
             text_input_enter_newline: false,
             text_input_hidden: false,
-            text_input_purpose: crate::ime::ContentPurpose::Normal,
+            text_input_purpose: crate::input::ime::ContentPurpose::Normal,
             shortcuts: Vec::new(),
             menu: Vec::new(),
             scrollbar: None,
@@ -529,11 +565,11 @@ pub enum NodeData {
     Text {
         /// Shared with the draw list, which a presenter may draw on another thread.
         block: std::sync::Arc<crate::text::TextBlock>,
-        ink: crate::geom::Color,
+        ink: crate::foundation::geom::Color,
         /// Insertion caret at a byte offset, drawn by the text pass.
-        caret: Option<crate::draw::Caret>,
+        caret: Option<crate::render::draw::Caret>,
         /// Selected bytes and how this style draws them, when the node is selectable.
-        selection: Option<crate::selection::SelectionPrim>,
+        selection: Option<crate::render::selection::SelectionPrim>,
         /// Bytes the input method is composing; drawn with an underline.
         composing: Option<std::ops::Range<usize>>,
         /// Lay this text out on one line however narrow the box is; a single-line editor
@@ -546,11 +582,11 @@ pub enum NodeData {
     },
     /// A formula laid out by `ui-math`: a display list the text pass rasterizes.
     Math {
-        formula: std::sync::Arc<crate::math::Formula>,
+        formula: std::sync::Arc<crate::text::formula::Formula>,
         /// Family the formula was laid out with. Glyph ids are per face, so the painter must
         /// use this face and no other.
         family: std::sync::Arc<str>,
-        ink: crate::geom::Color,
+        ink: crate::foundation::geom::Color,
     },
 }
 
@@ -638,6 +674,10 @@ pub struct Node {
     pub declared_size: SizeClass,
     /// Declared box edges, owned by the node rather than buried in container params.
     pub box_model: BoxModel,
+    /// Padding plus border the last layout pass resolved: the offset from this node's
+    /// border box to its content box. Paint, hit testing and content placement read
+    /// this, never the unresolved declaration.
+    pub used_inset: Insets,
     /// Narrowest size the content allows, from the last measure pass.
     pub min_content: Size,
     /// Size the content wants when nothing constrains it.
@@ -656,32 +696,32 @@ pub struct Node {
     /// Dragging must not reflow: a per-frame relayout puts the hit box one frame behind
     /// the pixels, which reads as jitter at speed. This is the folded one: the declaration's
     /// own displacement plus every ancestor's.
-    pub offset: crate::geom::Point,
+    pub offset: crate::foundation::geom::Point,
     /// The displacement the declaration alone asks for. `accumulate_offsets` folds from
     /// this, never from `offset`, so a subtree the cache skipped cannot compound it.
-    pub local_offset: crate::geom::Point,
+    pub local_offset: crate::foundation::geom::Point,
     /// How far this node has arrived, 0 at its `enter` start and 1 once settled.
     pub presence: f32,
     /// Group opacity factor of a node still entering, 1 once settled.
     pub presence_alpha: f32,
     /// Painted displacement this node's own `enter` or `exit` gives it.
-    pub presence_shift: crate::geom::Point,
+    pub presence_shift: crate::foundation::geom::Point,
     /// `presence_shift` summed with every ancestor's, the way `offset` folds the declared
     /// one: a subtree travels with the node that entered, or a panel slides out from under
     /// its own text.
-    pub presence_offset: crate::geom::Point,
+    pub presence_offset: crate::foundation::geom::Point,
     /// Painted scale about this node's centre; 1 when settled.
     pub presence_scale: f32,
     /// The current and declared paint values, plus the properties still travelling.
     pub paint: PaintState,
     /// The animated displacement still owed over the declared one, folded down the tree.
-    pub paint_shift: crate::geom::Point,
+    pub paint_shift: crate::foundation::geom::Point,
     /// This node's own declared cursor shape; the resolved one walks up the ancestors.
-    pub cursor: Option<crate::cursor::CursorShape>,
+    pub cursor: Option<crate::foundation::cursor::CursorShape>,
     /// What interactions this node subscribes to, as declared this frame.
-    pub sense: crate::sense::Sense,
+    pub sense: crate::input::sense::Sense,
     /// What a drag that starts on this node carries, when it declares a payload.
-    pub drag: Option<Rc<crate::dnd::DragData>>,
+    pub drag: Option<Rc<crate::input::dnd::DragData>>,
     /// Start an operating-system drag so another window can take the payload.
     pub drag_out: bool,
     /// MIME patterns this node takes as a drop target; `None` takes anything it is offered.
@@ -707,7 +747,7 @@ pub struct Node {
     /// The last measurement, reused while `dirty` is false and the constraints repeat.
     pub last_measure: Option<crate::layout::LastMeasure>,
     /// Paint-only shapes, in this node's own space.
-    pub shapes: Vec<crate::draw::Shape>,
+    pub shapes: Vec<crate::render::draw::Shape>,
     /// Position among its siblings in the declaration, which is also the paint order.
     pub order: u32,
     /// True when the node existed last frame too.
@@ -715,7 +755,7 @@ pub struct Node {
     /// Kept alive only to leave: out of the live tree, painted above it.
     pub held: bool,
     /// The box the node last laid out in, so a kept or collapsed slot knows what it held.
-    pub exit_size: crate::geom::Size,
+    pub exit_size: crate::foundation::geom::Size,
     /// The declaration this node was last applied from, kept to detect a cached subtree.
     pub src: Option<Rc<Decl>>,
 }
@@ -729,13 +769,17 @@ impl Node {
             .translate(self.paint_offset());
         // A shape may paint outside the node's own box; damage must cover it too.
         let box_rect = self.visual_rect();
+        let outline_reach = self.paint.current.outline_width.map_or(0.0, |width| {
+            (width + self.paint.current.outline_offset.unwrap_or(0.0)).max(0.0)
+        });
+        let base = base.union(box_rect.inflate(outline_reach));
         self.shapes
             .iter()
             .fold(base, |acc, s| acc.union(s.bounds(box_rect)))
     }
 
     /// Displacement applied at paint and hit time only, never to layout.
-    pub fn paint_offset(&self) -> crate::geom::Point {
+    pub fn paint_offset(&self) -> crate::foundation::geom::Point {
         self.offset + self.presence_offset + self.paint_shift
     }
 
@@ -746,15 +790,15 @@ impl Node {
 
     /// Lines this node's content laid out last; `None` for a container.
     pub fn inline(&self) -> Option<&std::sync::Arc<crate::text::InlineLayout>> {
-        crate::content::Content::inline_layout(&self.data)
+        crate::content::RuntimeContent::inline_layout(&self.data)
     }
 
     /// The width those lines stand in, resolved against the box layout gave this node.
     pub fn wrap_width(&self) -> f32 {
         crate::content::resolve_wrap_width(
-            crate::content::Content::wrap_width(&self.data),
+            crate::content::RuntimeContent::wrap_width(&self.data),
             self.rect.size.w,
-            self.box_model.padding,
+            self.used_inset,
         )
     }
 
@@ -763,12 +807,12 @@ impl Node {
     /// A target that named no patterns takes anything, which is what a plain
     /// `Sense::DROP` container means.
     pub fn accepts_drop<'a>(&self, types: impl Iterator<Item = &'a str>) -> bool {
-        if !self.sense.contains(crate::sense::Sense::DROP) {
+        if !self.sense.contains(crate::input::sense::Sense::DROP) {
             return false;
         }
         match &self.drop_types {
             None => true,
-            Some(accepted) => crate::dnd::offered_matches(accepted, types),
+            Some(accepted) => crate::input::dnd::offered_matches(accepted, types),
         }
     }
 }
@@ -793,17 +837,17 @@ pub struct Decl {
     /// Visible extent beyond `rect`. Non-zero for shadows, focus rings, halos.
     pub ink_margin: Insets,
     /// Visual-only displacement applied at paint and hit time; layout ignores it.
-    pub offset: crate::geom::Point,
+    pub offset: crate::foundation::geom::Point,
     /// Paint values stated directly, overriding the parameter or shape they derive from.
     pub paint: PaintDecl,
     /// The clock each animatable paint property travels on; an absent one applies at once.
     pub transitions: PaintTransitions,
     /// Shape shown while hovered; `None` defers to an ancestor. Explicit `Arrow` means "stop here".
-    pub cursor: Option<crate::cursor::CursorShape>,
+    pub cursor: Option<crate::foundation::cursor::CursorShape>,
     /// What interactions this node subscribes to; the router reads only this.
-    pub sense: crate::sense::Sense,
+    pub sense: crate::input::sense::Sense,
     /// What a drag that starts here carries. A node that declares one is a drag source.
-    pub drag: Option<Rc<crate::dnd::DragData>>,
+    pub drag: Option<Rc<crate::input::dnd::DragData>>,
     /// Start an operating-system drag at the threshold, so the payload can leave this app.
     /// Ignored without [`drag`](Self::drag).
     pub drag_out: bool,
@@ -824,8 +868,8 @@ pub struct Decl {
     /// that interprets it. It lives on the declaration so the engine can pass it to every
     /// control without the app threading it by hand.
     pub env: Option<Arc<crate::env::Env>>,
-    /// Paint-only shapes, in this node's own space; see [`crate::draw::Shape`].
-    pub shapes: Vec<crate::draw::Shape>,
+    /// Paint-only shapes, in this node's own space; see [`crate::render::draw::Shape`].
+    pub shapes: Vec<crate::render::draw::Shape>,
     /// Shared so a cached subtree can be spliced into a new parent without copying it.
     pub children: Vec<Rc<Decl>>,
 }
@@ -838,28 +882,62 @@ impl Decl {
             _ => (1.0, 1.0),
         };
         PaintStyle {
+            color: match &self.data {
+                NodeData::Text { ink, .. } => *ink,
+                _ => crate::foundation::geom::Color::BLACK,
+            },
             opacity: self.paint.opacity.unwrap_or(opacity),
             translate: self.offset,
             scale: self.paint.scale.unwrap_or(scale),
+            transform: crate::render::transform::TransformList::NONE,
+            transform_origin: crate::render::transform::TransformOrigin::CENTER,
             fill: self
                 .shapes
                 .iter()
                 .find_map(|shape| match shape {
-                    crate::draw::Shape::Box { fill, .. } => Some(*fill),
+                    crate::render::draw::Shape::Box { fill, .. } => Some(*fill),
                     _ => None,
                 })
-                .unwrap_or(crate::geom::Color::TRANSPARENT),
+                .unwrap_or(crate::foundation::geom::Color::TRANSPARENT),
             radius: self
                 .data
                 .params()
                 .and_then(|p| p.corners)
                 .or_else(|| {
                     self.shapes.iter().find_map(|shape| match shape {
-                        crate::draw::Shape::Box { corners, .. } => Some(*corners),
+                        crate::render::draw::Shape::Box { corners, .. } => Some(*corners),
                         _ => None,
                     })
                 })
-                .unwrap_or(crate::geom::Corners::ZERO),
+                .unwrap_or(crate::foundation::geom::Corners::ZERO),
+            shadows: self
+                .shapes
+                .iter()
+                .find_map(|shape| match shape {
+                    crate::render::draw::Shape::Box { shadow, .. } => shadow.clone(),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+            border_width: self
+                .shapes
+                .iter()
+                .find_map(|shape| match shape {
+                    crate::render::draw::Shape::Box { border, .. } => Some(*border),
+                    _ => None,
+                })
+                .flatten()
+                .map(|(_, width)| width),
+            border_color: self
+                .shapes
+                .iter()
+                .find_map(|shape| match shape {
+                    crate::render::draw::Shape::Box { border, .. } => *border,
+                    _ => None,
+                })
+                .map(|(colour, _)| colour),
+            outline_width: None,
+            outline_color: None,
+            outline_offset: None,
         }
     }
 
@@ -941,11 +1019,11 @@ impl Decl {
             shapes: Vec::new(),
             size_class: SizeClass::hug(0.0, 0.0),
             ink_margin: Insets::ZERO,
-            offset: crate::geom::Point::new(0.0, 0.0),
+            offset: crate::foundation::geom::Point::new(0.0, 0.0),
             paint: PaintDecl::NONE,
             transitions: PaintTransitions::NONE,
             cursor: None,
-            sense: crate::sense::Sense::NONE,
+            sense: crate::input::sense::Sense::NONE,
             drag: None,
             drag_out: false,
             drop_types: None,
@@ -1043,12 +1121,12 @@ impl Decl {
 
     /// Displace this node visually without reflowing layout.
     pub fn offset(mut self, x: f32, y: f32) -> Self {
-        self.offset = crate::geom::Point::new(x, y);
+        self.offset = crate::foundation::geom::Point::new(x, y);
         self
     }
 
     /// Shape the pointer takes while this node is hovered.
-    pub fn cursor(mut self, shape: crate::cursor::CursorShape) -> Self {
+    pub fn cursor(mut self, shape: crate::foundation::cursor::CursorShape) -> Self {
         self.cursor = Some(shape);
         self
     }
@@ -1062,7 +1140,7 @@ impl Decl {
     }
 
     /// Subscribe to interactions; compile the set with `|` where the node is declared.
-    pub fn sense(mut self, sense: crate::sense::Sense) -> Self {
+    pub fn sense(mut self, sense: crate::input::sense::Sense) -> Self {
         self.sense = sense;
         self
     }
@@ -1071,9 +1149,9 @@ impl Decl {
     ///
     /// Also subscribes to [`Sense::DRAG`](crate::Sense::DRAG): a node with a payload is a
     /// drag source by construction, and asking for it twice is the easy mistake.
-    pub fn drag_data(mut self, data: impl Into<Rc<crate::dnd::DragData>>) -> Self {
+    pub fn drag_data(mut self, data: impl Into<Rc<crate::input::dnd::DragData>>) -> Self {
         self.drag = Some(data.into());
-        self.sense |= crate::sense::Sense::DRAG;
+        self.sense |= crate::input::sense::Sense::DRAG;
         self
     }
 
@@ -1091,7 +1169,7 @@ impl Decl {
     /// what makes a node a drop target.
     pub fn accept_drop(mut self, types: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.drop_types = Some(Rc::new(types.into_iter().map(Into::into).collect()));
-        self.sense |= crate::sense::Sense::DROP;
+        self.sense |= crate::input::sense::Sense::DROP;
         self
     }
 
@@ -1101,20 +1179,28 @@ impl Decl {
         self
     }
 
-    pub fn padding(mut self, p: Insets) -> Self {
-        self.box_model.padding = p;
+    pub fn padding(mut self, p: impl Into<crate::layout::LenInsets>) -> Self {
+        self.box_model.padding = p.into();
+        self
+    }
+
+    /// Reserve border space inside the declared size, outside the padding box.
+    ///
+    /// This is geometry only; `.border(color, width)` draws the stroke.
+    pub fn border_space(mut self, b: Insets) -> Self {
+        self.box_model.border = b;
         self
     }
 
     /// Outside the border box; a non-finite side is `auto`, meaningful only out of flow.
-    pub fn margin(mut self, m: Insets) -> Self {
-        self.box_model.margin = m;
+    pub fn margin(mut self, m: impl Into<crate::layout::LenInsets>) -> Self {
+        self.box_model.margin = m.into();
         self
     }
 
     /// The margin a flow parent uses when it stacked this child instead of lining it up.
-    pub fn margin_alt(mut self, m: Insets) -> Self {
-        self.box_model.margin_alt = Some(m);
+    pub fn margin_alt(mut self, m: impl Into<crate::layout::LenInsets>) -> Self {
+        self.box_model.margin_alt = Some(m.into());
         self
     }
 
@@ -1128,7 +1214,7 @@ impl Decl {
 
     /// Cut the content at the box on both axes, and let the wheel scroll the main one.
     ///
-    /// Sugar for main-axis [`Overflow::Scroll`] plus cross-axis `Hidden`: `Row` scrolls `x`,
+    /// Sugar for main-axis [`crate::layout::Overflow::Scroll`] plus cross-axis `Hidden`: `Row` scrolls `x`,
     /// anything else `y`. Like CSS, the cross axis still clips.
     pub fn scrollable(mut self) -> Self {
         let horizontal = self.kind == NodeKind::Row;
@@ -1211,13 +1297,17 @@ impl Decl {
     }
 
     /// Let `property` travel on `spec` whenever its declared value changes.
-    pub fn transition(mut self, property: PaintProperty, spec: crate::anim::AnimSpec) -> Self {
+    pub fn transition(
+        mut self,
+        property: PaintProperty,
+        spec: crate::reactive::anim::AnimSpec,
+    ) -> Self {
         self.transitions.set(property, spec);
         self
     }
 
     /// Travel to `target` opacity on `spec` instead of jumping; layout is unaffected.
-    pub fn animate_opacity(self, target: f32, spec: crate::anim::AnimSpec) -> Self {
+    pub fn animate_opacity(self, target: f32, spec: crate::reactive::anim::AnimSpec) -> Self {
         self.opacity(target)
             .transition(PaintProperty::Opacity, spec)
     }
@@ -1225,8 +1315,8 @@ impl Decl {
     /// Travel to a visual displacement on `spec`; layout and this node's slot ignore it.
     pub fn animate_offset(
         mut self,
-        target: crate::geom::Point,
-        spec: crate::anim::AnimSpec,
+        target: crate::foundation::geom::Point,
+        spec: crate::reactive::anim::AnimSpec,
     ) -> Self {
         self.offset = target;
         self.transitions.set(PaintProperty::Translate, spec);
@@ -1234,7 +1324,7 @@ impl Decl {
     }
 
     /// Travel to `target` scale about this node's top-left on `spec`.
-    pub fn animate_scale(self, target: f32, spec: crate::anim::AnimSpec) -> Self {
+    pub fn animate_scale(self, target: f32, spec: crate::reactive::anim::AnimSpec) -> Self {
         self.scale(target).transition(PaintProperty::Scale, spec)
     }
 
@@ -1242,7 +1332,11 @@ impl Decl {
     ///
     /// The box shape is created when the declaration has none, so a transparent
     /// control can fade its background in.
-    pub fn animate_fill(mut self, target: crate::geom::Color, spec: crate::anim::AnimSpec) -> Self {
+    pub fn animate_fill(
+        mut self,
+        target: crate::foundation::geom::Color,
+        spec: crate::reactive::anim::AnimSpec,
+    ) -> Self {
         self.set_fill(target);
         self.transitions.set(PaintProperty::Fill, spec);
         self
@@ -1251,8 +1345,8 @@ impl Decl {
     /// Travel the node's own box radii to `target` on `spec`; the curve family snaps.
     pub fn animate_corners(
         mut self,
-        target: crate::geom::Corners,
-        spec: crate::anim::AnimSpec,
+        target: crate::foundation::geom::Corners,
+        spec: crate::reactive::anim::AnimSpec,
     ) -> Self {
         self.set_corners(target);
         self.transitions.set(PaintProperty::Radius, spec);
@@ -1260,7 +1354,7 @@ impl Decl {
     }
 
     /// Travel to a new *fixed* size instead of jumping; the engine interpolates before layout.
-    pub fn transition_size(mut self, spec: crate::anim::AnimSpec) -> Self {
+    pub fn transition_size(mut self, spec: crate::reactive::anim::AnimSpec) -> Self {
         if let NodeData::Container(p) = &mut self.data {
             p.size_transition = Some(spec);
         }
@@ -1301,7 +1395,7 @@ impl Decl {
     }
 
     /// Splat press ink where a press lands on this node or its descendants.
-    pub fn press_ink(mut self, ink: Option<crate::draw::PressInk>) -> Self {
+    pub fn press_ink(mut self, ink: Option<crate::render::draw::PressInk>) -> Self {
         if let Some(p) = self.data.params_mut() {
             p.press_ink = ink;
         }
@@ -1309,7 +1403,7 @@ impl Decl {
     }
 
     /// Ask the engine to draw a focus adorner around this node while it holds visible focus.
-    pub fn focus_visual(mut self, visual: Option<crate::draw::FocusVisual>) -> Self {
+    pub fn focus_visual(mut self, visual: Option<crate::render::draw::FocusVisual>) -> Self {
         if let Some(p) = self.data.params_mut() {
             p.focus_visual = visual;
         }
@@ -1333,7 +1427,7 @@ impl Decl {
     }
 
     /// State this node's own curve, which then outranks whatever it paints this frame.
-    pub fn corners(mut self, corners: crate::geom::Corners) -> Self {
+    pub fn corners(mut self, corners: crate::foundation::geom::Corners) -> Self {
         if let Some(p) = self.data.params_mut() {
             p.corners = Some(corners);
         }
@@ -1375,8 +1469,8 @@ impl Decl {
     /// Bind a chord on this node; the engine reports `Change::Shortcut` when it fires.
     pub fn shortcut(
         mut self,
-        chord: crate::shortcut::KeyChord,
-        id: crate::shortcut::ShortcutId,
+        chord: crate::input::shortcut::KeyChord,
+        id: crate::input::shortcut::ShortcutId,
     ) -> Self {
         if let Some(p) = self.data.params_mut() {
             p.shortcuts.push((chord, id));
@@ -1431,7 +1525,7 @@ impl Decl {
     }
 
     /// Tell the input method what the field is for; a secret buffer keeps its own purpose.
-    pub fn text_input_purpose(mut self, purpose: crate::ime::ContentPurpose) -> Self {
+    pub fn text_input_purpose(mut self, purpose: crate::input::ime::ContentPurpose) -> Self {
         if let Some(p) = self.data.params_mut() {
             p.text_input_purpose = purpose;
         }
@@ -1440,25 +1534,25 @@ impl Decl {
 
     /// Effect chain for the whole subtree; any effect forces an offscreen layer.
     /// Fill colour of the node's own box shape, if it has one.
-    pub fn fill(&self) -> Option<crate::geom::Color> {
+    pub fn fill(&self) -> Option<crate::foundation::geom::Color> {
         self.shapes.iter().find_map(|s| match s {
-            crate::draw::Shape::Box { fill, .. } => Some(*fill),
+            crate::render::draw::Shape::Box { fill, .. } => Some(*fill),
             _ => None,
         })
     }
 
     /// The node's own box shape, created on first use and always painted first.
-    fn box_shape(&mut self) -> &mut crate::draw::Shape {
-        crate::element::box_shape(&mut self.shapes)
+    fn box_shape(&mut self) -> &mut crate::render::draw::Shape {
+        crate::tree::element::box_shape(&mut self.shapes)
     }
 
     /// Attach paint-only shapes, appended in paint order; the box shape always stays first.
-    pub fn shapes(mut self, shapes: Vec<crate::draw::Shape>) -> Self {
+    pub fn shapes(mut self, shapes: Vec<crate::render::draw::Shape>) -> Self {
         self.shapes.extend(shapes);
         self
     }
 
-    pub fn effects(mut self, chain: Vec<crate::effect::Effect>) -> Self {
+    pub fn effects(mut self, chain: Vec<crate::render::effect::Effect>) -> Self {
         if let NodeData::Container(p) = &mut self.data {
             p.effects = chain;
         }
@@ -1466,7 +1560,7 @@ impl Decl {
     }
 
     pub fn blur(self, radius: u32, sigma: f32) -> Self {
-        self.effects(vec![crate::effect::Effect::blur(radius, sigma)])
+        self.effects(vec![crate::render::effect::Effect::blur(radius, sigma)])
     }
 
     /// Blur what lies behind this node, so its translucent fill reads as frosted glass.
@@ -1479,27 +1573,27 @@ impl Decl {
 
     /// Cast a soft shadow; `level` follows WinUI's elevation ramp.
     pub fn elevation(mut self, level: u8) -> Self {
-        if let crate::draw::Shape::Box { shadow, .. } = self.box_shape() {
-            *shadow = Some(ShadowSpec::elevation(level));
+        if let crate::render::draw::Shape::Box { shadow, .. } = self.box_shape() {
+            *shadow = Some(ShadowSpec::elevation(level).into());
         }
         self
     }
 
     /// Draw a registered texture into this node's box, under its children.
     pub fn background_image(mut self, id: u64, fit: ImageFit) -> Self {
-        if let crate::draw::Shape::Box { image, .. } = self.box_shape() {
+        if let crate::render::draw::Shape::Box { image, .. } = self.box_shape() {
             *image = Some(ImageSpec {
                 id,
                 fit,
-                sampling: crate::draw::Sampling::Smooth,
+                sampling: crate::render::draw::Sampling::Smooth,
             });
         }
         self
     }
 
     /// Read the background texture's texels as blocks rather than blending between them.
-    pub fn image_sampling(mut self, sampling: crate::draw::Sampling) -> Self {
-        if let crate::draw::Shape::Box {
+    pub fn image_sampling(mut self, sampling: crate::render::draw::Sampling) -> Self {
+        if let crate::render::draw::Shape::Box {
             image: Some(spec), ..
         } = self.box_shape()
         {
@@ -1509,7 +1603,7 @@ impl Decl {
     }
 
     /// Name the material that shades this node's blurred backdrop.
-    pub fn backdrop_material(mut self, material: crate::draw::BackdropMaterial) -> Self {
+    pub fn backdrop_material(mut self, material: crate::render::draw::BackdropMaterial) -> Self {
         if let NodeData::Container(p) = &mut self.data
             && let Some(blur) = p.backdrop_blur.as_mut()
         {
@@ -1527,10 +1621,12 @@ impl Decl {
             p.backdrop_blur = Some(BackdropBlur {
                 radius: 0,
                 sigma: 0.0,
-                material: crate::draw::BackdropMaterial::Scrim(crate::draw::Scrim {
-                    opacity: opacity.clamp(0.0, 1.0),
-                    hole,
-                }),
+                material: crate::render::draw::BackdropMaterial::Scrim(
+                    crate::render::draw::Scrim {
+                        opacity: opacity.clamp(0.0, 1.0),
+                        hole,
+                    },
+                ),
             });
         }
         self
@@ -1595,18 +1691,18 @@ impl Decl {
     /// Attach a gradient to this box; the solid fill stays as the fallback.
     pub fn gradient(
         mut self,
-        from: crate::geom::Color,
-        to: crate::geom::Color,
-        axis: crate::draw::GradientAxis,
+        from: crate::foundation::geom::Color,
+        to: crate::foundation::geom::Color,
+        axis: crate::render::draw::GradientAxis,
     ) -> Self {
-        if let crate::draw::Shape::Box { gradient, .. } = self.box_shape() {
-            *gradient = Some(crate::draw::Gradient::new(from, to, axis));
+        if let crate::render::draw::Shape::Box { gradient, .. } = self.box_shape() {
+            *gradient = Some(crate::render::draw::Gradient::new(from, to, axis));
         }
         self
     }
 
-    pub fn background(mut self, fill: crate::geom::Color, radius: Corners) -> Self {
-        if let crate::draw::Shape::Box {
+    pub fn background(mut self, fill: crate::foundation::geom::Color, radius: Corners) -> Self {
+        if let crate::render::draw::Shape::Box {
             fill: f,
             corners: c,
             ..
@@ -1619,8 +1715,8 @@ impl Decl {
     }
 
     /// Restate this node's own box fill, keeping the curve it already paints.
-    pub fn set_fill(&mut self, fill: crate::geom::Color) {
-        if let crate::draw::Shape::Box { fill: current, .. } = self.box_shape() {
+    pub fn set_fill(&mut self, fill: crate::foundation::geom::Color) {
+        if let crate::render::draw::Shape::Box { fill: current, .. } = self.box_shape() {
             *current = fill;
         }
     }
@@ -1630,7 +1726,7 @@ impl Decl {
     /// A curve already declared on the container outranks the box shape, so it is
     /// restated too; a node that only paints a box gets the box's corners.
     pub fn set_corners(&mut self, corners: Corners) {
-        if let crate::draw::Shape::Box {
+        if let crate::render::draw::Shape::Box {
             corners: current, ..
         } = self.box_shape()
         {
@@ -1647,19 +1743,19 @@ impl Decl {
     ///
     /// Only the box's shape carries it, so a node with no background casts nothing.
     pub fn shadow(mut self, spec: crate::tree::ShadowSpec) -> Self {
-        if let crate::draw::Shape::Box { shadow, .. } = self.box_shape() {
-            *shadow = Some(spec);
+        if let crate::render::draw::Shape::Box { shadow, .. } = self.box_shape() {
+            *shadow = Some(spec.into());
         }
         self
     }
 
     /// Draw the stroke as a gradient across the box; the near stop is also its fallback.
-    pub fn border_gradient(mut self, gradient: crate::draw::Gradient, width: f32) -> Self {
+    pub fn border_gradient(mut self, gradient: crate::render::draw::Gradient, width: f32) -> Self {
         let corners = match self.box_shape() {
-            crate::draw::Shape::Box { corners, .. } => *corners,
+            crate::render::draw::Shape::Box { corners, .. } => *corners,
             _ => Corners::ZERO,
         };
-        self.shapes.push(crate::draw::Shape::Outline {
+        self.shapes.push(crate::render::draw::Shape::Outline {
             corners,
             colour: gradient.from,
             gradient: Some(gradient),
@@ -1670,8 +1766,8 @@ impl Decl {
     }
 
     /// Add a border to the background box.
-    pub fn border(mut self, color: crate::geom::Color, width: f32) -> Self {
-        if let crate::draw::Shape::Box { border, .. } = self.box_shape() {
+    pub fn border(mut self, color: crate::foundation::geom::Color, width: f32) -> Self {
+        if let crate::render::draw::Shape::Box { border, .. } = self.box_shape() {
             *border = Some((color, width));
         }
         self
@@ -1698,12 +1794,12 @@ impl Decl {
     }
 
     /// The node id a named slot takes under this container.
-    pub fn slot_id(&self, name: crate::slot::SlotName) -> Id {
-        crate::slot::slot_id(self.id, name)
+    pub fn slot_id(&self, name: crate::tree::slot::SlotName) -> Id {
+        crate::tree::slot::slot_id(self.id, name)
     }
 
     /// Fill one named slot with a bare node; a second fill of the same name replaces it.
-    pub fn slot(self, name: crate::slot::SlotName, content: impl Into<Rc<Decl>>) -> Self {
+    pub fn slot(self, name: crate::tree::slot::SlotName, content: impl Into<Rc<Decl>>) -> Self {
         self.slot_with(
             name,
             Decl::container(Id::default(), NodeKind::Stack),
@@ -1717,7 +1813,7 @@ impl Decl {
     /// its content; the content is appended inside the frame's own children.
     pub fn slot_with(
         mut self,
-        name: crate::slot::SlotName,
+        name: crate::tree::slot::SlotName,
         mut frame: Decl,
         content: impl Into<Rc<Decl>>,
     ) -> Self {
@@ -1770,6 +1866,7 @@ fn z_of(nodes: &[Option<Node>], nid: NodeId) -> i32 {
 /// The retained tree.
 #[derive(Debug, Default)]
 pub struct Tree {
+    pub(crate) layout_identity: Rc<()>,
     nodes: Vec<Option<Node>>,
     /// Generation per slot; bumped on retire so stale handles read as absent.
     generations: Vec<u32>,
@@ -1797,8 +1894,9 @@ pub struct Tree {
     platform_panels: Vec<crate::layout::PlatformPanel>,
     /// Whether the window this tree is laid out for has a surface to show a panel in.
     panel_surfaces: bool,
+    refused_panel_surfaces: crate::foundation::collections::FastSet<NodeId>,
     /// The output a platform panel must fit, in this tree's own coordinates.
-    output_bounds: Option<crate::geom::Rect>,
+    output_bounds: Option<crate::foundation::geom::Rect>,
 }
 
 impl Tree {
@@ -1843,36 +1941,47 @@ impl Tree {
     /// reads as a panel moving under text that has already arrived.
     pub fn fold_presence(&mut self) {
         if let Some(root) = self.root {
-            self.fold_presence_from(root, crate::geom::Point::ZERO, crate::geom::Point::ZERO);
+            self.fold_presence_from(
+                root,
+                crate::foundation::geom::Point::ZERO,
+                crate::foundation::geom::Point::ZERO,
+            );
         }
         // A held subtree is detached from the live tree, so it is its own root here.
         let held = self.held.clone();
         for root in held {
-            self.fold_presence_from(root, crate::geom::Point::ZERO, crate::geom::Point::ZERO);
+            self.fold_presence_from(
+                root,
+                crate::foundation::geom::Point::ZERO,
+                crate::foundation::geom::Point::ZERO,
+            );
         }
     }
 
     fn fold_presence_from(
         &mut self,
         nid: NodeId,
-        inherited: crate::geom::Point,
-        inherited_paint: crate::geom::Point,
+        inherited: crate::foundation::geom::Point,
+        inherited_paint: crate::foundation::geom::Point,
     ) {
         let (own, own_paint) = {
             let Some(node) = self.get(nid) else {
                 return;
             };
             // The part of the animated translate still owed over the declared one.
-            let owed = crate::geom::Point::new(
+            let owed = crate::foundation::geom::Point::new(
                 node.paint.current.translate.x - node.paint.target.translate.x,
                 node.paint.current.translate.y - node.paint.target.translate.y,
             );
             (
-                crate::geom::Point::new(
+                crate::foundation::geom::Point::new(
                     inherited.x + node.presence_shift.x,
                     inherited.y + node.presence_shift.y,
                 ),
-                crate::geom::Point::new(inherited_paint.x + owed.x, inherited_paint.y + owed.y),
+                crate::foundation::geom::Point::new(
+                    inherited_paint.x + owed.x,
+                    inherited_paint.y + owed.y,
+                ),
             )
         };
         if let Some(node) = self.get_mut(nid) {
@@ -1908,18 +2017,32 @@ impl Tree {
         self.panel_surfaces = presents;
     }
 
+    #[doc(hidden)]
+    pub fn set_panel_presentation(&mut self, node: NodeId, platform: bool) {
+        let changed = if platform {
+            self.refused_panel_surfaces.remove(&node)
+        } else {
+            self.refused_panel_surfaces.insert(node)
+        };
+        self.layout_dirty |= changed;
+    }
+
+    pub(crate) fn panel_surface_refused(&self, node: NodeId) -> bool {
+        self.refused_panel_surfaces.contains(&node)
+    }
+
     /// The output a platform panel must stay inside, in this tree's coordinates.
     ///
     /// A surface presents a panel where the tree placed it, so the tree is the one that
     /// constrains the panel: a surface moved after layout would map the input its grab
     /// routes back into the tree to the wrong places.
-    pub fn output_bounds(&self) -> Option<crate::geom::Rect> {
+    pub fn output_bounds(&self) -> Option<crate::foundation::geom::Rect> {
         self.output_bounds
     }
 
     /// Name the output the platform panels are placed against; `None` leaves them at their
     /// preferred spot. A change is a layout change, so the next pass re-places them.
-    pub fn set_output_bounds(&mut self, bounds: Option<crate::geom::Rect>) {
+    pub fn set_output_bounds(&mut self, bounds: Option<crate::foundation::geom::Rect>) {
         if self.output_bounds != bounds {
             self.output_bounds = bounds;
             self.layout_dirty = true;
@@ -1987,13 +2110,13 @@ impl Tree {
             };
             let declared = declared_scale(step);
             if declared != 1.0 {
-                transforms.push(crate::draw::Transform::about(
+                transforms.push(crate::render::draw::Transform::about(
                     step.visual_rect().origin,
                     declared,
                 ));
             }
             if (step.presence_scale - 1.0).abs() > 1e-6 {
-                transforms.push(crate::draw::Transform::about(
+                transforms.push(crate::render::draw::Transform::about(
                     step.visual_rect().center(),
                     step.presence_scale,
                 ));
@@ -2013,7 +2136,7 @@ impl Tree {
         let parent = self.get(nid).and_then(|n| n.parent);
         self.retire_subtree(nid);
         if let Some(p) = parent {
-            self.mark_dirty_up(p);
+            self.invalidate_layout_node(p);
         }
         self.layout_dirty = true;
     }
@@ -2063,13 +2186,14 @@ impl Tree {
             .and_then(|s| s.order.get(index).copied())
     }
 
+    #[deprecated(note = "use invalidate_layout_node")]
     pub fn mark_dirty(&mut self, id: NodeId) {
-        self.mark_dirty_up(id);
+        self.invalidate_layout_node(id);
     }
 
     /// Mark `id` and every ancestor dirty: a cached measurement only holds while its whole
     /// subtree is unchanged, so a leaf edit invalidates the chain above it.
-    pub fn mark_dirty_up(&mut self, id: NodeId) {
+    pub fn invalidate_layout_node(&mut self, id: NodeId) {
         self.layout_dirty = true;
         let mut cur = Some(id);
         while let Some(nid) = cur {
@@ -2124,14 +2248,14 @@ impl Tree {
             // A node that declares an exit is kept alive and painted until it lands.
             if self.hold(nid) {
                 if let Some(p) = parent {
-                    self.mark_dirty_up(p);
+                    self.invalidate_layout_node(p);
                 }
                 self.layout_dirty = true;
                 continue;
             }
             stats.retired += self.retire_subtree(nid);
             if let Some(p) = parent {
-                self.mark_dirty_up(p);
+                self.invalidate_layout_node(p);
             }
         }
 
@@ -2177,7 +2301,7 @@ impl Tree {
         let mut payload_moved = false;
         let mut offset_moved = false;
         // Properties that snapped instead of travelling this frame; their entries are stale.
-        let mut snapped = 0u8;
+        let mut snapped = [false; PaintProperty::ALL.len()];
         let nid = match existing {
             Some(nid) => {
                 let kind_changed = self.slot(nid).map(|n| n.kind != decl.kind).unwrap_or(true);
@@ -2218,13 +2342,17 @@ impl Tree {
                             continue;
                         }
                         match decl.transitions.get(property) {
-                            Some(spec) => n.paint.retarget(property, &declared, spec),
+                            Some(spec) => {
+                                if n.paint.retarget(property, &declared, spec) {
+                                    snapped[property.index()] = true;
+                                }
+                            }
                             None => {
                                 property.assign(&mut n.paint.current, &declared);
                                 property.assign(&mut n.paint.target, &declared);
                                 if n.paint.spec(property).is_some() {
                                     n.paint.set_spec(property, None);
-                                    snapped |= 1 << property.index();
+                                    snapped[property.index()] = true;
                                 }
                             }
                         }
@@ -2236,7 +2364,7 @@ impl Tree {
                     n.env = decl.env.clone().or_else(|| inherited_env.clone());
                     // The declared size is always the target, whatever a transition left in
                     // `size_class`; a cached subtree keeps the one it was applied with.
-                    n.declared_size = decl.size_class;
+                    n.declared_size = decl.size_class.clone();
                     if !same_src {
                         let data_changed = n.data != decl.data;
                         let changed = data_changed
@@ -2248,10 +2376,10 @@ impl Tree {
                         if data_changed {
                             n.data = decl.data.clone();
                         }
-                        n.size_class = decl.size_class;
+                        n.size_class = decl.size_class.clone();
                         n.grid = decl.grid;
-                        n.placement = decl.placement;
-                        n.box_model = decl.box_model;
+                        n.placement = decl.placement.clone();
+                        n.box_model = decl.box_model.clone();
                         if changed {
                             n.dirty = true;
                             payload_moved = true;
@@ -2285,7 +2413,7 @@ impl Tree {
             changed_here = true;
         }
         for property in PaintProperty::ALL {
-            if snapped & (1 << property.index()) != 0 {
+            if snapped[property.index()] {
                 self.paint_resets.push((decl.id, property));
             }
         }
@@ -2319,7 +2447,7 @@ impl Tree {
         // second declaration reuses the first node and the first one's content is lost.
         #[cfg(debug_assertions)]
         {
-            use crate::collections::FastSet;
+            use crate::foundation::collections::FastSet;
             let mut seen =
                 FastSet::with_capacity_and_hasher(decl.children.len(), Default::default());
             for child in decl.children.iter() {
@@ -2352,7 +2480,7 @@ impl Tree {
             }
         }
         if changed_here {
-            self.mark_dirty_up(nid);
+            self.invalidate_layout_node(nid);
         }
         for (i, child) in decl.children.iter().enumerate() {
             self.apply_decl(child, Some(child), Some(nid), i as u32, stats);
@@ -2418,9 +2546,10 @@ impl Tree {
             data: decl.data.clone(),
             shapes: decl.shapes.clone(),
             order: 0,
-            size_class: decl.size_class,
-            declared_size: decl.size_class,
-            box_model: decl.box_model,
+            size_class: decl.size_class.clone(),
+            declared_size: decl.size_class.clone(),
+            box_model: decl.box_model.clone(),
+            used_inset: Insets::ZERO,
             min_content: Size::ZERO,
             max_content: Size::ZERO,
             scroll_extent: None,
@@ -2431,11 +2560,11 @@ impl Tree {
             // A node declaring `enter` is born at its start point, not at its final look.
             presence: if entering { 0.0 } else { 1.0 },
             presence_alpha: 1.0,
-            presence_shift: crate::geom::Point::ZERO,
-            presence_offset: crate::geom::Point::ZERO,
+            presence_shift: crate::foundation::geom::Point::ZERO,
+            presence_offset: crate::foundation::geom::Point::ZERO,
             presence_scale: 1.0,
             paint: PaintState::at(decl.declared_paint()),
-            paint_shift: crate::geom::Point::ZERO,
+            paint_shift: crate::foundation::geom::Point::ZERO,
             cursor: decl.cursor,
             sense: decl.sense,
             drag: decl.drag.clone(),
@@ -2448,7 +2577,7 @@ impl Tree {
                     .map(|p| p.disabled)
                     .unwrap_or(false),
             grid: decl.grid,
-            placement: decl.placement,
+            placement: decl.placement.clone(),
             // The node starts with its own declaration; `apply` folds the inherited one in.
             env: decl.env.clone(),
             mask: Rect::ZERO,
@@ -2459,7 +2588,7 @@ impl Tree {
             last_measure: None,
             reused: true,
             held: false,
-            exit_size: crate::geom::Size::ZERO,
+            exit_size: crate::foundation::geom::Size::ZERO,
             src: None,
         });
         self.live.push(nid);
@@ -2472,7 +2601,7 @@ impl Tree {
         self.layout_dirty = true;
         // A new child changes what its ancestors measure, so their caches are stale too.
         if let Some(p) = parent {
-            self.mark_dirty_up(p);
+            self.invalidate_layout_node(p);
         }
         nid
     }
@@ -2505,6 +2634,7 @@ impl Tree {
                 sibs.order.retain(|n| *n != cur);
             }
             self.live.retain(|n| *n != cur);
+            self.refused_panel_surfaces.remove(&cur);
             self.free.push(cur.index() as u32);
             if let Some(g) = self.generations.get_mut(cur.index()) {
                 *g = g.wrapping_add(1);
@@ -2534,8 +2664,8 @@ impl Tree {
                 // Leaving starts from fully present; the first exit leg rewrites these.
                 n.presence = 1.0;
                 n.presence_alpha = 1.0;
-                n.presence_shift = crate::geom::Point::ZERO;
-                n.presence_offset = crate::geom::Point::ZERO;
+                n.presence_shift = crate::foundation::geom::Point::ZERO;
+                n.presence_offset = crate::foundation::geom::Point::ZERO;
                 n.presence_scale = 1.0;
             }
         }
@@ -2777,7 +2907,12 @@ impl Tree {
         }
     }
 
+    #[deprecated(note = "use has_pending_layout")]
     pub fn layout_is_dirty(&self) -> bool {
+        self.has_pending_layout()
+    }
+
+    pub fn has_pending_layout(&self) -> bool {
         self.layout_dirty
     }
 }

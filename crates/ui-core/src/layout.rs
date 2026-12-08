@@ -1,6 +1,18 @@
 //! Layout sizes and the pluggable layout engine trait.
 
-use crate::geom::{Insets, Rect};
+pub mod calculation;
+pub mod engine;
+pub mod flex;
+pub(crate) mod geometry;
+pub mod grid;
+mod placement;
+pub(crate) use placement::{overlay_rect, panel_host, preferred_presentation};
+pub mod taffy;
+pub mod transition;
+pub mod virtual_axis;
+
+use crate::foundation::geom::{Insets, Rect};
+pub use calculation::Calculation;
 
 /// An inset side that is not declared; the solver derives it.
 pub const AUTO: f32 = f32::INFINITY;
@@ -9,15 +21,38 @@ pub const AUTO: f32 = f32::INFINITY;
 ///
 /// `Pct` is relative to the containing block on the same axis; when that is unknown it
 /// reads as `Auto`. Percentage heights against an indefinite parent are not errors.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Len {
     Auto,
     Px(f32),
     Pct(f32),
+    Calc(Calculation),
+}
+
+impl Len {
+    pub fn resolve(&self, basis: Option<f32>) -> Option<f32> {
+        match self {
+            Self::Auto => None,
+            Self::Px(value) => Some(*value),
+            Self::Pct(value) => basis
+                .filter(|basis| basis.is_finite())
+                .map(|basis| basis * (*value / 100.0)),
+            Self::Calc(value) => value.resolve(basis),
+        }
+    }
+}
+
+impl From<Calculation> for Len {
+    fn from(value: Calculation) -> Self {
+        match value.resolve(None) {
+            Some(px) => Self::Px(px),
+            None => Self::Calc(value),
+        }
+    }
 }
 
 /// How an axis decides its size, independent of context.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Sizing {
     /// An exact value (CSS `width`), stored as a length so `%` can be expressed.
     Definite(Len),
@@ -33,36 +68,69 @@ pub enum Sizing {
 }
 
 /// The context-free form of one axis: how it sizes, plus explicit bounds.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AxisSizes {
     pub size: Sizing,
     /// Starts at 0, like CSS `min-width: 0`.
     pub min: Len,
+    /// Whether `min` came from a declared bound rather than the default floor.
+    pub min_stated: bool,
     /// Starts unbounded, like CSS `max-width: none`.
     pub max: Len,
 }
 
 /// A node's size preference along one axis, in the shape of Qt's
 /// `(min, sizeHint, max, expanding)` tuple; `sizes()` translates it to [`AxisSizes`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AxisSize {
     /// Below this the content breaks (e.g. text would be truncated).
-    pub min: f32,
+    pub min: Len,
+    /// Whether `min` was declared rather than defaulted; a declared zero disables the
+    /// automatic content floor, an undeclared zero leaves it in place.
+    pub min_stated: bool,
     /// Comfortable size; "hug content" reports the measured extent here.
     pub hint: f32,
     /// Above this a node gains nothing; "fixed" sets min == hint == max.
-    pub max: f32,
+    pub max: Len,
     /// Which constructor made this value; the numbers alone cannot tell hug from fill.
     pub sizing: Sizing,
 }
 
 impl AxisSize {
+    /// No preferred size: the container decides this axis.
+    pub const fn auto() -> Self {
+        Self {
+            min: Len::Px(0.0),
+            min_stated: false,
+            hint: 0.0,
+            max: Len::Auto,
+            sizing: Sizing::Auto,
+        }
+    }
+
+    /// A definite preferred size. An unresolved percentage has no hint, so the
+    /// engine-only passes treat it as zero while Taffy resolves the percentage.
+    pub const fn sized(len: Len) -> Self {
+        let hint = match len {
+            Len::Px(value) => value,
+            _ => 0.0,
+        };
+        Self {
+            min: Len::Px(0.0),
+            min_stated: false,
+            hint,
+            max: Len::Auto,
+            sizing: Sizing::Definite(len),
+        }
+    }
+
     /// A fixed size: min == hint == max.
     pub const fn fixed(v: f32) -> Self {
         Self {
-            min: v,
+            min: Len::Px(v),
+            min_stated: false,
             hint: v,
-            max: v,
+            max: Len::Px(v),
             sizing: Sizing::Definite(Len::Px(v)),
         }
     }
@@ -70,9 +138,10 @@ impl AxisSize {
     /// Hug content: a lower bound plus the measured extent.
     pub const fn hug(min: f32, hint: f32) -> Self {
         Self {
-            min,
+            min: Len::Px(min),
+            min_stated: false,
             hint,
-            max: f32::INFINITY,
+            max: Len::Auto,
             sizing: Sizing::Fit,
         }
     }
@@ -82,9 +151,10 @@ impl AxisSize {
     /// walks a hug axis, so the node never snaps back to its measured extent mid-leg.
     pub const fn hug_pinned(v: f32) -> Self {
         Self {
-            min: v,
+            min: Len::Px(v),
+            min_stated: false,
             hint: v,
-            max: v,
+            max: Len::Px(v),
             sizing: Sizing::Fit,
         }
     }
@@ -93,36 +163,45 @@ impl AxisSize {
     /// rule or by `Grow` on the main axis; a hint stays a basis, never a cap.
     pub const fn fill(min: f32, hint: f32) -> Self {
         Self {
-            min,
+            min: Len::Px(min),
+            min_stated: false,
             hint,
-            max: f32::INFINITY,
+            max: Len::Auto,
             sizing: Sizing::Stretch,
         }
     }
 
     /// Translate to the context-free vocabulary. `hint` is a comfort ceiling only where the
     /// author asked to fit content; a `fill` wants the space itself, so its hint stays a basis.
-    pub fn sizes(self) -> AxisSizes {
-        let capped = self.sizing == Sizing::Fit && self.hint.is_finite() && self.hint > self.min;
+    pub fn sizes(&self) -> AxisSizes {
+        let min_hint = match self.min {
+            Len::Px(value) => value,
+            _ => 0.0,
+        };
+        let capped = self.sizing == Sizing::Fit && self.hint.is_finite() && self.hint > min_hint;
         let max = if capped {
             Len::Px(self.hint)
-        } else if self.max.is_finite() {
-            Len::Px(self.max)
         } else {
-            Len::Auto
+            self.max.clone()
         };
         AxisSizes {
-            size: self.sizing,
-            min: Len::Px(self.min),
+            size: self.sizing.clone(),
+            min: self.min.clone(),
+            min_stated: self.min_stated,
             max,
         }
     }
 
     pub fn clamp_to(self, lo: f32, hi: f32) -> Self {
+        let clamp = |len: Len| match len {
+            Len::Px(value) => Len::Px(value.clamp(lo, hi)),
+            other => other,
+        };
         Self {
-            min: self.min.clamp(lo, hi),
+            min: clamp(self.min),
+            min_stated: self.min_stated,
             hint: self.hint.clamp(lo, hi),
-            max: self.max.clamp(lo, hi),
+            max: clamp(self.max),
             sizing: self.sizing,
         }
     }
@@ -135,7 +214,10 @@ impl From<AxisSize> for AxisSizes {
 }
 
 /// How a node takes spare space on an axis. Covers "fill parent" and "flex weight".
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+///
+/// Weights are continuous, so a flex-grow transition interpolates the factor rather
+/// than stepping through an integer.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Grow {
     /// Never grows beyond `hint`, yet still shrinks like every item (a declared floor stops it).
     #[default]
@@ -143,14 +225,14 @@ pub enum Grow {
     /// Takes all spare space (when it is the only grower) or shares equally.
     Yes,
     /// Takes spare space proportional to weight.
-    Flex(u16),
+    Flex(f32),
     /// Grows from a zero basis, so equal weights give equal sizes whatever the content is
     /// (CSS `flex: 1 1 0`); `Yes` and `Flex` grow *on top of* the content instead.
-    Split(u16),
+    Split(f32),
 }
 
 /// Per-axis layout demand of one node.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SizeClass {
     pub width: AxisSize,
     pub height: AxisSize,
@@ -178,8 +260,8 @@ impl SizeClass {
     }
 
     /// Both axes in the context-free vocabulary, leaving the declared fields untouched.
-    pub fn axes(self) -> (AxisSizes, AxisSizes) {
-        (self.width.into(), self.height.into())
+    pub fn axes(&self) -> (AxisSizes, AxisSizes) {
+        (self.width.sizes(), self.height.sizes())
     }
 }
 
@@ -192,6 +274,23 @@ pub enum Align {
     Start,
     Center,
     End,
+}
+
+/// How a flow or grid container distributes spare space along its main axis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JustifyContent {
+    /// The layout mode's default: flex-start for flex, stretch for grid.
+    #[default]
+    Normal,
+    Start,
+    End,
+    FlexStart,
+    FlexEnd,
+    Center,
+    Stretch,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
 }
 
 /// Positioning scheme; `Sticky` is not modelled yet.
@@ -212,7 +311,7 @@ pub enum Position {
 ///
 /// CSS resolves `left`/`right` against the containing block's width and `top`/`bottom`
 /// against its height; [`resolve`](Self::resolve) does the same.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LenInsets {
     pub left: Len,
     pub top: Len,
@@ -229,6 +328,14 @@ impl LenInsets {
         bottom: Len::Auto,
     };
 
+    /// Every side zero.
+    pub const ZERO: Self = Self::all(0.0);
+
+    /// Every side the same pixel length.
+    pub const fn all(px: f32) -> Self {
+        Self::new(Len::Px(px), Len::Px(px), Len::Px(px), Len::Px(px))
+    }
+
     pub const fn new(left: Len, top: Len, right: Len, bottom: Len) -> Self {
         Self {
             left,
@@ -239,21 +346,71 @@ impl LenInsets {
     }
 
     /// Resolve against a containing block size; an automatic or unresolvable edge is
-    pub fn resolve(self, cb: crate::geom::Size) -> Insets {
-        fn one(len: Len, avail: f32) -> f32 {
+    pub fn resolve(&self, cb: crate::foundation::geom::Size) -> Insets {
+        fn one(len: &Len, avail: f32) -> f32 {
+            len.resolve(Some(avail)).unwrap_or(AUTO)
+        }
+        Insets::new(
+            one(&self.left, cb.w),
+            one(&self.top, cb.h),
+            one(&self.right, cb.w),
+            one(&self.bottom, cb.h),
+        )
+    }
+
+    /// Resolve as a margin or padding edge.
+    ///
+    /// CSS resolves every percentage edge, including top and bottom, against the
+    /// containing block's **width**, not its height. An undeclared edge stays [`AUTO`]
+    /// so a margin can still centre; callers that cannot carry an automatic edge use
+    /// [`resolve_width_or_zero`](Self::resolve_width_or_zero).
+    pub fn resolve_width(&self, cb_width: f32) -> Insets {
+        fn one(len: &Len, avail: f32) -> f32 {
             match len {
                 Len::Auto => AUTO,
-                Len::Px(v) => v,
-                Len::Pct(p) if avail.is_finite() => avail * p / 100.0,
-                Len::Pct(_) => AUTO,
+                _ => len.resolve(Some(avail)).unwrap_or(0.0),
             }
         }
         Insets::new(
-            one(self.left, cb.w),
-            one(self.top, cb.h),
-            one(self.right, cb.w),
-            one(self.bottom, cb.h),
+            one(&self.left, cb_width),
+            one(&self.top, cb_width),
+            one(&self.right, cb_width),
+            one(&self.bottom, cb_width),
         )
+    }
+
+    /// Resolve a padding edge, where `auto` is not a legal value and reads as zero.
+    pub fn resolve_width_or_zero(&self, cb_width: f32) -> Insets {
+        fn one(len: &Len, avail: f32) -> f32 {
+            len.resolve(Some(avail)).unwrap_or(0.0)
+        }
+        Insets::new(
+            one(&self.left, cb_width),
+            one(&self.top, cb_width),
+            one(&self.right, cb_width),
+            one(&self.bottom, cb_width),
+        )
+    }
+
+    /// Grow the vertical edges by `px`.
+    ///
+    /// Optical line-box adjustments add pixels to a token's padding. A percentage edge
+    /// cannot absorb a pixel offset without `calc()`, which the subset does not carry, so
+    /// it keeps its declared value; every call site starts from pixel tokens.
+    pub fn grow_vertical_px(&mut self, px: f32) {
+        fn grow(len: &mut Len, px: f32) {
+            if let Len::Px(value) = len {
+                *value += px;
+            }
+        }
+        grow(&mut self.top, px);
+        grow(&mut self.bottom, px);
+    }
+}
+
+impl Default for LenInsets {
+    fn default() -> Self {
+        Self::ZERO
     }
 }
 
@@ -269,6 +426,43 @@ impl From<Insets> for LenInsets {
             one(inset.right),
             one(inset.bottom),
         )
+    }
+}
+
+impl From<f32> for LenInsets {
+    fn from(px: f32) -> Self {
+        Self::all(px)
+    }
+}
+
+impl From<(f32, f32)> for LenInsets {
+    /// Vertical, horizontal.
+    fn from((vertical, horizontal): (f32, f32)) -> Self {
+        Self::new(
+            Len::Px(horizontal),
+            Len::Px(vertical),
+            Len::Px(horizontal),
+            Len::Px(vertical),
+        )
+    }
+}
+
+impl From<(f32, f32, f32)> for LenInsets {
+    /// Top, horizontal, bottom.
+    fn from((top, horizontal, bottom): (f32, f32, f32)) -> Self {
+        Self::new(
+            Len::Px(horizontal),
+            Len::Px(top),
+            Len::Px(horizontal),
+            Len::Px(bottom),
+        )
+    }
+}
+
+impl From<(f32, f32, f32, f32)> for LenInsets {
+    /// Top, right, bottom, left.
+    fn from((top, right, bottom, left): (f32, f32, f32, f32)) -> Self {
+        Self::new(Len::Px(left), Len::Px(top), Len::Px(right), Len::Px(bottom))
     }
 }
 
@@ -303,7 +497,7 @@ impl Flow {
 ///
 /// An inset side of [`Len::Auto`] is not declared, so the solver derives it from the
 /// opposite side or from the static position.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Placement {
     pub position: Position,
     pub inset: LenInsets,
@@ -343,7 +537,7 @@ pub struct AxisSwitch {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Anchor {
     Node(crate::Id),
-    Point(crate::geom::Point),
+    Point(crate::foundation::geom::Point),
 }
 
 /// Which edge of the anchor the panel unfolds from.
@@ -363,16 +557,42 @@ pub enum OverlayAlign {
     End,
 }
 
+/// Where a viewport-anchored panel sits inside the window's logical viewport.
+///
+/// The pair is independent of a [`Side`]: a viewport panel has no element to unfold
+/// from, so both axes are stated directly. [`CENTER`](Self::CENTER) is the modal-dialog
+/// shape; `{ x: Center, y: End }` is the bottom sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewportAnchor {
+    pub x: OverlayAlign,
+    pub y: OverlayAlign,
+}
+
+impl ViewportAnchor {
+    pub const CENTER: Self = Self {
+        x: OverlayAlign::Center,
+        y: OverlayAlign::Center,
+    };
+    pub const TOP: Self = Self {
+        x: OverlayAlign::Center,
+        y: OverlayAlign::Start,
+    };
+    pub const BOTTOM: Self = Self {
+        x: OverlayAlign::Center,
+        y: OverlayAlign::End,
+    };
+}
+
 /// Which surface paints the panel an overlay declares.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Presentation {
-    /// The parent's surface, laid out against it and clamped into its viewport.
+    /// Prefer the parent surface. Descendants of host-managed panels prefer Platform.
     #[default]
     Parent,
-    /// A surface of the platform's own: measured here as content and placed against the
+    /// Prefer a surface of the platform's own: measured here as content and placed against the
     /// output the tree was given, because the surface must stand where the tree says.
     Platform,
-    /// A window of the platform's own rather than a popup: it carries its own frame, takes
+    /// Prefer a window of the platform's own rather than a popup: it carries its own frame, takes
     /// the keyboard like any window, and stands until the app stops declaring it. The rect
     /// is the panel's measured size, not a place the platform must hold it at.
     Window,
@@ -438,7 +658,7 @@ impl Fit {
 /// would give it the monitor's work area instead.
 pub fn place_anchored(
     anchor: Rect,
-    size: crate::geom::Size,
+    size: crate::foundation::geom::Size,
     side: Side,
     align: OverlayAlign,
     offset: f32,
@@ -477,10 +697,38 @@ pub fn place_anchored(
     rect
 }
 
+/// Place a panel against the viewport itself, for a surface with no element anchor.
+///
+/// The panel is first aligned inside the viewport on both axes, then slid back inside
+/// when `fit` allows it. A panel larger than the viewport lands at the viewport's origin.
+pub fn place_in_viewport(
+    viewport: Rect,
+    size: crate::foundation::geom::Size,
+    anchor: ViewportAnchor,
+    inset: f32,
+    fit: Fit,
+) -> Rect {
+    let inset = inset.max(0.0);
+    let left = viewport.min_x() + inset;
+    let top = viewport.min_y() + inset;
+    let width = (viewport.size.w - inset * 2.0).max(0.0);
+    let height = (viewport.size.h - inset * 2.0).max(0.0);
+    let x = along(left, width, size.w, anchor.x);
+    let y = along(top, height, size.h, anchor.y);
+    let mut rect = Rect::from_origin_size(crate::foundation::geom::Point::new(x, y), size);
+    if fit.slide_x {
+        rect.origin.x = slide(rect.origin.x, rect.size.w, left, left + width);
+    }
+    if fit.slide_y {
+        rect.origin.y = slide(rect.origin.y, rect.size.h, top, top + height);
+    }
+    rect
+}
+
 /// The placement the side, alignment and offset ask for, before any adjustment.
 fn preferred(
     anchor: Rect,
-    size: crate::geom::Size,
+    size: crate::foundation::geom::Size,
     side: Side,
     align: OverlayAlign,
     offset: f32,
@@ -503,7 +751,7 @@ fn preferred(
             along(anchor.min_y(), anchor.size.h, size.h, align),
         ),
     };
-    Rect::from_origin_size(crate::geom::Point::new(x, y), size)
+    Rect::from_origin_size(crate::foundation::geom::Point::new(x, y), size)
 }
 
 fn along(start: f32, span: f32, length: f32, align: OverlayAlign) -> f32 {
@@ -569,7 +817,7 @@ fn slide(value: f32, length: f32, low: f32, high: f32) -> f32 {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlatformPanel {
     /// The panel subtree's root, laid out in the parent tree.
-    pub node: crate::id::NodeId,
+    pub node: crate::foundation::id::NodeId,
     /// The anchor's rect, in the parent presentation's coordinates.
     pub anchor: Rect,
     /// The panel's own rect in those same coordinates, before any platform adjustment.
@@ -579,6 +827,12 @@ pub struct PlatformPanel {
     pub offset: f32,
     /// Whether the surface is a window rather than a popup.
     pub window: bool,
+    /// Whether the popup may request an input grab; passive descriptions never do.
+    pub interactive: bool,
+    /// Permit the compositor to resize and return geometry for content reflow.
+    pub constrain_to_bounds: bool,
+    /// Whether the window is modal over the surface that opened it.
+    pub modal: bool,
     /// The title a window surface carries; a popup never uses it.
     pub title: Option<String>,
 }
@@ -634,9 +888,15 @@ impl OverlayPlacement {
         self
     }
 
-    pub fn presentation(mut self, presentation: Presentation) -> Self {
+    /// Prefer a presentation, subject to host capability and surface inheritance.
+    pub fn prefer_presentation(mut self, presentation: Presentation) -> Self {
         self.presentation = presentation;
         self
+    }
+
+    /// Compatibility spelling for [`Self::prefer_presentation`].
+    pub fn presentation(self, presentation: Presentation) -> Self {
+        self.prefer_presentation(presentation)
     }
 }
 
@@ -656,14 +916,14 @@ pub enum Track {
     MinContent,
     /// The largest max-content of the items on this track.
     MaxContent,
-    /// The inner track repeated; an auto repeat counts how many fit the space.
-    Repeat(Repeat, Box<Track>),
+    /// A group of tracks repeated; an auto repeat counts how many groups fit the space.
+    Repeat(Repeat, Vec<Track>),
 }
 
 /// One bound of a `minmax()` track: a length or a share of the free space.
 ///
 /// A separate type because `Len` also sizes boxes and insets, where `fr` means nothing.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum TrackBound {
     Len(Len),
     Fr(f32),
@@ -723,17 +983,53 @@ pub struct GridArea {
     pub col_span: u32,
 }
 
-/// Box edges a node reserves around its content.
+/// Which box a declared dimension measures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BoxSizing {
+    #[default]
+    ContentBox,
+    BorderBox,
+}
+
+/// Box edges a node declares around its content.
 ///
-/// A declared size is a border box, unlike CSS's default `content-box`; a border paints inside
-/// that box as a stroke, so it takes no layout space. There is no border or box-sizing field.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// `sizing` selects the dimension's reference box; the default is content-box.
+/// `border` is an absolute width (CSS does not accept a percentage border) and is
+/// separate from the stroke a shape paints, so a node can reserve layout border space
+/// without drawing one. Padding and margin carry [`Len`]s so a percentage resolves
+/// against the containing block's width once layout knows it.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct BoxModel {
+    pub sizing: BoxSizing,
     /// Outside the border box; may be negative. Only shifts placement.
-    pub margin: crate::geom::Insets,
+    pub margin: LenInsets,
     /// The margin a flow parent uses when it stacked along its cross axis instead.
-    pub margin_alt: Option<crate::geom::Insets>,
-    pub padding: crate::geom::Insets,
+    pub margin_alt: Option<LenInsets>,
+    pub padding: LenInsets,
+    /// Inside the border box and outside the padding box. Reserves layout space.
+    pub border: crate::foundation::geom::Insets,
+}
+
+impl BoxModel {
+    /// Everything between the border box and the content box, resolved for a
+    /// containing block `cb_width` wide.
+    ///
+    /// Layout stores the result on the node, so paint, hit testing and content
+    /// placement read the same used values instead of resolving twice.
+    pub fn inset(&self, cb_width: f32) -> crate::foundation::geom::Insets {
+        let (p, b) = (self.padding.resolve_width_or_zero(cb_width), self.border);
+        crate::foundation::geom::Insets {
+            left: p.left + b.left,
+            top: p.top + b.top,
+            right: p.right + b.right,
+            bottom: p.bottom + b.bottom,
+        }
+    }
+
+    /// The margin these edges resolve to for a containing block `cb_width` wide.
+    pub fn resolved_margin(&self, cb_width: f32) -> crate::foundation::geom::Insets {
+        self.margin.resolve_width(cb_width)
+    }
 }
 
 /// What one container does with content that does not fit its box.
@@ -742,10 +1038,19 @@ pub enum Overflow {
     /// Content paints outside the box; this container contributes no clip.
     #[default]
     Visible,
+    /// Content is cut at the box. The box is not a scroll container, so its
+    /// automatic minimum size stays content-based.
+    Clip,
     /// Content is cut at the box.
     Hidden,
     /// Like `Hidden`, and the wheel may move the content inside the box.
     Scroll,
+}
+
+impl Overflow {
+    pub const fn is_scroll_container(self) -> bool {
+        matches!(self, Self::Hidden | Self::Scroll)
+    }
 }
 
 /// Per-axis overflow policy of one container; clipping is opt-in.
@@ -770,19 +1075,24 @@ impl Clip {
     pub fn scrolls(self) -> bool {
         self.x == Overflow::Scroll || self.y == Overflow::Scroll
     }
+
+    /// Whether either axis accepts programmatic scrolling, including hidden overflow.
+    pub fn is_scroll_container(self) -> bool {
+        self.x.is_scroll_container() || self.y.is_scroll_container()
+    }
 }
 
 /// Constraints handed down by a parent: `min` is a hard lower bound and `max` is the
 /// offered space; content larger than `max` overflows instead of shrinking below `min`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Constraints {
-    pub min: crate::geom::Size,
-    pub max: crate::geom::Size,
+    pub min: crate::foundation::geom::Size,
+    pub max: crate::foundation::geom::Size,
 }
 
 impl Constraints {
     /// Exactly `size`: `min == max == size`.
-    pub const fn tight(size: crate::geom::Size) -> Self {
+    pub const fn tight(size: crate::foundation::geom::Size) -> Self {
         Self {
             min: size,
             max: size,
@@ -790,9 +1100,9 @@ impl Constraints {
     }
 
     /// At most `max`: the floor is zero, so any smaller size is allowed.
-    pub const fn loose(max: crate::geom::Size) -> Self {
+    pub const fn loose(max: crate::foundation::geom::Size) -> Self {
         Self {
-            min: crate::geom::Size::ZERO,
+            min: crate::foundation::geom::Size::ZERO,
             max,
         }
     }
@@ -801,14 +1111,14 @@ impl Constraints {
 /// What one measurement call reports: the used size plus its intrinsic contributions.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MeasureResult {
-    pub size: crate::geom::Size,
+    pub size: crate::foundation::geom::Size,
     /// The narrowest the node can get without breaking its content.
-    pub min_content: crate::geom::Size,
+    pub min_content: crate::foundation::geom::Size,
     /// The size the node takes when nothing constrains it.
-    pub max_content: crate::geom::Size,
+    pub max_content: crate::foundation::geom::Size,
     /// What the content itself measured on each axis, before the axis sizing clamped it;
     /// a `Fit` (hug) axis settles on this clamped by the declared bounds.
-    pub content: crate::geom::Size,
+    pub content: crate::foundation::geom::Size,
     /// First baseline; 0 until the inline pass reports one (P4).
     pub baseline: f32,
 }
@@ -831,12 +1141,11 @@ pub struct LayoutStats {
 
 /// Pluggable layout engine.
 ///
-/// The built-in engine is a single deterministic measure pass (no second pass,
-/// no `request_discard`-style retry). A taffy-backed engine can be added later
-/// behind a feature flag.
+/// [`taffy::TaffyLayout`] solves normal and detached content with Taffy.
+/// [`engine::BuiltinLayout`] remains available for compatibility and reference use.
 pub trait LayoutEngine {
     /// Solve the store's layout, writing each node's geometry.
-    fn solve<S: crate::layout_engine::LayoutStore>(
+    fn solve<S: crate::layout::engine::LayoutStore>(
         &mut self,
         tree: &mut S,
         root: NodeIdLocal,
@@ -850,10 +1159,10 @@ pub trait LayoutEngine {
 }
 
 // Local alias so this module does not force a tree import in doc examples.
-pub use crate::id::NodeId as NodeIdLocal;
+pub use crate::foundation::id::NodeId as NodeIdLocal;
 
 /// Helper: the rect a child gets inside a parent's content box.
-pub fn place(parent_content: Rect, size: crate::geom::Size) -> Rect {
+pub fn place(parent_content: Rect, size: crate::foundation::geom::Size) -> Rect {
     Rect::from_origin_size(parent_content.origin, size)
 }
 
@@ -869,5 +1178,20 @@ mod tests {
         assert_eq!(hug.size, Sizing::Fit);
         assert_eq!(fill.size, Sizing::Stretch);
         assert_ne!(hug, fill);
+    }
+
+    /// A percentage bound cannot be flattened into the hint; it stays a `Len`.
+    #[test]
+    fn percentage_bounds_survive_the_context_free_form() {
+        let axis = AxisSize {
+            min: Len::Pct(10.0),
+            min_stated: true,
+            hint: 0.0,
+            max: Len::Pct(90.0),
+            sizing: Sizing::Fit,
+        };
+        let sizes = axis.sizes();
+        assert_eq!(sizes.min, Len::Pct(10.0));
+        assert_eq!(sizes.max, Len::Pct(90.0));
     }
 }

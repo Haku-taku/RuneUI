@@ -4,7 +4,7 @@
 //! (checkbox box, slider thumb, switch track) stay in the control's own spec.
 
 use crate::types::TextRole;
-use ui_core::geom::Insets;
+use ui_core::foundation::geom::Insets;
 
 /// The control kinds a pack may size; the index is the table row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

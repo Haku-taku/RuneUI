@@ -4,12 +4,14 @@
 //! atlas. Both emit premultiplied alpha so one blend equation covers both.
 
 use std::collections::{HashMap, HashSet};
-use ui_core::draw::{DrawList, GlyphPrim, ImageEntry, ImagePrim, PrimKind, RectPrim, ShadowPrim};
-use ui_core::effect::Effect;
-use ui_core::geom::Color;
+use ui_core::foundation::geom::Color;
+use ui_core::render::draw::{
+    DrawList, GlyphPrim, ImageEntry, ImagePrim, PrimKind, RectPrim, ShadowPrim, Transform,
+};
+use ui_core::render::effect::Effect;
 use ui_core::timed;
 
-use ui_core::draw::BackdropMaterial;
+use ui_core::render::draw::BackdropMaterial;
 
 /// Which program shades a blurred backdrop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,9 +64,9 @@ use crate::target::{RenderTarget, Target};
 fn upload_shapes(
     device: &mut dyn Device,
     p: &Program,
-    blend: &[ui_core::draw::BlendShape],
+    blend: &[ui_core::render::draw::BlendShape],
     count: u8,
-    node: ui_core::geom::Rect,
+    node: ui_core::foundation::geom::Rect,
     s: f32,
 ) {
     if count == 0 {
@@ -105,6 +107,8 @@ pub struct RenderStats {
     pub material_passes: u32,
     /// Image textures uploaded this frame; a cached `ImageEntry::id` does not count.
     pub image_uploads: u32,
+    /// Native images imported without a CPU pixel upload.
+    pub image_imports: u32,
     /// Soft shadows drawn this frame.
     pub shadows_drawn: u32,
     /// Image primitives drawn this frame.
@@ -137,7 +141,7 @@ struct Pass {
 /// What every layer push has to know about the frame being drawn.
 struct FrameTargets<'a> {
     /// Regions that changed; a cached subtree outside them keeps its pixels.
-    damage: &'a ui_core::damage::Damage,
+    damage: &'a ui_core::render::damage::Damage,
     /// The redraw band in render pixels; `None` means the whole frame was cleared.
     band: Option<[i32; 4]>,
     viewport: (f32, f32),
@@ -165,8 +169,8 @@ struct Chain {
 }
 
 /// A device-space band as a rect.
-fn rect_of([x, y, w, h]: [i32; 4]) -> ui_core::geom::Rect {
-    ui_core::geom::Rect::new(x as f32, y as f32, w as f32, h as f32)
+fn rect_of([x, y, w, h]: [i32; 4]) -> ui_core::foundation::geom::Rect {
+    ui_core::foundation::geom::Rect::new(x as f32, y as f32, w as f32, h as f32)
 }
 
 /// The band a frame may cull batches by.
@@ -176,7 +180,7 @@ fn rect_of([x, y, w, h]: [i32; 4]) -> ui_core::geom::Rect {
 /// them back on the next frame that does not redraw it.
 fn culling_band(
     band: Option<[i32; 4]>,
-    layers: &[ui_core::draw::LayerEntry],
+    layers: &[ui_core::render::draw::LayerEntry],
     stack: &[u32],
 ) -> Option<[i32; 4]> {
     let any_cached = stack.iter().any(|index| {
@@ -188,17 +192,20 @@ fn culling_band(
 }
 
 /// Whether the frame's band stays clear of a device rect, so nothing inside it changed.
-fn band_clear_of(band: Option<[i32; 4]>, bounds: ui_core::geom::Rect) -> bool {
+fn band_clear_of(band: Option<[i32; 4]>, bounds: ui_core::foundation::geom::Rect) -> bool {
     band_rect(band).is_some_and(|b| b.intersection(bounds).is_none())
 }
 
 /// The band as a device-space rect, for comparing against layer bounds.
-fn band_rect(band: Option<[i32; 4]>) -> Option<ui_core::geom::Rect> {
+fn band_rect(band: Option<[i32; 4]>) -> Option<ui_core::foundation::geom::Rect> {
     band.map(rect_of)
 }
 
 /// Whether this frame cleared the frame target over a device-space `bounds`.
-fn frame_cleared_over(band: Option<[i32; 4]>, bounds: Option<ui_core::geom::Rect>) -> bool {
+fn frame_cleared_over(
+    band: Option<[i32; 4]>,
+    bounds: Option<ui_core::foundation::geom::Rect>,
+) -> bool {
     match band_rect(band) {
         None => true,
         Some(b) => bounds.is_none_or(|r| b.intersects(r)),
@@ -233,11 +240,11 @@ struct ImageTexture {
     height: u32,
     /// The buffer this texture was uploaded from. Holding it keeps the address unique, so
     /// a later frame can tell "the same picture" from "a new one behind the same id".
-    data: std::sync::Arc<Vec<u8>>,
+    data: ui_core::render::draw::ImageSource,
     /// What the buffer held: a different description means a different conversion.
-    colour: ui_core::colour::ContentColour,
+    colour: ui_core::foundation::colour::ContentColour,
     /// The conversion the texture was built with; a switch re-uploads.
-    destination: ui_core::colour::Destination,
+    destination: ui_core::foundation::colour::Destination,
 }
 
 /// The texture one `ImagePrim` samples, resolved for the current frame.
@@ -248,12 +255,12 @@ struct FrameImage {
     height: u32,
     /// The filter this draw must set: a canvas texture serves every sampling, so its state
     /// cannot be baked in at upload the way a picture's is.
-    sampling: Option<ui_core::draw::Sampling>,
+    sampling: Option<ui_core::render::draw::Sampling>,
 }
 
 /// One canvas this frame draws: its pixels, or only the target it already holds.
 pub struct CanvasUpload<'a> {
-    pub id: ui_core::draw::CanvasId,
+    pub id: ui_core::render::draw::CanvasId,
     pub size: (u32, u32),
     /// `Some` when the app's version changed: paint it before the frame samples it.
     pub list: Option<&'a DrawList>,
@@ -277,22 +284,22 @@ pub struct GpuRenderer {
     /// (scale, offset) for the output transform; `None` keeps the buffer as sRGB.
     hdr: Option<[f32; 2]>,
     /// Which encoding the transform writes when it runs.
-    output_encoding: ui_core::colour::OutputEncoding,
+    output_encoding: ui_core::foundation::colour::OutputEncoding,
     /// The destination's peak as the frame stores it, in codes: a scrim hides light up to
     /// here, because past it the display shows the peak whatever the frame holds.
     peak_code: f32,
     /// What this renderer draws onto: the codes' range, its white and peak, and the tone
     /// curve. Content is converted for it, so a change invalidates every image texture.
-    destination: ui_core::colour::Destination,
+    destination: ui_core::foundation::colour::Destination,
     /// Precision of the frame and every layer target: follows the destination's range.
     target_format: crate::format::TargetFormat,
     /// sRGB -> output gamut, row-major; identity until a description is read.
     gamut: [[f32; 3]; 3],
     output_scratch: Option<Target>,
     /// Device-space bounds per nesting depth: the only region worth filtering or compositing.
-    layer_bounds: Vec<ui_core::geom::Rect>,
+    layer_bounds: Vec<ui_core::foundation::geom::Rect>,
     /// Device-space corner radii per depth, mirroring `layer_bounds`.
-    layer_radius: Vec<ui_core::geom::Corners>,
+    layer_radius: Vec<ui_core::foundation::geom::Corners>,
     /// Persistent frame buffer: the target rotates, so the accumulated frame lives here.
     frame: Option<Target>,
     /// Root of the active layer chain; `end_layer` composites depth 0 here.
@@ -318,17 +325,17 @@ pub struct GpuRenderer {
     /// Uploaded image textures keyed by picture and sampling; keys absent from a frame are
     /// freed. One picture drawn both ways holds two textures, because the filter is a
     /// property of the texture object.
-    image_textures: HashMap<(u64, ui_core::draw::Sampling), ImageTexture>,
+    image_textures: HashMap<(u64, ui_core::render::draw::Sampling), ImageTexture>,
     /// Canvas targets this frame draws, resolved to their textures before the main list.
     /// The filter is set at the draw, not at the texture, since one canvas serves both
     /// samplings.
-    canvas_images: HashMap<ui_core::draw::CanvasId, FrameImage>,
+    canvas_images: HashMap<ui_core::render::draw::CanvasId, FrameImage>,
     /// Canvas targets by id; one absent from a frame is freed with its texture.
-    canvas_targets: HashMap<ui_core::draw::CanvasId, CanvasTarget>,
+    canvas_targets: HashMap<ui_core::render::draw::CanvasId, CanvasTarget>,
     /// Image cache keys named anywhere this frame — the main list and every canvas list.
     /// Uploads are freed against this union, so a picture a canvas samples is not evicted
     /// by the frame that never names it.
-    frame_keys: HashSet<(u64, ui_core::draw::Sampling)>,
+    frame_keys: HashSet<(u64, ui_core::render::draw::Sampling)>,
     /// Textures resolved for the frame being drawn, parallel to `DrawList::images`.
     frame_images: Vec<FrameImage>,
     scale: f32,
@@ -347,9 +354,9 @@ impl GpuRenderer {
             layer_bounds: Vec::new(),
             layer_radius: Vec::new(),
             hdr: None,
-            output_encoding: ui_core::colour::OutputEncoding::Pq,
+            output_encoding: ui_core::foundation::colour::OutputEncoding::Pq,
             peak_code: 1.0,
-            destination: ui_core::colour::Destination::SDR,
+            destination: ui_core::foundation::colour::Destination::SDR,
             target_format: TargetFormat::Rgba8,
             gamut: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             output_scratch: None,
@@ -397,9 +404,9 @@ impl GpuRenderer {
     ///
     /// Both domains hold sRGB codes and blend in them; the range is what differs, and eight
     /// bits cannot hold light past white, so an extended destination always stores f16.
-    pub fn set_destination(&mut self, destination: ui_core::colour::Destination) {
+    pub fn set_destination(&mut self, destination: ui_core::foundation::colour::Destination) {
         self.destination = destination;
-        use ui_core::colour::{Domain, OutputEncoding};
+        use ui_core::foundation::colour::{Domain, OutputEncoding};
         let (hdr, encoding) = match destination.domain {
             Domain::Encoded => (None, OutputEncoding::Pq),
             Domain::Extended {
@@ -410,14 +417,15 @@ impl GpuRenderer {
             } => (
                 Some(match encoding {
                     OutputEncoding::Pq => [
-                        ui_core::colour::reference_scale(reference_nits),
-                        ui_core::colour::min_offset(min_nits),
+                        ui_core::foundation::colour::reference_scale(reference_nits),
+                        ui_core::foundation::colour::min_offset(min_nits),
                     ],
                     // scRGB's unit is 80 nits whatever the display's white is, so the
                     // scene's white is what has to be carried into it.
-                    OutputEncoding::ScRgb => {
-                        [reference_nits / ui_core::colour::SCRGB_WHITE_NITS, 0.0]
-                    }
+                    OutputEncoding::ScRgb => [
+                        reference_nits / ui_core::foundation::colour::SCRGB_WHITE_NITS,
+                        0.0,
+                    ],
                 }),
                 encoding,
             ),
@@ -430,7 +438,7 @@ impl GpuRenderer {
                 reference_nits,
                 peak_nits,
                 ..
-            } => ui_core::colour::TransferFunction::Srgb
+            } => ui_core::foundation::colour::TransferFunction::Srgb
                 .encode_extended(peak_nits / reference_nits.max(1.0)),
         };
         self.target_format = match destination.domain {
@@ -440,7 +448,7 @@ impl GpuRenderer {
     }
 
     /// What this renderer draws onto; a change needs every image texture rebuilt.
-    pub fn destination(&self) -> ui_core::colour::Destination {
+    pub fn destination(&self) -> ui_core::foundation::colour::Destination {
         self.destination
     }
 
@@ -545,7 +553,7 @@ impl GpuRenderer {
         target: &dyn RenderTarget,
         list: &DrawList,
     ) -> Result<RenderStats, GpuError> {
-        self.render_frame(device, target, list, &ui_core::damage::Damage::Full)
+        self.render_frame(device, target, list, &ui_core::render::damage::Damage::Full)
     }
 
     /// Render only `damage` into the persistent frame, then hand that band to `target`.
@@ -557,7 +565,7 @@ impl GpuRenderer {
         device: &mut dyn Device,
         target: &dyn RenderTarget,
         list: &DrawList,
-        damage: &ui_core::damage::Damage,
+        damage: &ui_core::render::damage::Damage,
     ) -> Result<RenderStats, GpuError> {
         self.render_frame_into(device, target, list, damage, &[])
     }
@@ -571,7 +579,7 @@ impl GpuRenderer {
         device: &mut dyn Device,
         target: &dyn RenderTarget,
         list: &DrawList,
-        damage: &ui_core::damage::Damage,
+        damage: &ui_core::render::damage::Damage,
         carry: &[[i32; 4]],
     ) -> Result<RenderStats, GpuError> {
         self.render_frame_with_canvases(device, target, list, damage, carry, &[])
@@ -586,7 +594,7 @@ impl GpuRenderer {
         device: &mut dyn Device,
         target: &dyn RenderTarget,
         list: &DrawList,
-        damage: &ui_core::damage::Damage,
+        damage: &ui_core::render::damage::Damage,
         carry: &[[i32; 4]],
         canvases: &[CanvasUpload<'_>],
     ) -> Result<RenderStats, GpuError> {
@@ -655,8 +663,8 @@ impl GpuRenderer {
         let backdrops = list.backdrop_order();
         let mut done = 0usize;
         timed!("gpu_upload", self.sync_images(device, list))?;
-        // Probe: `CRABSNAP_NO_CULL=1` draws every batch, so an A/B can price the culling.
-        let cull = std::env::var_os("CRABSNAP_NO_CULL").is_none();
+        // Probe: `UI_NO_CULL=1` draws every batch, so an A/B can price the culling.
+        let cull = std::env::var_os("UI_NO_CULL").is_none();
 
         for batch in list.plan_batches() {
             timed!(
@@ -681,7 +689,7 @@ impl GpuRenderer {
                 done += 1;
                 // Run here, before the frost node's own fill: everything the kernel reads
                 // was painted by earlier batches, and running later would smear its text.
-                if std::env::var("CRABSNAP_NO_BACKDROP").is_err() {
+                if std::env::var("UI_NO_BACKDROP").is_err() {
                     let (src, dst) = self.backdrop_pair(frame_tex, frame_fbo, &chain.stack);
                     timed!(
                         "gpu_backdrop",
@@ -693,7 +701,7 @@ impl GpuRenderer {
             // Skipping it saves the draw call, which the driver prices per call, not per pixel.
             if let Some(b) = band.filter(|_| cull) {
                 let s = self.scale.max(f32::EPSILON);
-                let area = ui_core::geom::Rect::new(
+                let area = ui_core::foundation::geom::Rect::new(
                     b[0] as f32 / s,
                     b[1] as f32 / s,
                     b[2] as f32 / s,
@@ -720,7 +728,7 @@ impl GpuRenderer {
         while done < backdrops.len() {
             let (_, entry) = backdrops[done];
             done += 1;
-            if std::env::var("CRABSNAP_NO_BACKDROP").is_err() {
+            if std::env::var("UI_NO_BACKDROP").is_err() {
                 let (src, dst) = self.backdrop_pair(frame_tex, frame_fbo, &chain.stack);
                 self.apply_backdrop(device, size, dst, src, entry, band)?;
             }
@@ -799,17 +807,17 @@ impl GpuRenderer {
     /// The device rect this frame redraws, or `None` for the whole surface.
     fn damage_band(
         &self,
-        damage: &ui_core::damage::Damage,
+        damage: &ui_core::render::damage::Damage,
         surface: (u32, u32),
         list: &DrawList,
     ) -> Option<[i32; 4]> {
-        if std::env::var_os("CRABSNAP_NO_PARTIAL").is_some() {
+        if std::env::var_os("UI_NO_PARTIAL").is_some() {
             return None;
         }
         if self.supersample > 1 || self.hdr.is_some() {
             return None;
         }
-        let full = ui_core::geom::Rect::new(
+        let full = ui_core::foundation::geom::Rect::new(
             0.0,
             0.0,
             surface.0 as f32 / self.scale.max(f32::EPSILON),
@@ -818,10 +826,14 @@ impl GpuRenderer {
         let rects = damage.rects(full);
         let (&first, rest) = rects.split_first()?;
         let bbox = rest.iter().fold(first, |acc, r| acc.union(*r));
-        let full_dev = ui_core::geom::Rect::new(0.0, 0.0, surface.0 as f32, surface.1 as f32);
+        let full_dev =
+            ui_core::foundation::geom::Rect::new(0.0, 0.0, surface.0 as f32, surface.1 as f32);
         // A frost re-reads the frame around its box, so a band reaching it must repaint it too;
         // `cover_readers` grows the band over the chain of readers that follows.
-        let frosts: Vec<(ui_core::geom::Rect, ui_core::geom::Rect)> = list
+        let frosts: Vec<(
+            ui_core::foundation::geom::Rect,
+            ui_core::foundation::geom::Rect,
+        )> = list
             .backdrop_order()
             .iter()
             .filter_map(|(_, e)| {
@@ -839,13 +851,13 @@ impl GpuRenderer {
 
     /// Device bounds of every layer whose chain reads its neighbours: a change inside one
     /// alters pixels the damage rect never named.
-    fn effect_readers(&self, list: &DrawList) -> Vec<ui_core::geom::Rect> {
+    fn effect_readers(&self, list: &DrawList) -> Vec<ui_core::foundation::geom::Rect> {
         let s = self.scale;
         list.layers
             .iter()
             .filter(|l| l.effects.iter().any(|e| !e.kernel.is_identity()))
             .map(|l| {
-                ui_core::geom::Rect::new(
+                ui_core::foundation::geom::Rect::new(
                     l.bounds.origin.x * s,
                     l.bounds.origin.y * s,
                     l.bounds.size.w * s,
@@ -893,8 +905,8 @@ impl GpuRenderer {
                 self.target_format,
             )?;
             let key = match self.output_encoding {
-                ui_core::colour::OutputEncoding::ScRgb => ProgramKey::OutputScRgb,
-                ui_core::colour::OutputEncoding::Pq => ProgramKey::OutputSrgb,
+                ui_core::foundation::colour::OutputEncoding::ScRgb => ProgramKey::OutputScRgb,
+                ui_core::foundation::colour::OutputEncoding::Pq => ProgramKey::OutputSrgb,
             };
             let p = self.program(device, key)?;
 
@@ -1007,7 +1019,7 @@ impl GpuRenderer {
         let (layer_w, layer_h, layer_tex) = (slot.width, slot.height, slot.tex);
 
         // Effects and compositing both stop at the layer's bounds; the rest is transparent.
-        let full = ui_core::geom::Rect::new(0.0, 0.0, viewport.0, viewport.1);
+        let full = ui_core::foundation::geom::Rect::new(0.0, 0.0, viewport.0, viewport.1);
         let bounds = self.layer_bounds.get(depth).copied().unwrap_or(full);
 
         // The layer was painted in full this frame, so its effects are recomputed in full:
@@ -1019,7 +1031,7 @@ impl GpuRenderer {
         let scaled: Vec<Effect> = effects
             .iter()
             .cloned()
-            .map(|e| ui_core::effect::on_grid(e, self.scale))
+            .map(|e| ui_core::render::effect::on_grid(e, self.scale))
             .collect();
         let effects_program = self.program(device, ProgramKey::Effects)?;
         let box_program = self.program(device, ProgramKey::Box)?;
@@ -1072,9 +1084,9 @@ impl GpuRenderer {
         depth: usize,
         tex: TextureId,
         viewport: (f32, f32),
-        cleared: Option<ui_core::geom::Rect>,
+        cleared: Option<ui_core::foundation::geom::Rect>,
     ) -> Result<(), GpuError> {
-        let full = ui_core::geom::Rect::new(0.0, 0.0, viewport.0, viewport.1);
+        let full = ui_core::foundation::geom::Rect::new(0.0, 0.0, viewport.0, viewport.1);
         let bounds = self.layer_bounds.get(depth).copied().unwrap_or(full);
         self.bind_parent(device, depth, viewport);
         let cut = bounds.intersection(full).and_then(|b| match cleared {
@@ -1089,7 +1101,7 @@ impl GpuRenderer {
             .layer_radius
             .get(depth)
             .copied()
-            .unwrap_or(ui_core::geom::Corners::all(0.0));
+            .unwrap_or(ui_core::foundation::geom::Corners::all(0.0));
 
         device.set_scissor(Some([scissor[0], scissor[1], scissor[2], scissor[3]]));
 
@@ -1117,7 +1129,7 @@ impl GpuRenderer {
         tex: TextureId,
         viewport: (f32, f32),
         rect: [f32; 4],
-        corners: ui_core::geom::Corners,
+        corners: ui_core::foundation::geom::Corners,
     ) -> Result<(), GpuError> {
         let p = self.program(device, ProgramKey::Layers)?;
         device.use_program(p.id);
@@ -1198,7 +1210,7 @@ impl GpuRenderer {
             tex,
             viewport,
             [0.0, 0.0, viewport.0, viewport.1],
-            ui_core::geom::Corners::all(0.0),
+            ui_core::foundation::geom::Corners::all(0.0),
         )?;
         self.stats.draw_calls += 1;
         Ok(())
@@ -1232,35 +1244,45 @@ impl GpuRenderer {
     }
 
     /// A dp rect on the render grid.
-    fn on_device(&self, r: ui_core::geom::Rect) -> ui_core::geom::Rect {
+    fn on_device(&self, r: ui_core::foundation::geom::Rect) -> ui_core::foundation::geom::Rect {
         let s = self.scale;
-        ui_core::geom::Rect::new(r.origin.x * s, r.origin.y * s, r.size.w * s, r.size.h * s)
+        ui_core::foundation::geom::Rect::new(
+            r.origin.x * s,
+            r.origin.y * s,
+            r.size.w * s,
+            r.size.h * s,
+        )
     }
 
     /// The device area a backdrop may write: its box narrowed by the node's own clip.
     fn backdrop_visible(
         &self,
-        entry: &ui_core::draw::BackdropEntry,
-    ) -> Option<ui_core::geom::Rect> {
+        entry: &ui_core::render::draw::BackdropEntry,
+    ) -> Option<ui_core::foundation::geom::Rect> {
         self.on_device(entry.rect)
             .intersection(self.on_device(entry.clip))
     }
 
     /// The device box a backdrop reads: its own rect grown by the kernel's reach.
-    fn backdrop_read(&self, entry: &ui_core::draw::BackdropEntry) -> ui_core::geom::Rect {
+    fn backdrop_read(
+        &self,
+        entry: &ui_core::render::draw::BackdropEntry,
+    ) -> ui_core::foundation::geom::Rect {
         let s = self.scale;
         let node = self.on_device(entry.rect);
-        let effect =
-            ui_core::effect::on_grid(ui_core::effect::Effect::box_blur(entry.sigma), self.scale);
+        let effect = ui_core::render::effect::on_grid(
+            ui_core::render::effect::Effect::box_blur(entry.sigma),
+            self.scale,
+        );
         // The kit lens shows a margin beyond its box; a plain blur reads only its kernel.
         let margin = match resolve(entry.material, self.material) {
-            Some(ui_core::draw::BackdropMaterial::LiquidGlass(k)) => {
+            Some(ui_core::render::draw::BackdropMaterial::LiquidGlass(k)) => {
                 (k.capture_size - 1.0).max(0.0) * 0.5 * node.size.w.max(node.size.h)
             }
             _ => 0.0,
         };
         let reach = effect.kernel.radius as f32 * 3.0 + margin + 2.0 * s;
-        ui_core::geom::Rect::new(
+        ui_core::foundation::geom::Rect::new(
             node.origin.x - reach,
             node.origin.y - reach,
             node.size.w + reach * 2.0,
@@ -1274,10 +1296,10 @@ impl GpuRenderer {
         size: (u32, u32),
         dst_fbo: TargetId,
         src_tex: TextureId,
-        entry: ui_core::draw::BackdropEntry,
+        entry: ui_core::render::draw::BackdropEntry,
         band: Option<[i32; 4]>,
     ) -> Result<(), GpuError> {
-        let full = ui_core::geom::Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
+        let full = ui_core::foundation::geom::Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
         let node = self.on_device(entry.rect);
         // Only the region this frame cleared may be composited: blending over the frost's
         // own output would apply it twice, and `damage_band` already grew the band over
@@ -1304,12 +1326,14 @@ impl GpuRenderer {
         // frame below level 0 any more; every one of them samples it at level 0.
         // Sigma is a visual radius: on the finer grid it must widen with the whole grid,
         // which is the display scale times the supersample.
-        let effect =
-            ui_core::effect::on_grid(ui_core::effect::Effect::box_blur(entry.sigma), self.scale);
+        let effect = ui_core::render::effect::on_grid(
+            ui_core::render::effect::Effect::box_blur(entry.sigma),
+            self.scale,
+        );
         let bounds = self
             .backdrop_read(&entry)
             .intersection(full)
-            .unwrap_or(ui_core::geom::Rect::ZERO);
+            .unwrap_or(ui_core::foundation::geom::Rect::ZERO);
         let effects_program = self.program(device, ProgramKey::Effects)?;
         let box_program = self.program(device, ProgramKey::Box)?;
         // A scrim filters nothing and the bound frame cannot be sampled, so its backdrop is a
@@ -1401,13 +1425,13 @@ impl GpuRenderer {
         device: &mut dyn Device,
         src: TextureId,
         viewport: (u32, u32),
-        node: ui_core::geom::Rect,
+        node: ui_core::foundation::geom::Rect,
         size: f32,
         scale: f32,
-    ) -> Result<(TextureId, ui_core::geom::Rect), GpuError> {
+    ) -> Result<(TextureId, ui_core::foundation::geom::Rect), GpuError> {
         let size = size.clamp(0.1, 4.0);
         let scale = scale.clamp(0.02, 4.0);
-        let region = ui_core::geom::Rect::new(
+        let region = ui_core::foundation::geom::Rect::new(
             node.origin.x + node.size.w * (1.0 - size) * 0.5,
             node.origin.y + node.size.h * (1.0 - size) * 0.5,
             node.size.w * size,
@@ -1449,7 +1473,7 @@ impl GpuRenderer {
         // undefined while the texture is still attached to the bound draw framebuffer.
         timed!(
             "gpu_lens_mip",
-            device.set_sampling(tex, ui_core::draw::Sampling::Smooth, true)
+            device.set_sampling(tex, ui_core::render::draw::Sampling::Smooth, true)
         );
 
         Ok((tex, region))
@@ -1462,9 +1486,9 @@ impl GpuRenderer {
         device: &mut dyn Device,
         size: (u32, u32),
         dst_fbo: TargetId,
-        node: ui_core::geom::Rect,
+        node: ui_core::foundation::geom::Rect,
         scissor: [i32; 4],
-        entry: ui_core::draw::BackdropEntry,
+        entry: ui_core::render::draw::BackdropEntry,
         filtered: TextureId,
     ) -> Result<(), GpuError> {
         let s = self.scale;
@@ -1545,14 +1569,14 @@ impl GpuRenderer {
             // The material's hole is measured from where the node is drawn, as its entry is.
             let hole = match material {
                 Some(BackdropMaterial::Scrim(s)) if !s.hole.is_empty() => {
-                    self.on_device(ui_core::geom::Rect::new(
+                    self.on_device(ui_core::foundation::geom::Rect::new(
                         entry.rect.origin.x + s.hole.origin.x,
                         entry.rect.origin.y + s.hole.origin.y,
                         s.hole.size.w,
                         s.hole.size.h,
                     ))
                 }
-                _ => ui_core::geom::Rect::ZERO,
+                _ => ui_core::foundation::geom::Rect::ZERO,
             };
             device.set_uniform_vec4(
                 u,
@@ -1714,26 +1738,31 @@ impl GpuRenderer {
             let (w, h) = (viewport.0 as u32, viewport.1 as u32);
             let entry = list.layers.get(index as usize);
             let cache = entry.and_then(|l| l.cache_key);
-            let bounds = entry.map_or(ui_core::geom::Rect::new(0.0, 0.0, 0.0, 0.0), |l| l.bounds);
-            let corners = entry.map_or(ui_core::geom::Corners::all(0.0), |l| l.radius);
+            let bounds = entry.map_or(
+                ui_core::foundation::geom::Rect::new(0.0, 0.0, 0.0, 0.0),
+                |l| l.bounds,
+            );
+            let corners = entry.map_or(ui_core::foundation::geom::Corners::all(0.0), |l| l.radius);
             let s = self.scale;
             // Record the layer's device-space bounds: effects and compositing stop there.
-            let node = ui_core::geom::Rect::new(
+            let node = ui_core::foundation::geom::Rect::new(
                 bounds.origin.x * s,
                 bounds.origin.y * s,
                 bounds.size.w * s,
                 bounds.size.h * s,
             );
             if self.layer_bounds.len() <= depth {
-                self.layer_bounds
-                    .resize(depth + 1, ui_core::geom::Rect::new(0.0, 0.0, 0.0, 0.0));
+                self.layer_bounds.resize(
+                    depth + 1,
+                    ui_core::foundation::geom::Rect::new(0.0, 0.0, 0.0, 0.0),
+                );
             }
             self.layer_bounds[depth] = node;
             if self.layer_radius.len() <= depth {
                 self.layer_radius
-                    .resize(depth + 1, ui_core::geom::Corners::all(0.0));
+                    .resize(depth + 1, ui_core::foundation::geom::Corners::all(0.0));
             }
-            self.layer_radius[depth] = ui_core::geom::Corners {
+            self.layer_radius[depth] = ui_core::foundation::geom::Corners {
                 tl: corners.tl * s,
                 tr: corners.tr * s,
                 br: corners.br * s,
@@ -1773,8 +1802,8 @@ impl GpuRenderer {
         &mut self,
         device: &mut dyn Device,
         key: u64,
-        damage: &ui_core::damage::Damage,
-        bounds: ui_core::geom::Rect,
+        damage: &ui_core::render::damage::Damage,
+        bounds: ui_core::foundation::geom::Rect,
         width: u32,
         height: u32,
     ) -> Result<bool, GpuError> {
@@ -1817,7 +1846,7 @@ impl GpuRenderer {
         device: &mut dyn Device,
         viewport: (f32, f32),
         data: &[f32],
-        clip: Option<ui_core::draw::ClipEntry>,
+        clip: Option<ui_core::render::draw::ClipEntry>,
     ) -> Result<(), GpuError> {
         let p = self.program(device, ProgramKey::Rects)?;
 
@@ -1838,7 +1867,7 @@ impl GpuRenderer {
         device: &mut dyn Device,
         viewport: (f32, f32),
         data: &[f32],
-        clip: Option<ui_core::draw::ClipEntry>,
+        clip: Option<ui_core::render::draw::ClipEntry>,
     ) -> Result<(), GpuError> {
         let p = self.program(device, ProgramKey::Sectors)?;
 
@@ -1858,7 +1887,7 @@ impl GpuRenderer {
         device: &mut dyn Device,
         viewport: (f32, f32),
         data: &[f32],
-        clip: Option<ui_core::draw::ClipEntry>,
+        clip: Option<ui_core::render::draw::ClipEntry>,
     ) -> Result<(), GpuError> {
         let p = self.program(device, ProgramKey::Ellipses)?;
 
@@ -1878,7 +1907,7 @@ impl GpuRenderer {
         device: &mut dyn Device,
         viewport: (f32, f32),
         data: &[f32],
-        clip: Option<ui_core::draw::ClipEntry>,
+        clip: Option<ui_core::render::draw::ClipEntry>,
     ) -> Result<(), GpuError> {
         let p = self.program(device, ProgramKey::Lines)?;
 
@@ -1898,7 +1927,7 @@ impl GpuRenderer {
         device: &mut dyn Device,
         viewport: (f32, f32),
         data: &[f32],
-        clip: Option<ui_core::draw::ClipEntry>,
+        clip: Option<ui_core::render::draw::ClipEntry>,
     ) -> Result<(), GpuError> {
         let Some(atlas_tex) = self.atlas_tex else {
             return Ok(());
@@ -1944,7 +1973,7 @@ impl GpuRenderer {
         &mut self,
         device: &mut dyn Device,
         list: &DrawList,
-        batch: &ui_core::draw::Batch,
+        batch: &ui_core::render::draw::Batch,
         pass: Pass,
         rect_data: &mut Vec<f32>,
         glyph_data: &mut Vec<f32>,
@@ -1956,7 +1985,12 @@ impl GpuRenderer {
                 let mut data: Vec<f32> = Vec::new();
                 for i in batch.range.start..batch.range.end {
                     if let Some(p) = list.prims.shadows.get(i as usize) {
-                        push_shadow(&mut data, p, self.scale);
+                        push_shadow(
+                            &mut data,
+                            p,
+                            self.scale,
+                            list.places.get(PrimKind::Shadow, i as usize),
+                        );
                     }
                 }
                 if !data.is_empty() {
@@ -2000,7 +2034,13 @@ impl GpuRenderer {
                     let mut data: Vec<f32> = Vec::new();
                     for i in start..end {
                         if let Some(p) = list.prims.images.get(i as usize) {
-                            push_image(&mut data, p, self.scale, (img.width, img.height));
+                            push_image(
+                                &mut data,
+                                p,
+                                self.scale,
+                                (img.width, img.height),
+                                list.places.get(PrimKind::Image, i as usize),
+                            );
                         }
                     }
                     if !data.is_empty() {
@@ -2026,7 +2066,12 @@ impl GpuRenderer {
             PrimKind::Rect => {
                 for i in batch.range.start..batch.range.end {
                     if let Some(p) = list.prims.rects.get(i as usize) {
-                        push_rect(rect_data, p, self.scale);
+                        push_rect(
+                            rect_data,
+                            p,
+                            self.scale,
+                            list.places.get(PrimKind::Rect, i as usize),
+                        );
                     }
                 }
                 if !rect_data.is_empty() {
@@ -2045,7 +2090,12 @@ impl GpuRenderer {
                 let mut data: Vec<f32> = Vec::new();
                 for i in batch.range.start..batch.range.end {
                     if let Some(p) = list.prims.sectors.get(i as usize) {
-                        push_sector(&mut data, p, self.scale);
+                        push_sector(
+                            &mut data,
+                            p,
+                            self.scale,
+                            list.places.get(PrimKind::Sector, i as usize),
+                        );
                     }
                 }
                 if !data.is_empty() {
@@ -2063,7 +2113,12 @@ impl GpuRenderer {
                 let mut data: Vec<f32> = Vec::new();
                 for i in batch.range.start..batch.range.end {
                     if let Some(p) = list.prims.ellipses.get(i as usize) {
-                        push_ellipse(&mut data, p, self.scale);
+                        push_ellipse(
+                            &mut data,
+                            p,
+                            self.scale,
+                            list.places.get(PrimKind::Ellipse, i as usize),
+                        );
                     }
                 }
                 if !data.is_empty() {
@@ -2081,7 +2136,12 @@ impl GpuRenderer {
                 let mut data: Vec<f32> = Vec::new();
                 for i in batch.range.start..batch.range.end {
                     if let Some(p) = list.prims.lines.get(i as usize) {
-                        push_line(&mut data, p, self.scale);
+                        push_line(
+                            &mut data,
+                            p,
+                            self.scale,
+                            list.places.get(PrimKind::Line, i as usize),
+                        );
                     }
                 }
                 if !data.is_empty() {
@@ -2101,10 +2161,22 @@ impl GpuRenderer {
                 let scissor = batch.clip.map(|c| device_scissor(c.rect, self.scale));
                 for i in batch.range.start..batch.range.end {
                     if let Some(p) = list.prims.glyphs.get(i as usize) {
-                        if scissor.is_some_and(|s| !glyph_hits_scissor(p, self.scale, s)) {
+                        if scissor.is_some_and(|s| {
+                            !glyph_hits_scissor(
+                                p,
+                                self.scale,
+                                list.places.get(PrimKind::Glyph, i as usize),
+                                s,
+                            )
+                        }) {
                             continue;
                         }
-                        push_glyph(glyph_data, p, self.scale);
+                        push_glyph(
+                            glyph_data,
+                            p,
+                            self.scale,
+                            list.places.get(PrimKind::Glyph, i as usize),
+                        );
                     }
                 }
                 if !glyph_data.is_empty() {
@@ -2253,13 +2325,13 @@ impl GpuRenderer {
         Ok(())
     }
 
-    /// Upload the frame's textures, reusing one GL texture per picture and sampling.
+    /// Upload or import frame images, reusing one texture per picture and sampling.
     fn sync_images(&mut self, device: &mut dyn Device, list: &DrawList) -> Result<(), GpuError> {
         self.frame_images.clear();
         for entry in &list.images {
             // A canvas is already a texture: the canvas pass rendered it, and its sampling
             // is a property of this draw rather than of an upload, so it has no cache key.
-            if let ui_core::draw::ImageSource::Canvas(id) = &entry.source {
+            if let ui_core::render::draw::ImageSource::Canvas(id) = &entry.source {
                 let img = self.canvas_images.get(id).copied().ok_or_else(|| {
                     GpuError::from(format!(
                         "canvas {id:?} is drawn but has no target this frame"
@@ -2277,7 +2349,7 @@ impl GpuRenderer {
             let identity = cached.map(|c| ImageIdentity {
                 width: c.width,
                 height: c.height,
-                data: c.data.as_ptr() as usize,
+                data: c.data.picture_id(),
                 colour: c.colour,
                 destination: c.destination,
             });
@@ -2290,29 +2362,64 @@ impl GpuRenderer {
                     sampling: None,
                 },
                 other => {
-                    let tex = match other {
-                        Some(tex) => tex,
-                        None => {
-                            let format = texture_format(self.destination);
-                            device.create_texture(entry.width, entry.height, format)?
+                    let previous_external = cached.is_some_and(|cached| {
+                        matches!(
+                            &cached.data,
+                            ui_core::render::draw::ImageSource::External(_)
+                        )
+                    });
+                    let tex = match &entry.source {
+                        ui_core::render::draw::ImageSource::External(image) => {
+                            if entry.colour != ui_core::foundation::colour::ContentColour::SDR {
+                                return Err(GpuError::Device(
+                                    "external images require premultiplied sRGB".into(),
+                                ));
+                            }
+                            let texture =
+                                device.import_image(image.as_ref(), entry.width, entry.height)?;
+                            device.set_sampling(texture, entry.sampling, false);
+                            if let Some(previous) = other {
+                                device.destroy_texture(previous);
+                            }
+                            self.stats.image_imports += 1;
+                            texture
+                        }
+                        _ => {
+                            let reusable = other.filter(|_| !previous_external);
+                            let texture = match reusable {
+                                Some(texture) => texture,
+                                None => device.create_texture(
+                                    entry.width,
+                                    entry.height,
+                                    texture_format(self.destination),
+                                )?,
+                            };
+                            if let Err(error) =
+                                upload_image(device, texture, entry, self.destination)
+                            {
+                                if reusable.is_none() {
+                                    device.destroy_texture(texture);
+                                }
+                                return Err(error);
+                            }
+                            if previous_external && let Some(previous) = other {
+                                device.destroy_texture(previous);
+                            }
+                            self.stats.image_uploads += 1;
+                            texture
                         }
                     };
-                    upload_image(device, tex, entry, self.destination)?;
-                    // A canvas entry above never reaches this branch, so the picture here
-                    // always has pixels.
-                    let data = entry.pixels().cloned().unwrap_or_default();
                     self.image_textures.insert(
                         key,
                         ImageTexture {
                             tex,
                             width: entry.width,
                             height: entry.height,
-                            data,
+                            data: entry.source.clone(),
                             colour: entry.colour,
                             destination: self.destination,
                         },
                     );
-                    self.stats.image_uploads += 1;
                     FrameImage {
                         tex,
                         width: entry.width,
@@ -2347,8 +2454,8 @@ impl GpuRenderer {
         viewport: (f32, f32),
         data: &[f32],
         texture: TextureId,
-        sampling: Option<ui_core::draw::Sampling>,
-        clip: Option<ui_core::draw::ClipEntry>,
+        sampling: Option<ui_core::render::draw::Sampling>,
+        clip: Option<ui_core::render::draw::ClipEntry>,
     ) -> Result<(), GpuError> {
         let p = self.program(device, ProgramKey::Images)?;
 
@@ -2376,7 +2483,7 @@ impl GpuRenderer {
         device: &mut dyn Device,
         viewport: (f32, f32),
         data: &[f32],
-        clip: Option<ui_core::draw::ClipEntry>,
+        clip: Option<ui_core::render::draw::ClipEntry>,
     ) -> Result<(), GpuError> {
         let p = self.program(device, ProgramKey::Shadows)?;
 
@@ -2397,10 +2504,10 @@ impl GpuRenderer {
     pub fn image_wrap(&self, device: &dyn Device, id: u64) -> Option<(Wrap, Wrap)> {
         let t = self
             .image_textures
-            .get(&(id, ui_core::draw::Sampling::Smooth))
+            .get(&(id, ui_core::render::draw::Sampling::Smooth))
             .or_else(|| {
                 self.image_textures
-                    .get(&(id, ui_core::draw::Sampling::Pixelated))
+                    .get(&(id, ui_core::render::draw::Sampling::Pixelated))
             })?;
         Some(device.texture_wrap(t.tex))
     }
@@ -2533,8 +2640,45 @@ impl GpuRenderer {
     }
 }
 
-/// Pack one shadow: rect, radius, colour, blur + dy, shape, surface edge.
-fn push_shadow(out: &mut Vec<f32>, p: &ShadowPrim, scale: f32) {
+/// Pack one shadow: rect, radius, colour, blur, offset, shape, surface edge.
+/// A primitive's affine folded with the device scale.
+///
+/// `None` means the geometry was already baked into device pixels; `Some`
+/// keeps the geometry in its own space and maps it in the shader.
+#[derive(Clone, Copy)]
+struct Place {
+    /// Geometry multiplier: the device scale when baked, one when affine.
+    k: f32,
+    m: [f32; 4],
+    t: [f32; 2],
+}
+
+impl Place {
+    fn new(place: Option<Transform>, scale: f32) -> Self {
+        match place {
+            None => Self {
+                k: scale,
+                m: [1.0, 0.0, 0.0, 1.0],
+                t: [0.0, 0.0],
+            },
+            Some(t) => Self {
+                k: 1.0,
+                m: [t.m11 * scale, t.m12 * scale, t.m21 * scale, t.m22 * scale],
+                t: [t.tx * scale, t.ty * scale],
+            },
+        }
+    }
+
+    fn push(self, out: &mut Vec<f32>) {
+        out.extend_from_slice(&[
+            self.m[0], self.m[1], self.m[2], self.m[3], self.t[0], self.t[1],
+        ]);
+    }
+}
+
+fn push_shadow(out: &mut Vec<f32>, p: &ShadowPrim, scale: f32, place: Option<Transform>) {
+    let place = Place::new(place, scale);
+    let scale = place.k;
     let r = p.rect;
     let (rgb, a) = split(p.colour);
     let rad = [
@@ -2546,13 +2690,19 @@ fn push_shadow(out: &mut Vec<f32>, p: &ShadowPrim, scale: f32) {
     // Corners may not exceed half the shorter side, or the SDF folds.
     let half = (r.size.w * scale).min(r.size.h * scale) * 0.5;
     let rad: Vec<f32> = rad.iter().map(|v| v.min(half).max(0.0)).collect();
-    let (edge, inset) = match p.bound {
+    let (edge, edge_corners, inset) = match p.bound {
         Some(bound) => (
             bound.rect,
-            matches!(bound.side, ui_core::draw::ShadowSide::Inset),
+            bound.corners,
+            matches!(bound.side, ui_core::render::draw::ShadowSide::Inset),
         ),
-        None => (ui_core::geom::Rect::ZERO, false),
+        None => (
+            ui_core::foundation::geom::Rect::ZERO,
+            ui_core::foundation::geom::Corners::ZERO,
+            false,
+        ),
     };
+    let edge_corners = edge_corners.clamp_to(edge.size);
     out.extend_from_slice(&[
         r.origin.x * scale,
         r.origin.y * scale,
@@ -2566,7 +2716,8 @@ fn push_shadow(out: &mut Vec<f32>, p: &ShadowPrim, scale: f32) {
         rgb[1],
         rgb[2],
         a,
-        (p.blur * scale).max(0.5),
+        p.blur * scale,
+        p.dx * scale,
         p.dy * scale,
         p.corners.shape.exponent(),
         p.ring * scale,
@@ -2574,11 +2725,18 @@ fn push_shadow(out: &mut Vec<f32>, p: &ShadowPrim, scale: f32) {
         edge.origin.y * scale,
         edge.size.w * scale,
         edge.size.h * scale,
+        edge_corners.tl * scale,
+        edge_corners.tr * scale,
+        edge_corners.br * scale,
+        edge_corners.bl * scale,
         if inset { 1.0 } else { 0.0 },
     ]);
+    place.push(out);
 }
 
-fn push_rect(out: &mut Vec<f32>, p: &RectPrim, scale: f32) {
+fn push_rect(out: &mut Vec<f32>, p: &RectPrim, scale: f32, place: Option<Transform>) {
+    let place = Place::new(place, scale);
+    let scale = place.k;
     let r = p.rect;
     // Same clamp as the CPU path: a radius over half the short side folds the SDF.
     let radius = p.radius.clamp_to(r.size);
@@ -2589,8 +2747,9 @@ fn push_rect(out: &mut Vec<f32>, p: &RectPrim, scale: f32) {
         Some(g) => {
             let (c, a) = split(g.to);
             let axis = match g.axis {
-                ui_core::draw::GradientAxis::Vertical => 0.0,
-                ui_core::draw::GradientAxis::Horizontal => 1.0,
+                ui_core::render::draw::GradientAxis::Vertical => 0.0,
+                ui_core::render::draw::GradientAxis::Horizontal => 1.0,
+                ui_core::render::draw::GradientAxis::Radial => 2.0,
             };
             ([c[0], c[1], c[2], a], axis, 1.0)
         }
@@ -2674,9 +2833,17 @@ fn push_rect(out: &mut Vec<f32>, p: &RectPrim, scale: f32) {
         fill_flip,
         border_flip,
     ]);
+    place.push(out);
 }
 
-fn push_sector(out: &mut Vec<f32>, p: &ui_core::draw::SectorPrim, scale: f32) {
+fn push_sector(
+    out: &mut Vec<f32>,
+    p: &ui_core::render::draw::SectorPrim,
+    scale: f32,
+    place: Option<Transform>,
+) {
+    let place = Place::new(place, scale);
+    let scale = place.k;
     let s = &p.sector;
     let (rgb, alpha) = split(p.colour);
     // The sweep is normalised here so the shader needs no negative-angle handling.
@@ -2694,9 +2861,17 @@ fn push_sector(out: &mut Vec<f32>, p: &ui_core::draw::SectorPrim, scale: f32) {
         alpha,
         f32::from(s.round_caps),
     ]);
+    place.push(out);
 }
 
-fn push_ellipse(out: &mut Vec<f32>, p: &ui_core::draw::EllipsePrim, scale: f32) {
+fn push_ellipse(
+    out: &mut Vec<f32>,
+    p: &ui_core::render::draw::EllipsePrim,
+    scale: f32,
+    place: Option<Transform>,
+) {
+    let place = Place::new(place, scale);
+    let scale = place.k;
     let (fill, fill_alpha) = split(p.fill);
     let (rgb, alpha) = split(p.colour);
     out.extend_from_slice(&[
@@ -2714,9 +2889,17 @@ fn push_ellipse(out: &mut Vec<f32>, p: &ui_core::draw::EllipsePrim, scale: f32) 
         rgb[2],
         alpha,
     ]);
+    place.push(out);
 }
 
-fn push_line(out: &mut Vec<f32>, p: &ui_core::draw::LinePrim, scale: f32) {
+fn push_line(
+    out: &mut Vec<f32>,
+    p: &ui_core::render::draw::LinePrim,
+    scale: f32,
+    place: Option<Transform>,
+) {
+    let place = Place::new(place, scale);
+    let scale = place.k;
     let (rgb, alpha) = split(p.colour);
     out.extend_from_slice(&[
         p.from.x * scale,
@@ -2729,6 +2912,7 @@ fn push_line(out: &mut Vec<f32>, p: &ui_core::draw::LinePrim, scale: f32) {
         rgb[2],
         alpha,
     ]);
+    place.push(out);
 }
 
 fn upload_atlas(
@@ -2752,11 +2936,13 @@ fn upload_atlas(
     // phase did not take, and a 1:1 tile still samples exact texels because fragment
     // centres land on texel centres. Each tile has a pixel of empty padding, so the blend
     // at its edge reaches only transparency.
-    device.set_sampling(tex, ui_core::draw::Sampling::Smooth, false);
+    device.set_sampling(tex, ui_core::render::draw::Sampling::Smooth, false);
     Ok(())
 }
 
-fn push_glyph(out: &mut Vec<f32>, p: &GlyphPrim, scale: f32) {
+fn push_glyph(out: &mut Vec<f32>, p: &GlyphPrim, scale: f32, place: Option<Transform>) {
+    let place = Place::new(place, scale);
+    let scale = place.k;
     let (rgb, alpha) = split(p.color);
     out.extend_from_slice(&[
         p.rect.origin.x * scale,
@@ -2772,25 +2958,43 @@ fn push_glyph(out: &mut Vec<f32>, p: &GlyphPrim, scale: f32) {
         rgb[2],
         alpha * p.alpha,
         match p.kind {
-            ui_core::draw::GlyphKind::Coverage => 0.0,
-            ui_core::draw::GlyphKind::Color => 1.0,
+            ui_core::render::draw::GlyphKind::Coverage => 0.0,
+            ui_core::render::draw::GlyphKind::Color => 1.0,
         },
     ]);
+    place.push(out);
 }
 
 /// Whether a glyph's device rect touches a device scissor `[x, y, w, h]`.
-fn glyph_hits_scissor(p: &GlyphPrim, scale: f32, scissor: [i32; 4]) -> bool {
-    let x0 = (p.rect.origin.x * scale).floor();
-    let y0 = (p.rect.origin.y * scale).floor();
-    let x1 = ((p.rect.origin.x + p.rect.size.w) * scale).ceil();
-    let y1 = ((p.rect.origin.y + p.rect.size.h) * scale).ceil();
+fn glyph_hits_scissor(
+    p: &GlyphPrim,
+    scale: f32,
+    place: Option<Transform>,
+    scissor: [i32; 4],
+) -> bool {
+    let bounds = match place {
+        Some(place) => place.apply_rect(p.rect),
+        None => p.rect,
+    };
+    let x0 = (bounds.origin.x * scale).floor();
+    let y0 = (bounds.origin.y * scale).floor();
+    let x1 = ((bounds.origin.x + bounds.size.w) * scale).ceil();
+    let y1 = ((bounds.origin.y + bounds.size.h) * scale).ceil();
     x1 > scissor[0] as f32
         && y1 > scissor[1] as f32
         && x0 < (scissor[0] + scissor[2]) as f32
         && y0 < (scissor[1] + scissor[3]) as f32
 }
 
-fn push_image(out: &mut Vec<f32>, p: &ImagePrim, scale: f32, tex: (u32, u32)) {
+fn push_image(
+    out: &mut Vec<f32>,
+    p: &ImagePrim,
+    scale: f32,
+    tex: (u32, u32),
+    place: Option<Transform>,
+) {
+    let place = Place::new(place, scale);
+    let scale = place.k;
     let r = p.rect;
     let corners = p.corners.clamp_to(r.size);
     // Normalised source rect; texels are never scaled, only the destination is.
@@ -2815,6 +3019,7 @@ fn push_image(out: &mut Vec<f32>, p: &ImagePrim, scale: f32, tex: (u32, u32)) {
         v1,
         p.corners.shape.exponent(),
     ]);
+    place.push(out);
 }
 
 /// What an uploaded texture was built from.
@@ -2823,8 +3028,8 @@ struct ImageIdentity {
     width: u32,
     height: u32,
     data: usize,
-    colour: ui_core::colour::ContentColour,
-    destination: ui_core::colour::Destination,
+    colour: ui_core::foundation::colour::ContentColour,
+    destination: ui_core::foundation::colour::Destination,
 }
 
 /// Whether the uploaded texture still holds `entry`'s picture as this frame needs it.
@@ -2837,7 +3042,7 @@ struct ImageIdentity {
 fn needs_upload(
     cached: Option<ImageIdentity>,
     entry: &ImageEntry,
-    destination: ui_core::colour::Destination,
+    destination: ui_core::foundation::colour::Destination,
 ) -> bool {
     match cached {
         Some(cached) => {
@@ -2891,7 +3096,7 @@ fn upload_image(
     device: &mut dyn Device,
     tex: TextureId,
     entry: &ImageEntry,
-    destination: ui_core::colour::Destination,
+    destination: ui_core::foundation::colour::Destination,
 ) -> Result<(), GpuError> {
     let texel_bytes = entry.colour.storage.bytes_per_texel();
     let needed = (entry.width as usize) * (entry.height as usize) * texel_bytes;
@@ -2942,8 +3147,12 @@ fn upload_image(
                     out.extend_from_slice(&half_bits(value).to_le_bytes());
                 }
             } else {
-                let premultiplied =
-                    [byte(r * alpha), byte(g * alpha), byte(b * alpha), byte(alpha)];
+                let premultiplied = [
+                    byte(r * alpha),
+                    byte(g * alpha),
+                    byte(b * alpha),
+                    byte(alpha),
+                ];
                 out.extend_from_slice(&premultiplied);
             }
         };
@@ -2968,10 +3177,10 @@ fn upload_image(
 }
 
 /// The frame's codes are sRGB on every surface; only an extended destination's need f16.
-fn texture_format(destination: ui_core::colour::Destination) -> TextureFormat {
+fn texture_format(destination: ui_core::foundation::colour::Destination) -> TextureFormat {
     match destination.domain {
-        ui_core::colour::Domain::Encoded => TextureFormat::Rgba8,
-        ui_core::colour::Domain::Extended { .. } => TextureFormat::Rgba16F,
+        ui_core::foundation::colour::Domain::Encoded => TextureFormat::Rgba8,
+        ui_core::foundation::colour::Domain::Extended { .. } => TextureFormat::Rgba16F,
     }
 }
 
@@ -2984,7 +3193,7 @@ fn split(c: Color) -> ([f32; 3], f32) {
 fn set_clip_uniforms(
     device: &mut dyn Device,
     program: &Program,
-    clip: Option<ui_core::draw::ClipEntry>,
+    clip: Option<ui_core::render::draw::ClipEntry>,
     scale: f32,
 ) {
     // Must run with `program` current: setting a uniform with no program bound is
@@ -3051,7 +3260,7 @@ pub fn partial_frames() -> (u64, u64) {
 
 fn set_scissor(
     device: &mut dyn Device,
-    clip: Option<ui_core::geom::Rect>,
+    clip: Option<ui_core::foundation::geom::Rect>,
     scale: f32,
     viewport: (f32, f32),
     band: Option<[i32; 4]>,
@@ -3107,8 +3316,11 @@ fn intersect_scissor(a: [i32; 4], b: [i32; 4]) -> Option<[i32; 4]> {
 /// the frame and a layer kernel re-reads its layer, so a change near either moves more pixels.
 fn cover_readers(
     mut b: [i32; 4],
-    frosts: &[(ui_core::geom::Rect, ui_core::geom::Rect)],
-    effects: &[ui_core::geom::Rect],
+    frosts: &[(
+        ui_core::foundation::geom::Rect,
+        ui_core::foundation::geom::Rect,
+    )],
+    effects: &[ui_core::foundation::geom::Rect],
 ) -> [i32; 4] {
     let passes = frosts.len() + effects.len();
     for _ in 0..=passes {
@@ -3152,15 +3364,15 @@ fn cover_readers(
 /// Damage arrives in logical units and a layer's bounds are the target's device pixels, so
 /// the two must be compared in one space.
 fn damage_reaches(
-    damage: &ui_core::damage::Damage,
-    bounds: ui_core::geom::Rect,
+    damage: &ui_core::render::damage::Damage,
+    bounds: ui_core::foundation::geom::Rect,
     scale: f32,
 ) -> bool {
     match damage {
-        ui_core::damage::Damage::None => false,
-        ui_core::damage::Damage::Full => true,
-        ui_core::damage::Damage::Rects(rects) => rects.iter().any(|r| {
-            ui_core::geom::Rect::new(
+        ui_core::render::damage::Damage::None => false,
+        ui_core::render::damage::Damage::Full => true,
+        ui_core::render::damage::Damage::Rects(rects) => rects.iter().any(|r| {
+            ui_core::foundation::geom::Rect::new(
                 r.origin.x * scale,
                 r.origin.y * scale,
                 r.size.w * scale,
@@ -3171,7 +3383,7 @@ fn damage_reaches(
     }
 }
 
-pub(crate) fn device_scissor(r: ui_core::geom::Rect, scale: f32) -> [i32; 4] {
+pub(crate) fn device_scissor(r: ui_core::foundation::geom::Rect, scale: f32) -> [i32; 4] {
     let x0 = (r.origin.x * scale).floor().max(0.0);
     let y0 = (r.origin.y * scale).floor().max(0.0);
     let x1 = ((r.origin.x + r.size.w) * scale).ceil().max(0.0);
@@ -3197,17 +3409,155 @@ pub fn as_bytes(data: &[f32]) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
+    use crate::{ProgramId, UniformSlot};
+
+    #[derive(Debug)]
+    struct ForeignImage;
+    impl ui_core::render::draw::ExternalImage for ForeignImage {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[derive(Default)]
+    struct ImageDevice {
+        next: u64,
+        imported: usize,
+        uploaded: usize,
+        destroyed: Vec<TextureId>,
+        refuse: bool,
+    }
+
+    impl Device for ImageDevice {
+        fn import_image(
+            &mut self,
+            _: &dyn ui_core::render::draw::ExternalImage,
+            _: u32,
+            _: u32,
+        ) -> Result<TextureId, GpuError> {
+            if self.refuse {
+                return Err(GpuError::Device("injected import failure".into()));
+            }
+            self.next += 1;
+            self.imported += 1;
+            Ok(TextureId(self.next))
+        }
+        fn create_texture(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: TextureFormat,
+        ) -> Result<TextureId, GpuError> {
+            self.next += 1;
+            Ok(TextureId(self.next))
+        }
+        fn upload_texture(&mut self, _: TextureId, _: u32, _: u32, _: TextureFormat, _: &[u8]) {
+            self.uploaded += 1;
+        }
+        fn destroy_texture(&mut self, texture: TextureId) {
+            self.destroyed.push(texture);
+        }
+        fn create_program(&mut self, _: ProgramKey) -> Result<ProgramId, GpuError> {
+            unreachable!("image sync compiles no program")
+        }
+        fn uniform(&self, _: ProgramId, _: &str) -> Option<UniformSlot> {
+            None
+        }
+        fn create_target(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: TargetFormat,
+        ) -> Result<(TargetId, TextureId), GpuError> {
+            unreachable!("image sync allocates no target")
+        }
+        fn resize_target(&mut self, _: TargetId, _: u32, _: u32, _: TargetFormat) {}
+        fn texture_wrap(&self, _: TextureId) -> (Wrap, Wrap) {
+            (Wrap::Clamp, Wrap::Clamp)
+        }
+        fn set_sampling(&mut self, _: TextureId, _: ui_core::render::draw::Sampling, _: bool) {}
+        fn bind_target(&mut self, _: Option<TargetId>) {}
+        fn set_viewport(&mut self, _: u32, _: u32) {}
+        fn set_scissor(&mut self, _: Option<[i32; 4]>) {}
+        fn set_blend(&mut self, _: bool) {}
+        fn set_clear_color(&mut self, _: [f32; 4]) {}
+        fn clear(&mut self) {}
+        fn use_program(&mut self, _: ProgramId) {}
+        fn bind_texture(&mut self, _: u32, _: Option<TextureId>) {}
+        fn set_uniform_f32(&mut self, _: UniformSlot, _: f32) {}
+        fn set_uniform_i32(&mut self, _: UniformSlot, _: i32) {}
+        fn set_uniform_vec2(&mut self, _: UniformSlot, _: [f32; 2]) {}
+        fn set_uniform_vec4(&mut self, _: UniformSlot, _: [f32; 4]) {}
+        fn set_uniform_vec4_slice(&mut self, _: UniformSlot, _: &[f32]) {}
+        fn set_uniform_f32_slice(&mut self, _: UniformSlot, _: &[f32]) {}
+        fn set_uniform_mat3(&mut self, _: UniformSlot, _: &[f32; 9]) {}
+        fn set_uniform_mat4(&mut self, _: UniformSlot, _: &[f32; 16]) {}
+        fn draw_instanced(&mut self, _: ProgramId, _: &[u8]) -> Result<(), GpuError> {
+            unreachable!("image sync draws no primitives")
+        }
+        fn blit(&mut self, _: TargetId, _: TargetId, _: [i32; 4]) {}
+        fn read_pixels(&mut self, _: TargetId, _: u32, _: u32) -> Vec<u8> {
+            unreachable!("image sync performs no readback")
+        }
+        fn finish(&mut self) {}
+    }
+
+    #[test]
+    fn external_frames_import_once_replace_without_upload_and_keep_old_on_failure() {
+        use ui_core::render::draw::ImageSource;
+        let image = std::sync::Arc::new(ForeignImage);
+        let weak = std::sync::Arc::downgrade(&image);
+        let mut list = DrawList::new(ui_core::Rect::new(0.0, 0.0, 10.0, 10.0));
+        list.push_image(ImageEntry {
+            id: 1,
+            width: 1,
+            height: 1,
+            source: ImageSource::External(image),
+            colour: ui_core::foundation::colour::ContentColour::SDR,
+            sampling: Default::default(),
+        });
+        let mut device = ImageDevice::default();
+        let mut renderer = GpuRenderer::new(&mut device).unwrap();
+        renderer.sync_images(&mut device, &list).unwrap();
+        renderer.sync_images(&mut device, &list).unwrap();
+        assert_eq!((device.imported, device.uploaded), (1, 0));
+        list.images[0].source = ImageSource::External(std::sync::Arc::new(ForeignImage));
+        device.refuse = true;
+        assert!(renderer.sync_images(&mut device, &list).is_err());
+        assert!(device.destroyed.is_empty());
+        assert!(
+            weak.upgrade().is_some(),
+            "cache retains previous frame on failure"
+        );
+        device.refuse = false;
+        renderer.sync_images(&mut device, &list).unwrap();
+        assert!(weak.upgrade().is_none());
+        assert_eq!(device.destroyed, [TextureId(1)]);
+        list.images[0].source = ImageSource::Pixels(std::sync::Arc::new(vec![255; 4]));
+        renderer.sync_images(&mut device, &list).unwrap();
+        assert_eq!((device.imported, device.uploaded), (2, 1));
+        assert_eq!(device.destroyed, [TextureId(1), TextureId(2)]);
+        list.images[0].source = ImageSource::External(std::sync::Arc::new(ForeignImage));
+        renderer.sync_images(&mut device, &list).unwrap();
+        renderer.frame_keys.clear();
+        renderer.evict_images(&mut device);
+        assert_eq!(
+            device.destroyed,
+            [TextureId(1), TextureId(2), TextureId(3), TextureId(4)]
+        );
+        assert_eq!(renderer.stats.image_imports, 3);
+    }
 
     /// Two frosts that reach each other must settle, not pull the band back and forth.
     #[test]
     fn a_band_shared_by_two_reaching_frosts_settles() {
         let left = (
-            ui_core::geom::Rect::new(722.0, 462.0, 350.0, 256.0),
-            ui_core::geom::Rect::new(772.0, 512.0, 250.0, 156.0),
+            ui_core::foundation::geom::Rect::new(722.0, 462.0, 350.0, 256.0),
+            ui_core::foundation::geom::Rect::new(772.0, 512.0, 250.0, 156.0),
         );
         let right = (
-            ui_core::geom::Rect::new(1020.0, 486.0, 302.0, 208.0),
-            ui_core::geom::Rect::new(1046.0, 512.0, 250.0, 156.0),
+            ui_core::foundation::geom::Rect::new(1020.0, 486.0, 302.0, 208.0),
+            ui_core::foundation::geom::Rect::new(1046.0, 512.0, 250.0, 156.0),
         );
         assert_eq!(
             cover_readers([1046, 512, 522, 342], &[left, right], &[]),
@@ -3231,7 +3581,7 @@ mod tests {
         );
     }
     use super::*;
-    use ui_core::geom::{Color, Corners, Rect};
+    use ui_core::foundation::geom::{Color, Corners, Rect};
 
     fn rect_prim(fill: Color) -> RectPrim {
         RectPrim {
@@ -3248,12 +3598,30 @@ mod tests {
     #[test]
     fn rect_instance_fields_land_at_the_shader_offsets() {
         let mut out = Vec::new();
-        push_rect(&mut out, &rect_prim(Color::from_rgba8(51, 102, 153, 204)), 1.0);
+        push_rect(
+            &mut out,
+            &rect_prim(Color::from_rgba8(51, 102, 153, 204)),
+            1.0,
+            None,
+        );
         // Layout: rect(0..4), radius(4..8), fill(8..12), border(12..16).
         assert_eq!(&out[0..4], &[10.0, 20.0, 30.0, 40.0]);
         assert_eq!(&out[4..8], &[4.0, 4.0, 4.0, 4.0]);
         let c = Color::from_rgba8(51, 102, 153, 204);
         assert_eq!(&out[8..12], &[c.r, c.g, c.b, c.a]);
+        let mut radial = rect_prim(c);
+        radial.gradient = Some(
+            ui_core::render::draw::Gradient::new(
+                c,
+                Color { a: 0.0, ..c },
+                ui_core::render::draw::GradientAxis::Radial,
+            )
+            .with_stops(0.65, 1.0),
+        );
+        out.clear();
+        push_rect(&mut out, &radial, 1.0, None);
+        assert_eq!(&out[22..26], &[c.r, c.g, c.b, 0.0]);
+        assert_eq!(&out[26..30], &[2.0, 1.0, 0.65, 1.0]);
     }
 
     #[test]
@@ -3261,23 +3629,23 @@ mod tests {
         // A canvas or a video keeps its id and hands over new pixels at the same size: a
         // size-only check would keep the first picture on the GPU for the life of the run.
         let data = std::sync::Arc::new(vec![1u8, 2, 3, 255]);
-        let entry = |data: &std::sync::Arc<Vec<u8>>| ui_core::draw::ImageEntry {
+        let entry = |data: &std::sync::Arc<Vec<u8>>| ui_core::render::draw::ImageEntry {
             id: 5,
             width: 1,
             height: 1,
-            source: ui_core::draw::ImageSource::Pixels(data.clone()),
-            colour: ui_core::colour::ContentColour::SDR,
-            sampling: ui_core::draw::Sampling::Smooth,
+            source: ui_core::render::draw::ImageSource::Pixels(data.clone()),
+            colour: ui_core::foundation::colour::ContentColour::SDR,
+            sampling: ui_core::render::draw::Sampling::Smooth,
         };
         let first = entry(&data);
         let uploaded = ImageIdentity {
             width: 1,
             height: 1,
             data: data.as_ptr() as usize,
-            colour: ui_core::colour::ContentColour::SDR,
-            destination: ui_core::colour::Destination::SDR,
+            colour: ui_core::foundation::colour::ContentColour::SDR,
+            destination: ui_core::foundation::colour::Destination::SDR,
         };
-        let sdr = ui_core::colour::Destination::SDR;
+        let sdr = ui_core::foundation::colour::Destination::SDR;
         assert!(
             !needs_upload(Some(uploaded), &first, sdr),
             "the same buffer is not uploaded twice"
@@ -3301,11 +3669,11 @@ mod tests {
         );
         // The same bytes mean different colours under another description or in another
         // domain, so neither may leave the old texture in place.
-        let pq = ui_core::colour::ContentColour {
-            storage: ui_core::colour::PixelStorage::Packed10,
-            ..ui_core::colour::ContentColour::SDR
+        let pq = ui_core::foundation::colour::ContentColour {
+            storage: ui_core::foundation::colour::PixelStorage::Packed10,
+            ..ui_core::foundation::colour::ContentColour::SDR
         };
-        let described = ui_core::draw::ImageEntry {
+        let described = ui_core::render::draw::ImageEntry {
             colour: pq,
             ..first.clone()
         };
@@ -3313,14 +3681,14 @@ mod tests {
             needs_upload(Some(uploaded), &described, sdr),
             "a new description must reach the GPU"
         );
-        let hdr = ui_core::colour::Destination {
-            domain: ui_core::colour::Domain::Extended {
+        let hdr = ui_core::foundation::colour::Destination {
+            domain: ui_core::foundation::colour::Domain::Extended {
                 reference_nits: 203.0,
                 min_nits: 0.0,
                 peak_nits: 417.0,
-                encoding: ui_core::colour::OutputEncoding::Pq,
+                encoding: ui_core::foundation::colour::OutputEncoding::Pq,
             },
-            tone: ui_core::colour::ToneMapping::Bt2390,
+            tone: ui_core::foundation::colour::ToneMapping::Bt2390,
         };
         assert!(
             needs_upload(Some(uploaded), &first, hdr),
@@ -3333,7 +3701,7 @@ mod tests {
         // The cull may only skip work that cannot write into the damaged band. A cached
         // layer is cleared, redrawn and stored as a whole, so a culled batch leaves a hole
         // that the next frame reusing the cache composites back onto the screen.
-        let layer = |cache_key| ui_core::draw::LayerEntry {
+        let layer = |cache_key| ui_core::render::draw::LayerEntry {
             bounds: Rect::new(0.0, 0.0, 200.0, 200.0),
             effects: Vec::new(),
             radius: Corners::all(0.0),
@@ -3380,18 +3748,28 @@ mod tests {
         // box is (100, 50, 50, 50): comparing the two without converting says "clean", and
         // the cached layer keeps showing the content it was first drawn with.
         let bounds = Rect::new(200.0, 100.0, 100.0, 100.0);
-        let inside = ui_core::damage::Damage::Rects(vec![Rect::new(120.0, 60.0, 10.0, 10.0)]);
+        let inside =
+            ui_core::render::damage::Damage::Rects(vec![Rect::new(120.0, 60.0, 10.0, 10.0)]);
         assert!(
             damage_reaches(&inside, bounds, 2.0),
             "device (240,120) is inside"
         );
-        let outside = ui_core::damage::Damage::Rects(vec![Rect::new(10.0, 10.0, 10.0, 10.0)]);
+        let outside =
+            ui_core::render::damage::Damage::Rects(vec![Rect::new(10.0, 10.0, 10.0, 10.0)]);
         assert!(
             !damage_reaches(&outside, bounds, 2.0),
             "device (20,20) is outside"
         );
-        assert!(damage_reaches(&ui_core::damage::Damage::Full, bounds, 2.0));
-        assert!(!damage_reaches(&ui_core::damage::Damage::None, bounds, 2.0));
+        assert!(damage_reaches(
+            &ui_core::render::damage::Damage::Full,
+            bounds,
+            2.0
+        ));
+        assert!(!damage_reaches(
+            &ui_core::render::damage::Damage::None,
+            bounds,
+            2.0
+        ));
     }
 
     #[test]
@@ -3403,23 +3781,26 @@ mod tests {
             atlas: Rect::new(0.0, 0.0, 10.0, 10.0),
             alpha: 1.0,
             color: Color::BLACK,
-            kind: ui_core::draw::GlyphKind::Coverage,
+            kind: ui_core::render::draw::GlyphKind::Coverage,
         };
         let scissor = device_scissor(Rect::new(10.0, 0.0, 20.0, 20.0), 2.0);
         assert_eq!(scissor, [20, 0, 40, 40]);
         assert!(
-            !glyph_hits_scissor(&glyph(0.0), 2.0, scissor),
+            !glyph_hits_scissor(&glyph(0.0), 2.0, None, scissor),
             "entirely left"
         );
         assert!(
-            !glyph_hits_scissor(&glyph(40.0), 2.0, scissor),
+            !glyph_hits_scissor(&glyph(40.0), 2.0, None, scissor),
             "entirely right"
         );
         assert!(
-            glyph_hits_scissor(&glyph(5.0), 2.0, scissor),
+            glyph_hits_scissor(&glyph(5.0), 2.0, None, scissor),
             "straddling the left edge"
         );
-        assert!(glyph_hits_scissor(&glyph(20.0), 2.0, scissor), "inside");
+        assert!(
+            glyph_hits_scissor(&glyph(20.0), 2.0, None, scissor),
+            "inside"
+        );
     }
 
     fn image_prim(src: Rect, corners: Corners) -> ImagePrim {
@@ -3441,6 +3822,7 @@ mod tests {
             &image_prim(Rect::new(16.0, 8.0, 16.0, 16.0), Corners::ZERO),
             1.0,
             (64, 32),
+            None,
         );
         assert_eq!(&out[8..12], &[0.25, 0.25, 0.5, 0.75]);
     }

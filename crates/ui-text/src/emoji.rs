@@ -31,7 +31,7 @@ pub fn presentation(cluster: &str) -> EmojiPresentationStyle {
 /// and its digits are empty keycap components that draw nothing.
 pub fn uniform_presentation(text: &str) -> Option<bool> {
     let mut seen: Option<bool> = None;
-    for (_, cluster) in ui_core::grapheme::clusters(text) {
+    for (_, cluster) in ui_core::text::grapheme::clusters(text) {
         let emoji = asks_emoji(cluster);
         match seen {
             Some(prev) if prev != emoji => return None,

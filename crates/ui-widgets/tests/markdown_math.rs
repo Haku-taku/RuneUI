@@ -1,8 +1,8 @@
 //! A display formula inside a Markdown document edits in place, and the document stays one
 //! buffer: the edit arrives as one `Change::Text` holding the whole (spliced) source.
 
-use ui_core::change::Change;
-use ui_core::geom::{Color, Point};
+use ui_core::foundation::geom::{Color, Point};
+use ui_core::input::change::Change;
 use ui_core::{Event, Id, NodeData, PointerButton};
 use ui_platform::{App, AppLoop, Element};
 
@@ -57,11 +57,11 @@ impl App for Page {
 }
 
 /// The first formula node in the tree, wherever the document placed it.
-fn math_node<A: App>(loop_: &AppLoop<A>) -> Option<(Id, ui_core::geom::Rect)> {
+fn math_node<A: App>(loop_: &AppLoop<A>) -> Option<(Id, ui_core::foundation::geom::Rect)> {
     fn walk<A: App>(
         loop_: &AppLoop<A>,
         nid: ui_core::NodeId,
-        out: &mut Option<(Id, ui_core::geom::Rect)>,
+        out: &mut Option<(Id, ui_core::foundation::geom::Rect)>,
     ) {
         if out.is_some() {
             return;
@@ -373,11 +373,11 @@ fn an_arrow_inside_the_formula_steps_by_structure() {
 }
 
 /// The `$$` texts the control draws around a display formula, while its fences are shown.
-fn fence_texts<A: App>(loop_: &AppLoop<A>) -> Vec<ui_core::geom::Rect> {
+fn fence_texts<A: App>(loop_: &AppLoop<A>) -> Vec<ui_core::foundation::geom::Rect> {
     fn walk<A: App>(
         loop_: &AppLoop<A>,
         nid: ui_core::NodeId,
-        found: &mut Vec<ui_core::geom::Rect>,
+        found: &mut Vec<ui_core::foundation::geom::Rect>,
     ) {
         let Some(node) = loop_.tree().get(nid) else {
             return;
@@ -760,7 +760,7 @@ fn the_formula_paints_the_part_of_the_document_selection_inside_it() {
         formula
             .items
             .iter()
-            .filter(|item| matches!(item, ui_core::math::MathItem::Background { .. }))
+            .filter(|item| matches!(item, ui_core::text::formula::MathItem::Background { .. }))
             .count()
     };
     assert_eq!(washes(&loop_), 0, "an unselected formula paints no wash");
@@ -853,7 +853,7 @@ fn a_drag_from_the_prose_into_the_formula_selects_across_it() {
         formula
             .items
             .iter()
-            .any(|item| matches!(item, ui_core::math::MathItem::Background { .. })),
+            .any(|item| matches!(item, ui_core::text::formula::MathItem::Background { .. })),
         "the part of the selection inside the formula is painted there"
     );
 }
@@ -919,7 +919,7 @@ fn a_press_on_a_thematic_rule_puts_the_caret_in_its_bytes() {
         loop_: &AppLoop<A>,
         nid: ui_core::NodeId,
         base: usize,
-        out: &mut Option<ui_core::geom::Rect>,
+        out: &mut Option<ui_core::foundation::geom::Rect>,
     ) {
         let Some(node) = loop_.tree().get(nid) else {
             return;
@@ -1206,7 +1206,7 @@ fn caret_bars<A: App>(loop_: &AppLoop<A>) -> usize {
             *count += formula
                 .items
                 .iter()
-                .filter(|item| matches!(item, ui_core::math::MathItem::Rule { w, .. } if *w < 2.0))
+                .filter(|item| matches!(item, ui_core::text::formula::MathItem::Rule { w, .. } if *w < 2.0))
                 .count();
         }
         for child in loop_.tree().children_of(Some(nid)) {

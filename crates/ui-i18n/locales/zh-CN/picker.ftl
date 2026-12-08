@@ -14,8 +14,16 @@ picker-failed = 无法读取此文件夹
 
 ## 控件
 
+picker-view-grid = 切换为网格视图
+picker-view-list = 切换为列表视图
+picker-close-search = 关闭搜索
+
 picker-filter-all-files = 所有文件
 picker-up = 上级文件夹
+picker-path = 路径
+picker-search = 搜索
+picker-file-name = 文件名
+picker-conflict-new-name = 新文件名
 picker-show-hidden = 显示隐藏文件
 picker-open = 打开
 picker-save = 保存
@@ -23,10 +31,12 @@ picker-save-files = 正在保存 { $count } 个文件
 picker-select-folder = 选择此文件夹
 picker-select-folders = 选择这些文件夹
 picker-cancel = 取消
+picker-close = 关闭
 picker-retry = 重试
 picker-path-failed = 无法打开该路径
 picker-overwrite = “{ $name }” 已存在，要替换吗？
 picker-replace = 替换
+picker-conflict-title = 已存在同名文件
 
 ## 拖放
 
@@ -102,6 +112,7 @@ picker-rename-taken = “{ $name }” 已存在
 ## 属性
 
 picker-properties = 属性
+picker-transfer = 选择文件夹
 picker-properties-items =
     { $count ->
        *[other] { $count } 个项目
@@ -126,6 +137,7 @@ picker-operation-failed =
         [one] 有 1 项无法完成
        *[other] 有 { $count } 项无法完成
     }
+picker-failures = 部分项目无法完成
 
 ## 冲突
 

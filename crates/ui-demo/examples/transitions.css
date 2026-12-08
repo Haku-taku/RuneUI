@@ -1,0 +1,210 @@
+@layer base, components, app;
+
+@layer base {
+    * {
+        color: #e5eefb;
+    }
+}
+
+@layer app {
+    .page {
+        background-color: #0b1220;
+        padding: 34px;
+        gap: 20px;
+    }
+
+    .intro {
+        gap: 6px;
+        width: 720px;
+    }
+
+    .eyebrow {
+        color: #7dd3fc;
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 1px;
+    }
+
+    .title {
+        color: #f8fafc;
+        font-size: 30px;
+        font-weight: 700;
+        line-height: 1.15;
+    }
+
+    .body {
+        color: #a8b8cc;
+        font-size: 13px;
+        line-height: 1.7;
+    }
+
+    .caption {
+        color: #6f8399;
+        font-size: 12px;
+        line-height: 1.6;
+    }
+
+    .controls {
+        gap: 10px;
+    }
+
+    .button {
+        background-color: #2563eb;
+        color: #eff6ff;
+        border-radius: 10px;
+        padding: 10px 16px;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+    }
+
+    .button:hover {
+        background-color: #3b82f6;
+    }
+
+    .button:active {
+        background-color: #1d4ed8;
+    }
+
+    .button.secondary {
+        background-color: #1e293b;
+        color: #dbeafe;
+    }
+
+    .button.secondary:hover {
+        background-color: #27364d;
+    }
+
+    .button.ghost {
+        background-color: transparent;
+        color: #93c5fd;
+        border: 1px solid #334155;
+    }
+
+    .button.ghost:hover {
+        background-color: #111c2e;
+    }
+
+    .stage {
+        width: 720px;
+        height: 330px;
+        padding: 16px;
+        gap: 12px;
+    }
+
+    .outer-panel {
+        width: 620px;
+        padding: 22px;
+        border-radius: 22px;
+        background-color: #152238;
+        border: 1px solid #27405f;
+        box-shadow: 0px 18px 46px 0px rgba(2, 8, 23, 0.55);
+        gap: 10px;
+    }
+
+    .panel-title {
+        color: #f8fafc;
+        font-size: 22px;
+        font-weight: 700;
+    }
+
+    .inner-card {
+        width: 100%;
+        margin: 10px 0px 0px 0px;
+        padding: 18px;
+        border-radius: 16px;
+        background-color: #0f2b46;
+        border: 1px solid #1d5b82;
+        gap: 8px;
+    }
+
+    .card-title {
+        color: #e0f2fe;
+        font-size: 17px;
+        font-weight: 700;
+    }
+
+    .chips {
+        gap: 8px;
+    }
+
+    .chip {
+        background-color: #133a59;
+        color: #bae6fd;
+        border-radius: 999px;
+        padding: 4px 10px;
+        font-size: 11px;
+        font-weight: 600;
+    }
+
+    .note {
+        width: 720px;
+        padding: 16px 18px;
+        border-radius: 14px;
+        background-color: #101b2c;
+        border: 1px solid #23344c;
+        gap: 6px;
+    }
+
+    .note-title {
+        color: #dbeafe;
+        font-size: 14px;
+        font-weight: 700;
+    }
+
+    .outer-enter-from {
+        opacity: 0;
+        transform: translateX(32px);
+    }
+
+    .outer-enter-active {
+        transition: opacity 420ms linear, transform 420ms linear;
+    }
+
+    .outer-enter-to {
+        opacity: 1;
+        transform: translateX(0px);
+    }
+
+    .outer-leave-from {
+        opacity: 1;
+        transform: translateX(0px);
+    }
+
+    .outer-leave-active {
+        transition: opacity 240ms linear, transform 240ms linear;
+    }
+
+    .outer-leave-to {
+        opacity: 0;
+        transform: translateX(32px);
+    }
+
+    .inner-enter-from {
+        opacity: 0;
+        transform: translateY(24px) scale(0.96);
+    }
+
+    .inner-enter-active {
+        transition: opacity 520ms linear, transform 520ms linear;
+    }
+
+    .inner-enter-to {
+        opacity: 1;
+        transform: translateY(0px) scale(1);
+    }
+
+    .inner-leave-from {
+        opacity: 1;
+        transform: translateY(0px) scale(1);
+    }
+
+    .inner-leave-active {
+        transition: opacity 900ms linear, transform 900ms linear;
+    }
+
+    .inner-leave-to {
+        opacity: 0;
+        transform: translateY(24px) scale(0.96);
+    }
+}

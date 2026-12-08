@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use ui_core::colour::ContentColour;
+use ui_core::foundation::colour::ContentColour;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };

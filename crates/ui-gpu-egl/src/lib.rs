@@ -1,11 +1,12 @@
 //! EGL + gbm + dma-buf: the device and presentation layer.
 //!
-//! Nothing here knows about layout, text or draw lists; the renderer depends on this,
-//! never the other way round.
+//! Native targets and immutable external-image imports bridge platform buffers to
+//! the portable renderer without introducing layout or text dependencies.
 
 #![cfg(unix)]
 
 pub mod context;
+pub mod external;
 pub mod ffi;
 pub mod node;
 pub mod syncobj;

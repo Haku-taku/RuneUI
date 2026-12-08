@@ -1,20 +1,26 @@
 //! The swap chain and the scene that fills it: the engine's [`SceneTarget`] on Windows.
 
+use std::sync::{
+    Arc, Mutex, Weak as ArcWeak,
+    atomic::{AtomicU64, Ordering},
+};
+
 use ui_core::Damage;
-use ui_core::colour::{
+use ui_core::foundation::colour::{
     Chromaticities, Destination, Domain, OutputEncoding, ToneMapping, WhiteAdaptation,
     gamut_matrix_adapted,
 };
-use ui_core::draw::DrawList;
+use ui_core::render::draw::{CompositionList, DrawList, ExternalVisualId};
 use ui_gpu_d3d11::D3d11Device;
 use ui_gpu_scene::{AtlasUpload, CanvasUpload, Device, GpuRenderer, RenderTarget, TargetId};
 use ui_platform::present::{CanvasFrame, PresentStats, SceneTarget};
 use ui_platform::text_pass::TextPass;
 use ui_platform::window::ColourPolicy;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionEffectGroup, IDCompositionTarget,
+    IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
@@ -29,7 +35,10 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGISwapChain2, IDXGISwapChain3,
 };
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsIconic, IsWindow};
 use windows::core::Interface as _;
+use windows_numerics::Matrix3x2;
 
 use crate::WindowError;
 use crate::outputs::HdrOutput;
@@ -47,6 +56,9 @@ const BUFFERS: u32 = 2;
 /// damage bands honest — they assume the target they hand over holds the previous frame —
 /// and the copy writes every pixel, so a discarded back buffer never shows through.
 pub struct Win32Presenter {
+    frame_gate: ui_platform::present::FrameGate,
+    production_ready: bool,
+    window: isize,
     device: D3d11Device,
     renderer: GpuRenderer,
     chain: IDXGISwapChain1,
@@ -58,7 +70,7 @@ pub struct Win32Presenter {
     /// 8-bit SDR surface.
     hdr: Option<(HdrOutput, OutputEncoding)>,
     /// Held for the life of the surface: composed frames stop showing when it drops.
-    _composition: Composition,
+    composition: Composition,
     /// The chain's frame-latency event, when the driver gave it one: the handle turns
     /// "this chain can take a frame now" into something a thread can wait on.
     latency: Option<HANDLE>,
@@ -66,6 +78,8 @@ pub struct Win32Presenter {
     buffer: TargetId,
     /// The persistent target the painter draws into.
     frame: TargetId,
+    /// Logical-to-physical factor used for native visual placement.
+    composition_scale: f32,
     /// Surface extent in physical pixels, also the frame target's.
     size: (u32, u32),
     /// Set for the next frame: read the back buffer before presenting it.
@@ -102,7 +116,10 @@ impl Win32Presenter {
                 "the window has no client area to present into",
             )));
         }
-        Self::open_raw(window.visual_hwnd(), size, window.alpha(), window.colour())
+        let mut presenter =
+            Self::open_raw(window.visual_hwnd(), size, window.alpha(), window.colour())?;
+        presenter.composition_scale = window.scale().max(f32::EPSILON);
+        Ok(presenter)
     }
 
     /// Build the device and open a swap chain on a raw window handle.
@@ -116,16 +133,38 @@ impl Win32Presenter {
         alpha: Alpha,
         colour: ColourPolicy,
     ) -> Result<Self, WindowError> {
+        let external_visuals = ExternalVisualHost::default();
+        Self::open_raw_with_visuals(hwnd, size, alpha, colour, external_visuals)
+    }
+
+    pub(crate) fn open_raw_with_visuals(
+        hwnd: HWND,
+        size: (u32, u32),
+        alpha: Alpha,
+        colour: ColourPolicy,
+        external_visuals: ExternalVisualHost,
+    ) -> Result<Self, WindowError> {
         if size.0 == 0 || size.1 == 0 {
             return Err(WindowError::Win32(String::from(
                 "the window has no client area to present into",
             )));
         }
+        log::debug!("ui-platform-win32: creating the D3D11 device");
         let mut device = D3d11Device::new()
             .map_err(|error| WindowError::Gpu(format!("D3D11 device: {error}")))?;
+        log::debug!("ui-platform-win32: creating the GPU renderer");
         let mut renderer = GpuRenderer::new(&mut device)
             .map_err(|error| WindowError::Gpu(format!("renderer: {error}")))?;
-        let opened = open_chain(device.raw_device(), hwnd, size, alpha, colour)?;
+        log::debug!("ui-platform-win32: creating the composition chain");
+        let opened = open_chain(
+            device.raw_device(),
+            hwnd,
+            size,
+            alpha,
+            colour,
+            external_visuals.clone(),
+        )?;
+        log::debug!("ui-platform-win32: the composition chain is open");
         // One frame in flight: a present waits at the next blank, and a second queued frame
         // would only add a display of latency to every frame after it. The same event is what
         // lets one thread present several chains without blocking on any single one.
@@ -148,16 +187,20 @@ impl Win32Presenter {
             0
         };
         let mut this = Self {
+            frame_gate: ui_platform::present::FrameGate::default(),
+            production_ready: false,
+            window: hwnd.0 as isize,
             device,
             renderer,
             chain: opened.chain,
             chain_flags,
             format: opened.format,
             hdr: opened.hdr,
-            _composition: opened.composition,
+            composition: opened.composition,
             latency,
             buffer: TargetId(0),
             frame: TargetId(0),
+            composition_scale: 1.0,
             size,
             capture: false,
             captured: None,
@@ -165,12 +208,15 @@ impl Win32Presenter {
             color_atlas_version: None,
             presented: 0,
         };
+        log::debug!("ui-platform-win32: allocating presentation targets");
         this.allocate_targets()?;
+        log::debug!("ui-platform-win32: presentation targets are ready");
         Ok(this)
     }
 
     /// Follow a new client extent and DPI scale; a no-op when neither changed.
     pub fn resize(&mut self, size: (u32, u32), scale: f32) -> Result<(), WindowError> {
+        self.composition_scale = scale.max(f32::EPSILON);
         self.renderer.set_scale(scale);
         if size.0 == 0 || size.1 == 0 || size == self.size {
             return Ok(());
@@ -333,6 +379,27 @@ impl Win32Presenter {
 }
 
 impl SceneTarget for Win32Presenter {
+    fn acquire_frame(&mut self) -> Option<ui_platform::present::FramePermit> {
+        let window = HWND(self.window as *mut core::ffi::c_void);
+        let mut rect = RECT::default();
+        if !unsafe { IsWindow(Some(window)) }.as_bool() || unsafe { IsIconic(window) }.as_bool() {
+            return None;
+        }
+        if let Err(error) = unsafe { GetClientRect(window, &mut rect) } {
+            log::error!("ui-platform-win32: the presentation extent is unavailable: {error}");
+            return None;
+        }
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return None;
+        }
+        if !self.production_ready {
+            self.production_ready = self
+                .latency
+                .is_none_or(|handle| (unsafe { WaitForSingleObject(handle, 0) }) == WAIT_OBJECT_0);
+        }
+        self.frame_gate
+            .acquire(self.production_ready && self.size.0 > 0 && self.size.1 > 0)
+    }
     fn size(&self) -> (u32, u32) {
         self.size
     }
@@ -347,6 +414,18 @@ impl SceneTarget for Win32Presenter {
         self.sync_atlas(text).map_err(|error| error.to_string())?;
         // A caller that drives this itself pays the blank here; the GPU thread passes its own.
         self.present_uploads(scene, damage, canvases, None, None, 1)
+    }
+
+    fn present_scene_with_compositions(
+        &mut self,
+        scene: &DrawList,
+        text: &TextPass,
+        damage: &Damage,
+        canvases: &[CanvasFrame],
+        compositions: &CompositionList,
+    ) -> Result<PresentStats, String> {
+        self.sync_atlas(text).map_err(|error| error.to_string())?;
+        self.present_uploads_with_compositions(scene, damage, canvases, None, None, 1, compositions)
     }
 }
 
@@ -375,6 +454,27 @@ impl Win32Presenter {
         atlas: Option<AtlasUpdate>,
         color_atlas: Option<AtlasUpdate>,
         interval: u32,
+    ) -> Result<PresentStats, String> {
+        self.present_uploads_with_compositions(
+            scene,
+            damage,
+            canvases,
+            atlas,
+            color_atlas,
+            interval,
+            &CompositionList::default(),
+        )
+    }
+
+    pub(crate) fn present_uploads_with_compositions(
+        &mut self,
+        scene: &DrawList,
+        damage: &Damage,
+        canvases: &[CanvasFrame],
+        atlas: Option<AtlasUpdate>,
+        color_atlas: Option<AtlasUpdate>,
+        interval: u32,
+        compositions: &CompositionList,
     ) -> Result<PresentStats, String> {
         if let Some(atlas) = atlas {
             self.renderer
@@ -441,6 +541,13 @@ impl Win32Presenter {
         unsafe { self.chain.Present(interval, DXGI_PRESENT(0)) }
             .ok()
             .map_err(|error| format!("Present: {error}"))?;
+        self.composition
+            .synchronize(compositions, self.composition_scale)
+            .map_err(|error| format!("DirectComposition: {error}"))?;
+        self.composition
+            .commit()
+            .map_err(|error| format!("DirectComposition commit: {error}"))?;
+        self.production_ready = false;
         if self.presented == 0 {
             // The window is on screen; the programs it did not draw compile from here, so the
             // one that first draws glass does not wait for it.
@@ -497,6 +604,211 @@ struct Chain {
     waitable: bool,
 }
 
+/// The window-scoped attachment point for provider-owned composition visuals.
+///
+/// Providers retain an [`ExternalVisualTarget`], hand its DComp visual to their native
+/// controller, and attach it once the controller accepts it.
+#[derive(Clone, Default)]
+pub(crate) struct ExternalVisualHost {
+    inner: Arc<ExternalVisualHostInner>,
+}
+
+#[derive(Clone)]
+pub(crate) struct WeakExternalVisualHost(ArcWeak<ExternalVisualHostInner>);
+
+struct ExternalVisualHostInner {
+    window: Mutex<Option<isize>>,
+    device: Mutex<Option<CompositionDevice>>,
+    visuals: Mutex<
+        ui_core::foundation::collections::FastMap<ExternalVisualId, RegisteredExternalVisual>,
+    >,
+    next_visual: AtomicU64,
+    next_generation: AtomicU64,
+}
+
+impl Default for ExternalVisualHostInner {
+    fn default() -> Self {
+        Self {
+            window: Mutex::new(None),
+            device: Mutex::new(None),
+            visuals: Mutex::new(Default::default()),
+            next_visual: AtomicU64::new(0),
+            // Zero means a new placeholder has not attached anything yet.
+            next_generation: AtomicU64::new(1),
+        }
+    }
+}
+
+struct RegisteredExternalVisual {
+    generation: u64,
+    visual: Option<CompositionVisual>,
+}
+
+struct CompositionDevice(IDCompositionDevice);
+
+impl Clone for CompositionDevice {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+// DirectComposition explicitly supports calls from multiple threads; these interfaces have
+// no standard COM proxy, so an agile reference is the wrong transport.
+unsafe impl Send for CompositionDevice {}
+
+struct CompositionVisual(IDCompositionVisual);
+
+impl Clone for CompositionVisual {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+// The same threading contract applies to visuals created by a DirectComposition device.
+unsafe impl Send for CompositionVisual {}
+
+/// A provider-owned visual identity and the DComp object a native controller fills.
+pub(crate) struct ExternalVisualTarget {
+    id: ExternalVisualId,
+    visual: IDCompositionVisual,
+    host: ExternalVisualHost,
+    attached: bool,
+}
+
+impl ExternalVisualHost {
+    pub(crate) fn downgrade(&self) -> WeakExternalVisualHost {
+        WeakExternalVisualHost(Arc::downgrade(&self.inner))
+    }
+
+    pub(crate) fn install(
+        &self,
+        window: HWND,
+        device: &IDCompositionDevice,
+    ) -> windows::core::Result<()> {
+        *self
+            .inner
+            .window
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(window.0 as isize);
+        *self
+            .inner
+            .device
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(CompositionDevice(device.clone()));
+        // DirectComposition accepts visuals from a prior device in a new tree, so a device
+        // rebuild does not invalidate them.
+        Ok(())
+    }
+
+    pub(crate) fn window(&self) -> Option<HWND> {
+        self.inner
+            .window
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .map(|window| HWND(window as *mut core::ffi::c_void))
+    }
+
+    pub(crate) fn create_target(&self) -> Result<ExternalVisualTarget, String> {
+        let device_guard = self
+            .inner
+            .device
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let device = device_guard
+            .as_ref()
+            .ok_or("the window has no DirectComposition device")?;
+        let visual = unsafe { device.0.CreateVisual() }
+            .map_err(|error| format!("create an external visual: {error}"))?;
+        let id = ExternalVisualId(self.inner.next_visual.fetch_add(1, Ordering::Relaxed));
+        Ok(ExternalVisualTarget {
+            id,
+            visual,
+            host: self.clone(),
+            attached: false,
+        })
+    }
+
+    fn attach(
+        &self,
+        id: ExternalVisualId,
+        visual: &IDCompositionVisual,
+    ) -> windows::core::Result<()> {
+        let generation = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .visuals
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(
+                id,
+                RegisteredExternalVisual {
+                    generation,
+                    visual: Some(CompositionVisual(visual.clone())),
+                },
+            );
+        Ok(())
+    }
+
+    fn detach(&self, id: ExternalVisualId) {
+        let generation = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .visuals
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(
+                id,
+                RegisteredExternalVisual {
+                    generation,
+                    visual: None,
+                },
+            );
+    }
+
+    fn registered(&self, id: ExternalVisualId) -> Option<(u64, Option<IDCompositionVisual>)> {
+        let Some((generation, visual)) = self
+            .inner
+            .visuals
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&id)
+            .map(|entry| (entry.generation, entry.visual.clone()))
+        else {
+            return None;
+        };
+        let visual = visual.map(|visual| visual.0);
+        Some((generation, visual))
+    }
+}
+
+impl WeakExternalVisualHost {
+    pub(crate) fn upgrade(&self) -> Option<ExternalVisualHost> {
+        self.0.upgrade().map(|inner| ExternalVisualHost { inner })
+    }
+}
+
+impl ExternalVisualTarget {
+    pub(crate) fn id(&self) -> ExternalVisualId {
+        self.id
+    }
+
+    pub(crate) fn visual(&self) -> &IDCompositionVisual {
+        &self.visual
+    }
+
+    pub(crate) fn attach(&mut self) -> windows::core::Result<()> {
+        if !self.attached {
+            self.host.attach(self.id, &self.visual)?;
+            self.attached = true;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ExternalVisualTarget {
+    fn drop(&mut self) {
+        self.host.detach(self.id);
+    }
+}
+
 /// The DirectComposition stack a surface presents through.
 ///
 /// The chain is not attached to the window: `CreateSwapChainForComposition` names no HWND, and
@@ -505,8 +817,131 @@ struct Chain {
 /// messages from the thread that owns the window, so presenting from any other thread races
 /// it. A plain window composes too, with its alpha ignored.
 struct Composition {
-    _device: IDCompositionDevice,
+    device: IDCompositionDevice,
     _target: IDCompositionTarget,
+    _root: IDCompositionVisual,
+    _ui: IDCompositionVisual,
+    external_root: IDCompositionVisual,
+    external_visuals: ExternalVisualHost,
+    external: ui_core::foundation::collections::FastMap<ExternalVisualId, ExternalVisual>,
+    order: Vec<ExternalVisualId>,
+}
+
+struct ExternalVisual {
+    holder: IDCompositionVisual,
+    content: IDCompositionVisual,
+    effect: IDCompositionEffectGroup,
+    attachment_generation: u64,
+}
+
+impl Composition {
+    fn synchronize(
+        &mut self,
+        compositions: &CompositionList,
+        scale: f32,
+    ) -> windows::core::Result<()> {
+        let live = compositions
+            .entries()
+            .iter()
+            .map(|entry| entry.visual)
+            .collect::<ui_core::foundation::collections::FastSet<_>>();
+        self.external.retain(|visual, _| live.contains(visual));
+        for entry in compositions.entries() {
+            if !self.external.contains_key(&entry.visual) {
+                let holder = unsafe { self.device.CreateVisual() }?;
+                let content = unsafe { self.device.CreateVisual() }?;
+                let effect = unsafe { self.device.CreateEffectGroup() }?;
+                unsafe { holder.AddVisual(&content, true, None::<&IDCompositionVisual>) }?;
+                unsafe { content.SetEffect(&effect) }?;
+                self.external.insert(
+                    entry.visual,
+                    ExternalVisual {
+                        holder,
+                        content,
+                        effect,
+                        attachment_generation: 0,
+                    },
+                );
+            }
+        }
+        let order = compositions
+            .entries()
+            .iter()
+            .map(|entry| entry.visual)
+            .collect::<Vec<_>>();
+        if order != self.order {
+            unsafe { self.external_root.RemoveAllVisuals() }?;
+            for (index, visual) in order.iter().enumerate() {
+                let Some(entry) = self.external.get(visual) else {
+                    continue;
+                };
+                let reference = index
+                    .checked_sub(1)
+                    .and_then(|previous| order.get(previous))
+                    .and_then(|previous| self.external.get(previous))
+                    .map(|previous| &previous.holder);
+                unsafe {
+                    self.external_root
+                        .AddVisual(&entry.holder, true, reference)?
+                };
+            }
+            self.order = order;
+        }
+        for entry in compositions.entries() {
+            let Some(visual) = self.external.get_mut(&entry.visual) else {
+                continue;
+            };
+            if let Some((generation, attachment)) = self.external_visuals.registered(entry.visual)
+                && visual.attachment_generation != generation
+            {
+                unsafe { visual.content.RemoveAllVisuals() }?;
+                if let Some(attachment) = attachment {
+                    unsafe { visual.content.AddVisual(&attachment, true, None) }?;
+                }
+                visual.attachment_generation = generation;
+            }
+            let matrix = Matrix3x2 {
+                M11: entry.transform.m11 * scale,
+                M12: entry.transform.m12 * scale,
+                M21: entry.transform.m21 * scale,
+                M22: entry.transform.m22 * scale,
+                M31: entry.transform.tx * scale,
+                M32: entry.transform.ty * scale,
+            };
+            unsafe { visual.content.SetTransform2(&matrix) }?;
+            unsafe { visual.effect.SetOpacity2(entry.opacity) }?;
+            match entry.clip {
+                Some(clip) => {
+                    let rectangle = unsafe { self.device.CreateRectangleClip() }?;
+                    unsafe {
+                        rectangle.SetLeft2(clip.rect.min_x() * scale)?;
+                        rectangle.SetTop2(clip.rect.min_y() * scale)?;
+                        rectangle.SetRight2(clip.rect.max_x() * scale)?;
+                        rectangle.SetBottom2(clip.rect.max_y() * scale)?;
+                        rectangle.SetTopLeftRadiusX2(clip.corners.tl * scale)?;
+                        rectangle.SetTopLeftRadiusY2(clip.corners.tl * scale)?;
+                        rectangle.SetTopRightRadiusX2(clip.corners.tr * scale)?;
+                        rectangle.SetTopRightRadiusY2(clip.corners.tr * scale)?;
+                        rectangle.SetBottomRightRadiusX2(clip.corners.br * scale)?;
+                        rectangle.SetBottomRightRadiusY2(clip.corners.br * scale)?;
+                        rectangle.SetBottomLeftRadiusX2(clip.corners.bl * scale)?;
+                        rectangle.SetBottomLeftRadiusY2(clip.corners.bl * scale)?;
+                        visual.holder.SetClip(&rectangle)?;
+                    }
+                }
+                None => unsafe {
+                    visual.holder.SetClip(
+                        None::<&windows::Win32::Graphics::DirectComposition::IDCompositionClip>,
+                    )?
+                },
+            }
+        }
+        Ok(())
+    }
+
+    fn commit(&self) -> windows::core::Result<()> {
+        unsafe { self.device.Commit() }
+    }
 }
 
 /// The chain the window presents through, plus the HDR it declares.
@@ -520,6 +955,7 @@ fn open_chain(
     size: (u32, u32),
     alpha: Alpha,
     colour: ColourPolicy,
+    external_visuals: ExternalVisualHost,
 ) -> Result<Chain, WindowError> {
     let factory: IDXGIFactory2 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
         .map_err(|error| WindowError::Gpu(format!("CreateDXGIFactory2: {error}")))?;
@@ -529,8 +965,15 @@ fn open_chain(
         .flatten()
     {
         let format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        let (chain, composition, waitable) =
-            create_chain(&factory, device, hwnd, size, format, alpha)?;
+        let (chain, composition, waitable) = create_chain(
+            &factory,
+            device,
+            hwnd,
+            size,
+            format,
+            alpha,
+            external_visuals.clone(),
+        )?;
         if let Some(encoding) = declare_hdr(&chain) {
             return Ok(Chain {
                 chain,
@@ -543,7 +986,15 @@ fn open_chain(
         drop(chain);
     }
     let format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    let (chain, composition, waitable) = create_chain(&factory, device, hwnd, size, format, alpha)?;
+    let (chain, composition, waitable) = create_chain(
+        &factory,
+        device,
+        hwnd,
+        size,
+        format,
+        alpha,
+        external_visuals,
+    )?;
     Ok(Chain {
         chain,
         format,
@@ -620,12 +1071,31 @@ fn create_chain(
     size: (u32, u32),
     format: DXGI_FORMAT,
     alpha: Alpha,
+    external_visuals: ExternalVisualHost,
 ) -> Result<(IDXGISwapChain1, Composition, bool), WindowError> {
     let waitable = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
-    match create_chain_with(factory, device, hwnd, size, format, alpha, waitable) {
+    match create_chain_with(
+        factory,
+        device,
+        hwnd,
+        size,
+        format,
+        alpha,
+        waitable,
+        external_visuals.clone(),
+    ) {
         Ok((chain, composition)) => Ok((chain, composition, true)),
-        Err(_) => create_chain_with(factory, device, hwnd, size, format, alpha, 0)
-            .map(|(chain, composition)| (chain, composition, false)),
+        Err(_) => create_chain_with(
+            factory,
+            device,
+            hwnd,
+            size,
+            format,
+            alpha,
+            0,
+            external_visuals,
+        )
+        .map(|(chain, composition)| (chain, composition, false)),
     }
 }
 
@@ -641,6 +1111,7 @@ fn create_chain_with(
     format: DXGI_FORMAT,
     alpha: Alpha,
     flags: u32,
+    external_visuals: ExternalVisualHost,
 ) -> Result<(IDXGISwapChain1, Composition), WindowError> {
     let descriptor = DXGI_SWAP_CHAIN_DESC1 {
         Width: size.0,
@@ -664,7 +1135,7 @@ fn create_chain_with(
     let chain =
         unsafe { factory.CreateSwapChainForComposition(device, &descriptor, None::<&IDXGIOutput>) }
             .map_err(|error| WindowError::Gpu(format!("CreateSwapChainForComposition: {error}")))?;
-    let composition = compose(device, hwnd, &chain)?;
+    let composition = compose(device, hwnd, &chain, external_visuals)?;
     Ok((chain, composition))
 }
 
@@ -676,24 +1147,42 @@ fn compose(
     device: &ID3D11Device,
     hwnd: HWND,
     chain: &IDXGISwapChain1,
+    external_visuals: ExternalVisualHost,
 ) -> Result<Composition, WindowError> {
     let dxgi: IDXGIDevice = device
         .cast()
         .map_err(|error| WindowError::Gpu(format!("IDXGIDevice: {error}")))?;
     let composer: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi) }
         .map_err(|error| WindowError::Gpu(format!("DCompositionCreateDevice: {error}")))?;
-    let visual: IDCompositionVisual = unsafe { composer.CreateVisual() }
+    let root: IDCompositionVisual = unsafe { composer.CreateVisual() }
+        .map_err(|error| WindowError::Gpu(format!("CreateVisual root: {error}")))?;
+    let ui: IDCompositionVisual = unsafe { composer.CreateVisual() }
         .map_err(|error| WindowError::Gpu(format!("CreateVisual: {error}")))?;
+    let external_root: IDCompositionVisual = unsafe { composer.CreateVisual() }
+        .map_err(|error| WindowError::Gpu(format!("CreateVisual external root: {error}")))?;
     let target = unsafe { composer.CreateTargetForHwnd(hwnd, true) }
         .map_err(|error| WindowError::Gpu(format!("CreateTargetForHwnd: {error}")))?;
-    unsafe { visual.SetContent(chain) }
+    external_visuals
+        .install(hwnd, &composer)
+        .map_err(|error| WindowError::Gpu(format!("install external visuals: {error}")))?;
+    unsafe { ui.SetContent(chain) }
         .map_err(|error| WindowError::Gpu(format!("SetContent: {error}")))?;
-    unsafe { target.SetRoot(&visual) }
+    unsafe { root.AddVisual(&ui, false, None::<&IDCompositionVisual>) }
+        .map_err(|error| WindowError::Gpu(format!("AddVisual UI: {error}")))?;
+    unsafe { root.AddVisual(&external_root, true, Some(&ui)) }
+        .map_err(|error| WindowError::Gpu(format!("AddVisual external root: {error}")))?;
+    unsafe { target.SetRoot(&root) }
         .map_err(|error| WindowError::Gpu(format!("SetRoot: {error}")))?;
     unsafe { composer.Commit() }.map_err(|error| WindowError::Gpu(format!("Commit: {error}")))?;
     Ok(Composition {
-        _device: composer,
+        device: composer,
         _target: target,
+        _root: root,
+        _ui: ui,
+        external_root,
+        external_visuals,
+        external: Default::default(),
+        order: Vec::new(),
     })
 }
 

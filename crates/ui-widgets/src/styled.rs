@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use ui_core::Decl;
 use ui_core::Env;
-use ui_core::change::Change;
-use ui_core::geom::{Rect, Size};
+use ui_core::foundation::geom::{Rect, Size};
+use ui_core::input::change::Change;
 
 use crate::cx::Cx;
 use crate::widget::Widget;

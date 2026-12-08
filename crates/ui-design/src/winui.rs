@@ -188,12 +188,12 @@ impl WinUISystem {
     }
 
     /// A named thickness, in points; XAML writes them as one, two or four numbers.
-    pub fn thickness(&self, name: &str) -> Option<ui_core::geom::Insets> {
+    pub fn thickness(&self, name: &str) -> Option<ui_core::foundation::geom::Insets> {
         let column = self.column()?;
         match &Self::entry(name)?.def {
             data::Def::Thickness(per_theme) => {
                 let [l, t, r, b] = per_theme[column];
-                Some(ui_core::geom::Insets {
+                Some(ui_core::foundation::geom::Insets {
                     left: l,
                     top: t,
                     right: r,

@@ -27,7 +27,7 @@ fn windows_main() -> Result<(), String> {
     use std::sync::Arc;
 
     use image::ImageEncoder;
-    use ui_core::clipboard::ClipboardContent;
+    use ui_core::input::clipboard::ClipboardContent;
     use ui_platform::window::SurfaceSpec;
     use ui_platform_win32::Win32Window;
     use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
@@ -41,8 +41,8 @@ fn windows_main() -> Result<(), String> {
     let mut ok = true;
 
     let mut window = Win32Window::new(SurfaceSpec::window(
-        "crabsnap-win32-clipboard",
-        "crabsnap — clipboard probe",
+        "ui-win32-clipboard",
+        "ui — clipboard probe",
         (320, 200),
     ))
     .map_err(|error| error.to_string())?;

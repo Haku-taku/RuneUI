@@ -18,6 +18,9 @@ hotpath = { version = "0.30", optional = true, default-features = false }
 ui-core = { workspace = true }
 ui-paint = { workspace = true }
 ui-platform = { workspace = true }
+ui-webview = { workspace = true }
+ui-webview-cef = { path = "../ui-webview-cef", optional = true, features = ["runtime"] }
+ui-webview-wpe = { path = "../ui-webview-wpe", optional = true }
 ui-text-fontique = { workspace = true }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
@@ -52,10 +55,22 @@ libc = "0.2"
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 
 [features]
+webview-cef = ["dep:ui-webview-cef"]
+webview-wpe = ["dep:ui-webview-wpe"]
 gpu = ["dep:ui-paint-gpu", "dep:ui-gpu-egl"]
 # Times the present path; the gallery's own `profile` feature turns it on.
 profile = ["dep:hotpath", "hotpath/hotpath", "ui-paint-gpu?/profile"]
 global-hotkeys = []
 file-icons = ["dep:ui-icon-theme"]
-default = ["global-hotkeys"]
+# WPE is the Linux WebView backend. Applications get it with the window host and do not
+# select a browser feature of their own; CEF remains an explicit alternative.
+default = ["global-hotkeys", "webview-wpe"]
 system-fonts = ["ui-text-fontique/system", "ui-platform/system-fonts"]
+
+[[example]]
+name = "webview"
+required-features = ["gpu"]
+
+[[example]]
+name = "webview_retained"
+required-features = ["gpu"]

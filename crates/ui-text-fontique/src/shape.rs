@@ -213,7 +213,7 @@ impl Shaper {
             size,
             script,
             ui_text::Direction::LeftToRight,
-            Features::NONE,
+            &Features::NONE,
         )
     }
 
@@ -227,7 +227,7 @@ impl Shaper {
         size: f32,
         script: Script,
         direction: ui_text::Direction,
-        features: Features,
+        features: &Features,
     ) -> ShapedRun {
         // A shaper consumes itself when run, so build a fresh one per call.
         let mut builder = self.context.builder(self.font.font());
@@ -242,10 +242,10 @@ impl Shaper {
         }
         let switches: Vec<(swash::Tag, u16)> = features
             .iter()
-            .map(|(tag, value)| {
+            .map(|feature| {
                 (
-                    swash::tag_from_bytes(&tag),
-                    value.min(u16::MAX as u32) as u16,
+                    swash::tag_from_bytes(&feature.tag),
+                    feature.value.min(u16::MAX as u32) as u16,
                 )
             })
             .collect();
@@ -333,7 +333,7 @@ impl Shaper {
         size: f32,
         script: Script,
         direction: ui_text::Direction,
-        features: Features,
+        features: &Features,
     ) -> ShapedRun {
         let slice = whole.get(range.clone()).unwrap_or("");
         let mut run = self.shape_directed(slice, size, script, direction, features);
@@ -366,7 +366,7 @@ impl Shaper {
                     size,
                     run.script,
                     direction,
-                    Features::NONE,
+                    &Features::NONE,
                 );
                 VisualRun {
                     range: run.range.clone(),

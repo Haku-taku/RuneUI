@@ -6,9 +6,9 @@
 //! the same three steps: declare what this build asked for, resolve the changed ones,
 //! record what presented. They live here once rather than once per lane.
 
-use ui_core::collections::FastMap;
-use ui_core::draw::{Canvas, DrawList};
-use ui_core::geom::Rect;
+use ui_core::foundation::collections::FastMap;
+use ui_core::foundation::geom::Rect;
+use ui_core::render::draw::{Canvas, DrawList};
 
 use crate::present::CanvasFrame;
 use crate::text_pass::TextPass;
@@ -86,7 +86,7 @@ impl CanvasTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ui_core::draw::CanvasId;
+    use ui_core::render::draw::CanvasId;
 
     fn canvas(version: u64) -> Canvas {
         let size = (64, 32);

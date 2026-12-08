@@ -1,7 +1,7 @@
 //! System-wide hotkeys: the interface every desktop backend implements.
 
-use ui_core::event::{Key, Modifiers};
-use ui_core::shortcut::{KeyChord, ShortcutId};
+use ui_core::input::event::{Key, Modifiers};
+use ui_core::input::shortcut::{KeyChord, ShortcutId};
 
 /// Why a global hotkey could not be bound.
 #[derive(Clone, Debug, PartialEq, Eq)]

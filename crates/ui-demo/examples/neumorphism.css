@@ -1,0 +1,28 @@
+/* MIT reference: themesberg/neumorphism-ui-bootstrap @ d17658d0fea92c140b508088f1fca8a50afdd7c4.
+   src/scss/neumorphism/_variables.scss:12,146-148. Spacing composes the acceptance panel. */
+.canvas { background-color: #e6e7ee; padding: 48px 100px; gap: 24px; color: #31344b; }
+.eyebrow { font-size: 12px; font-weight: 700; letter-spacing: 2px; color: #60647a; }
+.card { background-color: #e6e7ee; border-radius: 9px; padding: 32px; gap: 24px;
+    border: 1px solid #d1d9e6;
+    transition: box-shadow 400ms ease; }
+.raised { box-shadow: 6px 6px 12px #b8b9be, -6px -6px 12px #ffffff; }
+.flat { box-shadow: none; }
+.title { font-size: 28px; font-weight: 700; line-height: 1.2; }
+.body { font-size: 14px; line-height: 1.6; }
+.label { font-size: 14px; font-weight: 600; }
+.well { background-color: #e6e7ee; border-radius: 9px; padding: 24px; gap: 8px;
+    box-shadow: inset 2px 2px 5px #b8b9be, inset -3px -3px 7px #ffffff; }
+.sample { background-color: #e6e7ee; border-radius: 9px; padding: 24px; flex: 1 1 0; min-width: 0; }
+.light { box-shadow: 3px 3px 6px #b8b9be, -3px -3px 6px #ffffff; }
+.recessed { box-shadow: inset 2px 2px 5px #b8b9be, inset -3px -3px 7px #ffffff; }
+.action { background-color: #e6e7ee; border-radius: 9px; padding: 14px 24px; cursor: pointer;
+    box-shadow: 3px 3px 6px #b8b9be, -3px -3px 6px #ffffff,
+        inset 2px 2px 5px #b8b9be00, inset -3px -3px 7px #ffffff00;
+    transition: box-shadow 400ms ease; }
+.action:hover { box-shadow: 1px 1px 2px #b8b9be, -1px -1px 2px #ffffff,
+    inset 2px 2px 5px #b8b9be00, inset -3px -3px 7px #ffffff00; }
+.action:active { box-shadow: 1px 1px 2px #b8b9be00, -1px -1px 2px #ffffff00,
+    inset 2px 2px 5px #b8b9be, inset -3px -3px 7px #ffffff; }
+.action:focus-visible { border: 2px solid currentColor; }
+.caption { font-size: 12px; color: #60647a; line-height: 1.5; }
+.reference { font-size: 12px; color: #60647a; line-height: 1.6; }

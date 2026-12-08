@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ui_core::colour::ContentColour;
-use ui_core::draw::{ImageEntry, ImageSource, Sampling};
+use ui_core::foundation::colour::ContentColour;
+use ui_core::render::draw::{ImageEntry, ImageSource, Sampling};
 
 use crate::IDLE_WINDOW;
 use crate::jobs::Waker;
@@ -126,12 +126,32 @@ impl Thumbnails {
     }
 
     /// The answer for this file: from memory, or a queued request that answers `Loading`.
-    pub fn get(&self, request: &ThumbnailRequest) -> ThumbnailState {
-        match self.pictures.get(request) {
+    /// Read the current answer and track its publication in this build scope.
+    pub fn read(&self, cx: &ui_core::Cx<'_>, request: &ThumbnailRequest) -> ThumbnailState {
+        let (answer, stamp) = self.pictures.read(request);
+        cx.track_dependency(&stamp);
+        match answer {
             State::Loading => ThumbnailState::Loading,
             State::Ready(entry) => ThumbnailState::Ready(entry),
             State::Absent => ThumbnailState::Unavailable,
         }
+    }
+
+    pub fn read_untracked(&self, request: &ThumbnailRequest) -> ThumbnailState {
+        match self.pictures.read_untracked(request) {
+            State::Loading => ThumbnailState::Loading,
+            State::Ready(entry) => ThumbnailState::Ready(entry),
+            State::Absent => ThumbnailState::Unavailable,
+        }
+    }
+
+    #[deprecated(note = "use read(cx, request) in declarations or read_untracked(request)")]
+    pub fn get(&self, request: &ThumbnailRequest) -> ThumbnailState {
+        self.read_untracked(request)
+    }
+
+    pub fn publication_revision(&self) -> u64 {
+        self.pictures.publication_revision()
     }
 
     /// Drop every answer for this file, at every size, so the next `get` asks again.
@@ -150,7 +170,7 @@ impl Thumbnails {
         self.pictures.keep_alive()
     }
 
-    /// How many requests have finished. The loop forces one frame when this moves.
+    /// How many worker requests have finished, independently of invalidation.
     pub fn completed(&self) -> u64 {
         self.pictures.completed()
     }
@@ -264,7 +284,10 @@ mod tests {
         let thumbnails = Thumbnails::new(provider, waker());
         let request = ThumbnailRequest::new("/tmp/a.png", 96);
         for _ in 0..3 {
-            assert!(matches!(thumbnails.get(&request), ThumbnailState::Loading));
+            assert!(matches!(
+                thumbnails.read_untracked(&request),
+                ThumbnailState::Loading
+            ));
         }
         release.send(()).expect("the provider is listening");
         wait_for(&thumbnails, 1);
@@ -272,7 +295,7 @@ mod tests {
             calls.lock().expect("not poisoned").as_slice(),
             [(PathBuf::from("/tmp/a.png"), 96)]
         );
-        match thumbnails.get(&request) {
+        match thumbnails.read_untracked(&request) {
             ThumbnailState::Ready(entry) => {
                 assert_eq!((entry.width, entry.height), (96, 96));
                 assert!(entry.id >= ID_BASE, "thumbnail ids live above the app's");
@@ -297,13 +320,19 @@ mod tests {
             modified: Some(Duration::from_secs(2)),
         };
         let first = ThumbnailRequest::new("/tmp/a.png", 64).versioned(old);
-        thumbnails.get(&first);
+        thumbnails.read_untracked(&first);
         release.send(()).expect("the provider is listening");
         wait_for(&thumbnails, 1);
-        assert!(matches!(thumbnails.get(&first), ThumbnailState::Ready(_)));
+        assert!(matches!(
+            thumbnails.read_untracked(&first),
+            ThumbnailState::Ready(_)
+        ));
 
         let second = ThumbnailRequest::new("/tmp/a.png", 64).versioned(new);
-        assert!(matches!(thumbnails.get(&second), ThumbnailState::Loading));
+        assert!(matches!(
+            thumbnails.read_untracked(&second),
+            ThumbnailState::Loading
+        ));
         release.send(()).expect("the provider is listening");
         wait_for(&thumbnails, 2);
         assert_eq!(calls.lock().expect("not poisoned").len(), 2);
@@ -317,18 +346,21 @@ mod tests {
         let calls = Arc::clone(&provider.calls);
         let thumbnails = Thumbnails::new(provider, waker());
         let request = ThumbnailRequest::new("/tmp/a.bin", 64);
-        thumbnails.get(&request);
+        thumbnails.read_untracked(&request);
         release.send(()).expect("the provider is listening");
         wait_for(&thumbnails, 1);
         for _ in 0..3 {
             assert!(matches!(
-                thumbnails.get(&request),
+                thumbnails.read_untracked(&request),
                 ThumbnailState::Unavailable
             ));
         }
         assert_eq!(calls.lock().expect("not poisoned").len(), 1);
         thumbnails.forget(Path::new("/tmp/a.bin"));
-        assert!(matches!(thumbnails.get(&request), ThumbnailState::Loading));
+        assert!(matches!(
+            thumbnails.read_untracked(&request),
+            ThumbnailState::Loading
+        ));
     }
 
     /// A burst larger than the queue keeps the newest requests and drops the oldest.
@@ -340,7 +372,7 @@ mod tests {
         // The fills below queue behind this request, so the worker must have taken it out of
         // the queue first; a thread that starts late would leave the blocker as the queue's
         // oldest entry, and the first fill would displace it instead of a filler.
-        thumbnails.get(&ThumbnailRequest::new("/tmp/blocker.png", 1));
+        thumbnails.read_untracked(&ThumbnailRequest::new("/tmp/blocker.png", 1));
         let started = Instant::now() + Duration::from_secs(10);
         while calls.lock().expect("not poisoned").is_empty() && Instant::now() < started {
             thread::yield_now();
@@ -351,7 +383,7 @@ mod tests {
         );
         let total = MAX_QUEUED + 40;
         for index in 0..total {
-            thumbnails.get(&ThumbnailRequest::new(format!("/tmp/{index}.png"), 1));
+            thumbnails.read_untracked(&ThumbnailRequest::new(format!("/tmp/{index}.png"), 1));
         }
         for _ in 0..=total {
             release.send(()).expect("the provider is listening");
@@ -387,17 +419,20 @@ mod tests {
         let (provider, release) = manual(square);
         let thumbnails = Thumbnails::new(provider, waker());
         let request = ThumbnailRequest::new("/tmp/a.png", 32);
-        thumbnails.get(&request);
+        thumbnails.read_untracked(&request);
         release.send(()).expect("the provider is listening");
         wait_for(&thumbnails, 1);
-        let ThumbnailState::Ready(first) = thumbnails.get(&request) else {
+        let ThumbnailState::Ready(first) = thumbnails.read_untracked(&request) else {
             panic!("the first picture is ready");
         };
         thumbnails.forget(Path::new("/tmp/a.png"));
-        assert!(matches!(thumbnails.get(&request), ThumbnailState::Loading));
+        assert!(matches!(
+            thumbnails.read_untracked(&request),
+            ThumbnailState::Loading
+        ));
         release.send(()).expect("the provider is listening");
         wait_for(&thumbnails, 2);
-        let ThumbnailState::Ready(second) = thumbnails.get(&request) else {
+        let ThumbnailState::Ready(second) = thumbnails.read_untracked(&request) else {
             panic!("the re-made picture is ready");
         };
         assert_eq!(first.id, second.id, "one picture, one id");
@@ -410,10 +445,13 @@ mod tests {
         let (provider, release) = manual(square);
         let thumbnails = Thumbnails::new(provider, waker());
         let request = ThumbnailRequest::new("/tmp/a.png", 32);
-        thumbnails.get(&request);
+        thumbnails.read_untracked(&request);
         release.send(()).expect("the provider is listening");
         wait_for(&thumbnails, 1);
-        let (first, second) = (thumbnails.get(&request), thumbnails.get(&request));
+        let (first, second) = (
+            thumbnails.read_untracked(&request),
+            thumbnails.read_untracked(&request),
+        );
         match (first, second) {
             (ThumbnailState::Ready(a), ThumbnailState::Ready(b)) => {
                 let (Some(a), Some(b)) = (a.pixels(), b.pixels()) else {

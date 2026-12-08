@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use ui_core::colour::ContentColour;
+use ui_core::foundation::colour::ContentColour;
 use windows::Win32::Foundation::{HMODULE, POINT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0,

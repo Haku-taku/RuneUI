@@ -1,7 +1,7 @@
 //! Context-menu items a node declares, and the engine shows.
 
-use crate::id::Id;
-use crate::shortcut::KeyChord;
+use crate::foundation::id::Id;
+use crate::input::shortcut::KeyChord;
 use crate::text::Family;
 
 /// The mark a quick-action row draws above its label: one glyph in one family.
@@ -49,16 +49,25 @@ pub struct MenuItem {
     pub kind: MenuRow,
     /// Draws a check mark in the leading column.
     pub checked: bool,
+    /// Explicit check/radio semantics; `checked` remains the projected value.
+    pub check: Option<MenuCheck>,
     /// Draws the label boldly, as a dialog's default action is drawn.
     pub is_default: bool,
     /// Why the row is disabled; painted as a second, muted line when present. A strip cell
     /// has no room for the line and draws only the muted ink.
     pub reason: Option<String>,
-    /// The glyph drawn over this row's label when it stands in a quick-action strip.
+    /// A leading glyph, or a glyph above the label in a compact strip.
     pub icon: Option<MenuIcon>,
     /// Stand this row beside its neighbours in the menu's strip of icon-over-label cells
     /// rather than as a full-width row of its own.
     pub compact: bool,
+}
+
+/// A checkable command, whose value is still owned by the application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuCheck {
+    Checkbox,
+    Radio { group: Id },
 }
 
 impl MenuItem {
@@ -71,6 +80,7 @@ impl MenuItem {
             enabled: true,
             kind: MenuRow::Item,
             checked: false,
+            check: None,
             is_default: false,
             reason: None,
             icon: None,
@@ -131,9 +141,27 @@ impl MenuItem {
         self
     }
 
+    pub fn checkable(mut self, checked: bool) -> Self {
+        self.checked = checked;
+        self.check = Some(MenuCheck::Checkbox);
+        self
+    }
+
+    pub fn radio(mut self, group: Id, checked: bool) -> Self {
+        self.checked = checked;
+        self.check = Some(MenuCheck::Radio { group });
+        self
+    }
+
     /// Draw this row as the menu's default action.
     pub fn default_row(mut self) -> Self {
         self.is_default = true;
+        self
+    }
+
+    /// Show a leading glyph without changing this row into a compact cell.
+    pub fn with_icon(mut self, icon: MenuIcon) -> Self {
+        self.icon = Some(icon);
         self
     }
 

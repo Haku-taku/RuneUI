@@ -10,12 +10,12 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use ui_core::geom::{Color, Corners, Insets, Point, Size};
+use ui_core::foundation::geom::{Color, Corners, Insets, Point, Size};
+use ui_core::input::shortcut::{KeyChord, ShortcutId};
 use ui_core::layout::{
     AUTO, Anchor, AutoFlow, AxisSize, Clip, Grow, Overflow, OverlayPlacement, SizeClass, Track,
     TrackList,
 };
-use ui_core::shortcut::{KeyChord, ShortcutId};
 use ui_core::text::{
     Decoration, Family, GenericFamily, LineNumbers, Room, TextAlign, VerticalAlign, Visibility,
 };
@@ -357,7 +357,7 @@ impl Markdown {
                 }
                 _ => return self.width,
             };
-            let (line, _) = self.line_row(row, id, room, style, parts, self.width, cx);
+            let (line, _) = self.line_row(row, id, room, &style, parts, self.width, cx);
             // The row's own text carries the markers' room, so this is the whole line.
             let Some(block) = text_block(&line) else {
                 return self.width;
@@ -481,9 +481,9 @@ impl Markdown {
         // and replacing that would delete text the user selected after pressing this one.
         let (start, end, backwards) = match cx.core().shortcut_selection(self.id) {
             Some(selection) => (
-                selection.anchor.min(selection.caret),
-                selection.anchor.max(selection.caret),
-                selection.anchor > selection.caret,
+                selection.anchor.offset.min(selection.caret.offset),
+                selection.anchor.offset.max(selection.caret.offset),
+                selection.anchor.offset > selection.caret.offset,
             ),
             None => match cx.core().caret_for(self.id) {
                 Some(at) => (at, at, false),
@@ -541,7 +541,7 @@ impl Markdown {
             RowKind::Empty { parts } => (TextStyle::new(self.size), parts),
             _ => return self.block_row(row, id, room, width, cx),
         };
-        let (text, overlays) = self.line_row(row, id, room, style, parts, width, cx);
+        let (text, overlays) = self.line_row(row, id, room, &style, parts, width, cx);
         if row.cells.is_empty() && overlays.is_empty() {
             return text;
         }
@@ -650,7 +650,7 @@ impl Markdown {
         let half = self.size * LINE_GAP_RATIO * 0.5;
         // Whitespace the source spells at the cell's end is the cell's own room: both forms
         // end at the content edge, so the text beside them starts at one column.
-        let gap = self.kept_space(cell, style, cx);
+        let gap = self.kept_space(cell, &style, cx);
         let inner = (width - gap).max(0.0);
         // The cell stretches over the row, however many lines the text beside it wraps to:
         // that is what keeps a quote's bar unbroken. Its bar is placed against this box.
@@ -683,7 +683,7 @@ impl Markdown {
                 .get(source.clone())
                 .unwrap_or("")
                 .to_owned();
-            let mut run = TextRun::new(text, style);
+            let mut run = TextRun::new(text, style.clone());
             run.visibility = match cell.form {
                 Form::Rendered => Visibility::Covered,
                 Form::Source => Visibility::Drawn,
@@ -699,7 +699,7 @@ impl Markdown {
                 true,
                 cx,
             );
-            view.box_model.padding.top += half;
+            view.box_model.padding.grow_vertical_px(half);
             if let NodeData::Text { block, .. } = &mut view.data {
                 // The bytes stand where the stand-in does: a number ends at its dot in both
                 // forms, and the leading matches the body's own first line.
@@ -714,7 +714,7 @@ impl Markdown {
                 // A bullet stands at the marker's first byte; a number ends at its dot, so
                 // a list's numbers line up on their dots instead of starting ragged.
                 CellLook::Bullet | CellLook::Ordered => {
-                    let label = self.label(id.with("label"), cell, style, inner, half);
+                    let label = self.label(id.with("label"), cell, &style, inner, half);
                     decl = decl.child(label);
                 }
                 CellLook::Task { checked } => {
@@ -727,8 +727,8 @@ impl Markdown {
     }
 
     /// The label a bullet or a number stands as: text, not a marker, so it holds no position.
-    fn label(&self, id: Id, cell: &Cell, style: TextStyle, width: f32, half: f32) -> Decl {
-        let mut block = TextBlock::plain(cell.label.clone(), style);
+    fn label(&self, id: Id, cell: &Cell, style: &TextStyle, width: f32, half: f32) -> Decl {
+        let mut block = TextBlock::plain(cell.label.clone(), style.clone());
         block.align = cell_align(cell.look);
         block.line_gap = self.size * LINE_GAP_RATIO;
         let mut decl = Decl::container(id, NodeKind::Text)
@@ -817,7 +817,7 @@ impl Markdown {
                 if !cell.written {
                     continue;
                 }
-                let want = self.cell_want(cell, style, cx);
+                let want = self.cell_want(cell, &style, cx);
                 let entry = shared.entry((owner.to_vec(), look)).or_insert(0.0);
                 *entry = entry.max(want);
             }
@@ -835,8 +835,8 @@ impl Markdown {
                         Some((owner, look)) => shared
                             .get(&(owner.to_vec(), look))
                             .copied()
-                            .unwrap_or_else(|| self.cell_want(cell, style, cx)),
-                        None => self.cell_want(cell, style, cx),
+                            .unwrap_or_else(|| self.cell_want(cell, &style, cx)),
+                        None => self.cell_want(cell, &style, cx),
                     })
                     .collect();
                 let corners = row
@@ -852,7 +852,7 @@ impl Markdown {
             .collect()
     }
 
-    fn cell_want(&self, cell: &Cell, style: TextStyle, cx: &crate::Cx<'_, '_>) -> f32 {
+    fn cell_want(&self, cell: &Cell, style: &TextStyle, cx: &crate::Cx<'_, '_>) -> f32 {
         let source = cell
             .source
             .as_ref()
@@ -866,7 +866,7 @@ impl Markdown {
 
     /// The advance of the whitespace the source spells at a cell's end: the rendered form
     /// draws a label where those bytes stand, and keeps the gap they left beside it.
-    fn kept_space(&self, cell: &Cell, style: TextStyle, cx: &crate::Cx<'_, '_>) -> f32 {
+    fn kept_space(&self, cell: &Cell, style: &TextStyle, cx: &crate::Cx<'_, '_>) -> f32 {
         // A task's box and a quote's bar carry their own gap in `stand_in`.
         if matches!(cell.look, CellLook::Task { .. } | CellLook::Quote) {
             return 0.0;
@@ -881,7 +881,7 @@ impl Markdown {
 
     /// The width the rendered form needs by itself: the label, the box with its gap, or
     /// the bar with its. A label's separator is the cell's own room (`kept_space`).
-    fn stand_in(&self, cell: &Cell, style: TextStyle, cx: &crate::Cx<'_, '_>) -> f32 {
+    fn stand_in(&self, cell: &Cell, style: &TextStyle, cx: &crate::Cx<'_, '_>) -> f32 {
         match cell.look {
             CellLook::Bullet | CellLook::Ordered => self.advance(&cell.label, style, cx),
             CellLook::Task { .. } => TASK_BOX + TASK_GAP,
@@ -891,12 +891,15 @@ impl Markdown {
     }
 
     /// The advance of `text` in `style`, or zero where the host has no measurer.
-    fn advance(&self, text: &str, style: TextStyle, cx: &crate::Cx<'_, '_>) -> f32 {
+    fn advance(&self, text: &str, style: &TextStyle, cx: &crate::Cx<'_, '_>) -> f32 {
         if text.is_empty() {
             return 0.0;
         }
-        cx.text_size(&TextBlock::plain(text.to_owned(), style), f32::INFINITY)
-            .map_or(0.0, |size| size.w)
+        cx.text_size(
+            &TextBlock::plain(text.to_owned(), style.clone()),
+            f32::INFINITY,
+        )
+        .map_or(0.0, |size| size.w)
     }
 
     /// The style the row's own text draws in; a marker takes the style of the line it starts.
@@ -934,8 +937,7 @@ impl Markdown {
         // line, wraps to three, or holds nothing at all. The row's own frame, when it has
         // one, stretches over this padding, which is what keeps a quote's bar unbroken.
         let half = self.size * LINE_GAP_RATIO * 0.5;
-        body.box_model.padding.top += half;
-        body.box_model.padding.bottom += half;
+        body.box_model.padding.grow_vertical_px(half);
         body
     }
 
@@ -1052,7 +1054,7 @@ impl Markdown {
         row: &Row,
         id: Id,
         room: &RowRoom,
-        style: TextStyle,
+        style: &TextStyle,
         parts: &[Part],
         width: f32,
         cx: &crate::Cx<'_, '_>,
@@ -1088,7 +1090,7 @@ impl Markdown {
                 // The bytes stay in the line under the stand-in that paints over them: kept
                 // in the flow with their advance, so a caret can stand among them and a drag
                 // can take them, while the atom alone draws.
-                let mut run = TextRun::new(text.clone(), style);
+                let mut run = TextRun::new(text.clone(), style.clone());
                 run.visibility = Visibility::Covered;
                 run.room = Some(Room::new(0.0, TextAlign::Start));
                 runs.push(run);
@@ -1121,7 +1123,7 @@ impl Markdown {
                 // Bytes with no stand-in — an indent, a quiet line's room, a revealed
                 // marker — keep the room the cell shares. The editor draws the source as
                 // written; a page draws the structure its own way and shows none of it.
-                let mut run = TextRun::new(text, style);
+                let mut run = TextRun::new(text, style.clone());
                 if self.editable {
                     run.ink = Some(self.marker_ink);
                     run.room = Some(Room::new(here, cell_align(cell.look)));
@@ -1152,7 +1154,7 @@ impl Markdown {
         for part in parts {
             let at = part.source.start - start;
             let text = source.get(part.source.clone()).unwrap_or("").to_owned();
-            let mut run = TextRun::new(text, style);
+            let mut run = TextRun::new(text, style.clone());
             match &part.role {
                 Role::Content => self.look(&mut run, part.source.clone()),
                 Role::Syntax { form } => {
@@ -1184,7 +1186,7 @@ impl Markdown {
                         ObjectKind::Entity => {
                             if let Some(object) = self.glyph_object(
                                 part.text.to_string(),
-                                style,
+                                &style,
                                 run.ink.unwrap_or(self.ink),
                                 cx,
                             ) {
@@ -1200,10 +1202,10 @@ impl Markdown {
                             // which is the superscript position without a baseline shift.
                             let raised = TextStyle {
                                 size: style.size * 0.75,
-                                ..style
+                                ..style.clone()
                             };
                             if let Some(object) =
-                                self.glyph_object(part.text.to_string(), raised, self.link_ink, cx)
+                                self.glyph_object(part.text.to_string(), &raised, self.link_ink, cx)
                             {
                                 let mut atom = AtomBox::new(at, object.size())
                                     .spanning(run.text.len())
@@ -1219,7 +1221,7 @@ impl Markdown {
         }
         if runs.is_empty() {
             // An empty row still owns a line box, and the cells' room is its first line's.
-            runs.push(TextRun::new("", style));
+            runs.push(TextRun::new("", style.clone()));
         }
         let mut decl = self.text_frame(
             id.with("text"),
@@ -1242,8 +1244,7 @@ impl Markdown {
             }
             block.hanging = taken;
         }
-        decl.box_model.padding.top += half;
-        decl.box_model.padding.bottom += half;
+        decl.box_model.padding.grow_vertical_px(half);
         (decl, overlays)
     }
 
@@ -1252,27 +1253,27 @@ impl Markdown {
     fn marker_stand_in(
         &self,
         cell: &Cell,
-        style: TextStyle,
+        style: &TextStyle,
         room: f32,
         cx: &crate::Cx<'_, '_>,
-    ) -> Option<ui_core::math::InlineObject> {
+    ) -> Option<ui_core::text::formula::InlineObject> {
         let mut object = self.glyph_object(cell.label.clone(), style, self.marker_ink, cx)?;
         let gap = self.kept_space(cell, style, cx);
         let offset = match cell_align(cell.look) {
             TextAlign::End => (room - gap - object.size().w).max(0.0),
             _ => 0.0,
         };
-        if let ui_core::math::InlineObject::Glyphs { offset: at, .. } = &mut object {
+        if let ui_core::text::formula::InlineObject::Glyphs { offset: at, .. } = &mut object {
             *at = offset;
         }
         Some(object)
     }
 
     /// A cell's room with no glyph in it: the bytes stay positions, a shape paints over it.
-    fn room_atom(at: usize, len: usize, width: f32, style: TextStyle) -> AtomBox {
-        let object = ui_core::math::InlineObject::Glyphs {
+    fn room_atom(at: usize, len: usize, width: f32, style: &TextStyle) -> AtomBox {
+        let object = ui_core::text::formula::InlineObject::Glyphs {
             text: String::new(),
-            style,
+            style: style.clone(),
             ink: Color::TRANSPARENT,
             size: Size::new(0.0, 0.0),
             baseline: 0.0,
@@ -1382,7 +1383,7 @@ impl Markdown {
             let (_, range, mapped) = crate::text::typed_input(&value, Some(at), Some(preedit));
             let style = runs
                 .first()
-                .map(|run| run.style)
+                .map(|run| run.style.clone())
                 .unwrap_or(TextStyle::new(self.size));
             runs = crate::text::splice_run(runs, at, TextRun::new(&preedit.text, style));
             caret_at = mapped;
@@ -1416,6 +1417,7 @@ impl Markdown {
             }),
             caret: caret_at.map(|offset| ui_core::Caret {
                 offset,
+                affinity: ui_core::TextAffinity::Downstream,
                 color: self.caret_ink,
             }),
             selection: selection_prim,
@@ -1468,7 +1470,7 @@ impl Markdown {
         let numbered = self.code.line_numbers && lines > 0;
         let gutter = if self.code.line_numbers {
             let digits = lines.max(1).to_string().len();
-            self.advance(&"0".repeat(digits), style, cx) + CODE_NUMBER_GAP
+            self.advance(&"0".repeat(digits), &style, cx) + CODE_NUMBER_GAP
         } else {
             0.0
         };
@@ -1605,7 +1607,7 @@ impl Markdown {
         }
         match columns {
             0 => 0.0,
-            count => self.advance(&" ".repeat(count), self.code_text_style(), cx),
+            count => self.advance(&" ".repeat(count), &self.code_text_style(), cx),
         }
     }
 
@@ -1824,7 +1826,7 @@ impl Markdown {
         if let Some(fence) = fence {
             // Away from the caret the fence text keeps the head's room but names no
             // position, so the head lays out both states while only one can be edited.
-            let mut run = TextRun::new(source_text(&self.document, fence), *style);
+            let mut run = TextRun::new(source_text(&self.document, fence), style.clone());
             if shows_fence {
                 run.visibility = Visibility::Drawn;
             } else {
@@ -1909,7 +1911,7 @@ impl Markdown {
         cx: &crate::Cx<'_, '_>,
     ) -> Decl {
         let range = &leading.range;
-        let mut run = TextRun::new(source_text(&self.document, range), *style);
+        let mut run = TextRun::new(source_text(&self.document, range), style.clone());
         run.ink = Some(self.marker_ink);
         // The card stands for the column, so the bytes take none of their own until the
         // source form draws them.
@@ -1997,10 +1999,10 @@ impl Markdown {
     }
 
     /// The runs a fenced block draws, highlighted by the page when it has a grammar.
-    fn code_runs(&self, language: Option<&str>, text: &str, style: TextStyle) -> Vec<TextRun> {
+    fn code_runs(&self, language: Option<&str>, text: &str, style: &TextStyle) -> Vec<TextRun> {
         match self.highlight(language, text, style, None) {
             Some(runs) => runs,
-            None => vec![TextRun::new(text.to_owned(), style)],
+            None => vec![TextRun::new(text.to_owned(), style.clone())],
         }
     }
 
@@ -2022,7 +2024,7 @@ impl Markdown {
         let (range, lines) = self.code_content(block, content_end);
         let text = source_text(&self.document, &range);
         let prefixes = local_prefixes(indents, &range, strip);
-        let runs = cover(self.code_runs(language, &text, *style), &prefixes);
+        let runs = cover(self.code_runs(language, &text, style), &prefixes);
         let members = self.code_members(block, indents, &range);
         // The box starts at the code's column, past the gutter, so a broken line starts
         // where the numbers end rather than under them.
@@ -2073,7 +2075,7 @@ impl Markdown {
     ) -> Decl {
         let (range, lines) = self.code_content(block, content_end);
         let content = source_text(&self.document, &range);
-        let mut runs = self.code_runs(language, &content, *style);
+        let mut runs = self.code_runs(language, &content, style);
         for run in &mut runs {
             run.visibility = Visibility::Covered;
         }
@@ -2082,7 +2084,7 @@ impl Markdown {
         let prefixes = local_prefixes(indents, &range, strip);
         let mut runs = cover(runs, &prefixes);
         if runs.is_empty() {
-            runs.push(TextRun::new(String::new(), *style));
+            runs.push(TextRun::new(String::new(), style.clone()));
         }
         let mut text = Decl::container(id, NodeKind::Text)
             .absolute()
@@ -2199,8 +2201,13 @@ impl Markdown {
                     params.scrollbar = Some(ui_core::Scrollbar {
                         vertical: None,
                         horizontal: Some(ui_core::ScrollbarBar {
-                            thumb: ui_core::geom::Rect::new(start, y, size, thickness),
-                            track: ui_core::geom::Rect::new(0.0, y, geom.viewport_w, thickness),
+                            thumb: ui_core::foundation::geom::Rect::new(start, y, size, thickness),
+                            track: ui_core::foundation::geom::Rect::new(
+                                0.0,
+                                y,
+                                geom.viewport_w,
+                                thickness,
+                            ),
                             track_fill: Color::TRANSPARENT,
                             thumb_fill: Color {
                                 a: 0.35,
@@ -2361,21 +2368,21 @@ impl Markdown {
             let container = 0..value.start - close.start;
             let mut runs = Vec::with_capacity(3);
             if !container.is_empty() {
-                let mut run = TextRun::new(text[container.clone()].to_owned(), *style);
+                let mut run = TextRun::new(text[container.clone()].to_owned(), style.clone());
                 run.visibility = Visibility::Covered;
                 run.room = Some(Room::new(0.0, TextAlign::Start));
                 runs.push(run);
             }
             let own = value.start - close.start..value.end - close.start;
-            let mut member = TextRun::new(text[own.clone()].to_owned(), *style);
+            let mut member = TextRun::new(text[own.clone()].to_owned(), style.clone());
             member.visibility = Visibility::Covered;
             member.room = Some(Room::new(0.0, TextAlign::Start));
             runs.push(member);
-            let mut rest = TextRun::new(text[own.end..].to_owned(), *style);
+            let mut rest = TextRun::new(text[own.end..].to_owned(), style.clone());
             rest.visibility = form;
             if !shows_fence {
                 let foot = (width - CODE_CARD_PAD * 1.5).max(0.0);
-                let taken = self.advance(&text[..own.end], *style, cx);
+                let taken = self.advance(&text[..own.end], style, cx);
                 rest.room = Some(Room::new((foot - taken).max(0.0), TextAlign::Start));
             }
             runs.push(rest);
@@ -2981,7 +2988,7 @@ impl Markdown {
                 id.with("text"),
                 &projection,
                 width,
-                style,
+                &style,
                 self.ink,
                 cx,
             ));
@@ -3108,9 +3115,9 @@ impl Markdown {
         let mut text = ui_richtext::to_text_block(
             &self.document,
             cell,
-            base,
+            base.clone(),
             |run, marks| self.look_kinds(run, marks),
-            |marks, source| self.inline_object(marks, source, base, cx),
+            |marks, source| self.inline_object(marks, source, &base, cx),
         );
         if header {
             for run in &mut text.runs {
@@ -3186,7 +3193,7 @@ impl Markdown {
         id: Id,
         projection: &ui_richtext::Projection,
         width: f32,
-        style: TextStyle,
+        style: &TextStyle,
         ink: Color,
         cx: &crate::Cx<'_, '_>,
     ) -> Decl {
@@ -3198,7 +3205,7 @@ impl Markdown {
             // table's cells read as, so it stays drawn whatever form its fence is in.
             let syntax = shown.run.syntax.is_some();
             let hidden = syntax && shown.form == ui_richtext::Form::Rendered;
-            let mut run = TextRun::new(shown.run.text.clone(), style);
+            let mut run = TextRun::new(shown.run.text.clone(), style.clone());
             run.visibility = match hidden {
                 true => Visibility::Hidden,
                 false => Visibility::Drawn,
@@ -3281,7 +3288,7 @@ impl Markdown {
         &self,
         marks: &[&ui_richtext::MarkKind],
         source: &str,
-        base: TextStyle,
+        base: &TextStyle,
         cx: &crate::Cx<'_, '_>,
     ) -> Option<ui_core::InlineObject> {
         if marks
@@ -3306,11 +3313,11 @@ impl Markdown {
         }
         // The reading path already hands over the decoded character; the run's style is
         // what the character would have been drawn with.
-        let mut run = TextRun::new("", base);
+        let mut run = TextRun::new("", base.clone());
         self.look_kinds(&mut run, marks);
         self.glyph_object(
             source.to_owned(),
-            run.style,
+            &run.style,
             run.ink.unwrap_or(self.ink),
             cx,
         )
@@ -3321,14 +3328,17 @@ impl Markdown {
     fn glyph_object(
         &self,
         text: String,
-        style: TextStyle,
+        style: &TextStyle,
         ink: Color,
         cx: &crate::Cx<'_, '_>,
     ) -> Option<ui_core::InlineObject> {
-        let layout = cx.text_layout(&TextBlock::plain(text.clone(), style), f32::INFINITY)?;
+        let layout = cx.text_layout(
+            &TextBlock::plain(text.clone(), style.clone()),
+            f32::INFINITY,
+        )?;
         Some(ui_core::InlineObject::Glyphs {
             text,
-            style,
+            style: style.clone(),
             ink,
             size: layout.size(),
             baseline: layout.baseline,
@@ -3342,10 +3352,10 @@ impl Markdown {
         &self,
         language: Option<&str>,
         content: &str,
-        style: TextStyle,
+        style: &TextStyle,
         fill: Option<Color>,
     ) -> Option<Vec<TextRun>> {
-        let mut runs = (self.code_style?)(language, content, style)?;
+        let mut runs = (self.code_style?)(language, content, style.clone())?;
         let bytes: usize = runs.iter().map(|run| run.text.len()).sum();
         if bytes != content.len() {
             return None;

@@ -19,4 +19,4 @@ pub use layout::{MAX_TAPS, UNIT_QUAD};
 pub use program::{ProgramKey, ProgramSpec};
 pub use renderer::{AtlasUpload, CanvasUpload, GpuRenderer, RenderStats, as_bytes, partial_frames};
 pub use target::RenderTarget;
-pub use ui_core::draw::Sampling;
+pub use ui_core::render::draw::Sampling;

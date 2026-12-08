@@ -1,0 +1,11 @@
+neu-eyebrow = BOX-SHADOW / 参考验收
+neu-title = 柔和的表面
+neu-description = 两个方向相反的阴影让卡片从同色背景中浮起。凹陷面板反转光照方向，保留同一表面颜色。
+neu-well-title = 内凹表面
+neu-well-body = 两层 inset 阴影共用一个盒子。按 CSS 列表顺序，第一层阴影覆盖在第二层之上。
+neu-raised = 凸起
+neu-inset = 凹陷
+neu-flatten = 收起卡片阴影
+neu-restore = 恢复卡片阴影
+neu-interaction = 悬停、按下或使用 Tab；切换卡片以观察 400 毫秒阴影淡入淡出。
+neu-reference = 参考：Themesberg · Neumorphism UI（MIT）。沿用原始底色、阴影颜色与偏移，组合为 CSS 绘制验收面板。

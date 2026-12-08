@@ -1,0 +1,12 @@
+controls-window = CSS design controls
+controls-title = One engine, two design languages
+controls-description = Independent CSS controls · shared variables, layers, transforms and transitions
+controls-md3 = Material Design 3
+controls-fluent = Fluent UI 2
+controls-switch = Switch
+controls-slider = Slider
+controls-disabled = Disabled · mirrors the current value
+controls-value = { $value }
+controls-md3-source = MD3 38.2.9 export · generated CSS · 52×32 switch · xsmall slider, 4×44 handle
+controls-fluent-source = Fluent React v9 medium controls · 40×20 switch · 20px slider thumb
+controls-instructions = Click switches, or drag their thumb and release to snap to a side. Click or drag sliders; arrows adjust, Home/End reach endpoints. Tab shows focus. Escape cancels a drag. Decorative ticks and label arrows are omitted.

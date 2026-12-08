@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ui_core::geom::{Color, Corners, Insets, Point};
+use ui_core::foundation::geom::{Color, Corners, Insets, Point};
 use ui_core::layout::{AxisSize, Grow, SizeClass};
 use ui_core::{Decl, Id, NodeData, NodeKind, TextAlign, TextBlock, TextRun, TextStyle};
 use ui_platform::{App, AppLoop, OffscreenTarget};
@@ -121,6 +121,7 @@ fn hand_written() -> Decl {
             data: NodeData::Text {
                 ink: color,
                 block: std::sync::Arc::new(TextBlock {
+                    base_style: None,
                     runs: vec![TextRun::new(body, TextStyle::new(size).weight(weight))],
                     align: TextAlign::Start,
                     max_lines: None,
@@ -131,6 +132,7 @@ fn hand_written() -> Decl {
                     input_base: None,
                     line_numbers: None,
                     structures: Vec::new(),
+                    ..Default::default()
                 }),
                 caret: None,
                 selection: None,

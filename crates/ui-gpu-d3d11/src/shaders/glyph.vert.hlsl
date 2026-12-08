@@ -1,7 +1,11 @@
 // One glyph: a quad sampling either the coverage atlas or the colour atlas.
 
 VsOut main(VsIn input) {
-    float2 device = input.a_rect.xy + input.a_unit * input.a_rect.zw;
+    float2 local = input.a_rect.xy + input.a_unit * input.a_rect.zw;
+    float2 device = float2(
+        input.a_m.x * local.x + input.a_m.z * local.y + input.a_t.x,
+        input.a_m.y * local.x + input.a_m.w * local.y + input.a_t.y
+    );
     VsOut output;
     output.position = float4(device_to_ndc(device), 0.0, 1.0);
     float2 texel = input.a_atlas.xy + input.a_unit * input.a_atlas.zw;

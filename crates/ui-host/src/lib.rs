@@ -9,7 +9,10 @@
 //! frame rate, a dma-buf count — rather than by not existing.
 
 mod application;
+mod webview_ext;
 pub use application::*;
+pub mod compat;
+pub use webview_ext::{WebViewHostExt, WebViewSurfaceExt};
 
 #[cfg(unix)]
 pub use ui_platform_wayland::{
@@ -24,34 +27,23 @@ pub use ui_platform_win32::{
 // The options and the turn belong to the portable contract, not to a backend: restating them
 // on the platform side would give one app two structs that drift apart.
 pub use ui_platform::{HostSession, SessionOptions, Tick};
+pub use ui_webview as webview;
 
-// The application contract: one app, one window type, options at creation and explicit
-// methods for what may change while the process runs.
+// Options and shared window vocabulary belong to the portable contract. The per-window
+// author trait and its context live in `compat` until their callers migrate.
 pub use ui_platform::app::{
-    App, AppCtx, AppOptions, Capabilities, CloseReason, LanguagePolicy, MotionPolicy, QuitPolicy,
-    RendererOptions, Root, Script, ThemePolicy, TrayHandle, WindowCtx, WindowHandle, WindowId,
-    WindowOptions,
+    AppOptions, Capabilities, CloseReason, LanguagePolicy, MotionPolicy, QuitPolicy,
+    RendererOptions, Script, ThemePolicy, TrayHandle, WindowId, WindowOptions,
 };
 // The notification area's vocabulary: an app builds an icon and a menu here and names them
 // in `AppCtx::add_tray`, without reaching into the portable crate.
-pub use ui_platform::tray::{Icon, Menu, MenuEntry, TrayEvent, TrayId};
 pub use ui_platform::host::FontFace;
 pub use ui_platform::theme::{ThemeHandle, ThemePreference as HostThemePreference};
+pub use ui_platform::tray::{Icon, Menu, MenuEntry, TrayEvent, TrayId};
 pub use ui_platform::window::{
     Anchor, AutoHide, ColourPolicy, Constraint, ExclusiveZone, KeyboardMode, Layer, LayerSpec,
     SurfaceRole, SurfaceSpec,
 };
-
-/// Run one app until the process quits.
-///
-/// The backend for this target is opened here; it is the only place the choice appears.
-pub fn run<A: App + 'static>(
-    options: AppOptions,
-    launch: impl FnOnce(&mut AppCtx) -> Result<A, String>,
-) -> Result<(), String> {
-    let backend = connect()?;
-    ui_platform::runner::run(Box::new(backend), options, launch)
-}
 
 // The classic shell menu is a capability, not a backend choice: the portable row and host
 // contracts are re-exported so an app needs only this crate to name them.

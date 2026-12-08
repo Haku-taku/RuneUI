@@ -1,6 +1,7 @@
 float4 main(PsIn input) : SV_Target {
-    float d = sd_round_box(input.v_local, input.v_half, input.v_radius, input.v_shape);
-    // One device pixel of feather; the SDF is already in pixel units.
+    float d = sd_round_box(input.v_local, input.v_half, input.v_radius, input.v_shape)
+        * input.v_scale;
+    // One device pixel of feather.
     float cov = clamp(AA - d, 0.0, 1.0);
     if (cov <= 0.0) {
         discard;

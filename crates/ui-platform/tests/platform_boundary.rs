@@ -10,11 +10,11 @@ use std::path::{Path, PathBuf};
 /// Crates that must build and run on any platform.
 const PORTABLE: &[&str] = &[
     "ui-core",
+    "ui-macros",
     "ui-color-hct",
     "ui-css",
     "ui-css-macro",
     "ui-design",
-    "ui-gallery",
     "ui-gpu-scene",
     "ui-highlight",
     "ui-i18n",
@@ -25,16 +25,22 @@ const PORTABLE: &[&str] = &[
     "ui-picker",
     "ui-platform",
     "ui-text-fontique",
+    "ui-webview",
     "ui-richtext",
     "ui-style",
     "ui-widgets",
-    "ui-widgets-fluent",
-    "ui-widgets-glass",
-    "ui-widgets-md3",
 ];
 
 /// Crates allowed to touch OS-specific APIs, and why.
 const PLATFORM_BOUND: &[(&str, &str)] = &[
+    (
+        "ui-webview-cef",
+        "CEF browser runtime: native subprocesses, Chromium shared library and OS input codes",
+    ),
+    (
+        "ui-webview-wpe",
+        "WPE WebKit runtime: GLib main context, WPE display/view and Linux dma-buf frames",
+    ),
     (
         "ui-platform-wayland",
         "Wayland window backend: wayland-client, libc, xkbcommon",
@@ -61,7 +67,7 @@ const PLATFORM_BOUND: &[(&str, &str)] = &[
     ),
     (
         "ui-platform-win32",
-        "Win32 window + DXGI swap chain: user32 and dxgi are Windows APIs, and the crate is empty off Windows",
+        "Win32 window, DXGI swap chain and optional WebView2 runtime: user32, dxgi, DirectComposition and the dynamic WebView2 loader are Windows APIs",
     ),
 ];
 
@@ -99,6 +105,68 @@ fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
+}
+
+fn application_neutral_violations(root: &Path) -> Vec<String> {
+    // Keep the application brand out of the guard itself while making its text searchable.
+    let forbidden = ["crab", "snap"].concat();
+    let mut pending = vec![root.to_path_buf()];
+    let mut violations = Vec::new();
+    while let Some(directory) = pending.pop() {
+        let entries = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) => panic!("could not inspect {}: {error}", directory.display()),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => panic!("could not inspect {}: {error}", directory.display()),
+            };
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name == ".git" || name == ".learnings" || name == "target" {
+                continue;
+            }
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(error) => panic!("could not inspect {}: {error}", path.display()),
+            };
+            if file_type.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            if name.contains(&forbidden) {
+                violations.push(format!("{}: branded file name", path.display()));
+            }
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) => panic!("could not read {}: {error}", path.display()),
+            };
+            // Binary assets are not naming surfaces; only UTF-8 contents participate.
+            let Ok(text) = String::from_utf8(bytes) else {
+                continue;
+            };
+            if text.to_ascii_lowercase().contains(&forbidden) {
+                violations.push(format!("{}: branded text", path.display()));
+            }
+        }
+    }
+    violations.sort();
+    violations
+}
+
+#[test]
+fn framework_owned_files_are_application_neutral() {
+    let violations = application_neutral_violations(&workspace_root());
+    assert!(
+        violations.is_empty(),
+        "the UI framework must not carry its consumer's brand in names or text.\n{}",
+        violations.join("\n")
+    );
 }
 
 #[test]
@@ -209,4 +277,30 @@ fn every_abstraction_crate_is_classified() {
         unclassified.is_empty(),
         "these crates are neither in PORTABLE nor PLATFORM_BOUND: {unclassified:?}"
     );
+}
+
+#[test]
+fn webview_providers_depend_on_the_portable_contract_only() {
+    let root = workspace_root();
+    for krate in ["ui-webview-cef", "ui-webview-wpe"] {
+        let manifest = root.join("crates").join(krate).join("Cargo.toml");
+        let text = std::fs::read_to_string(&manifest)
+            .unwrap_or_else(|error| panic!("{}: {error}", manifest.display()));
+        assert!(
+            !text.lines().any(|line| {
+                let dependency = line.trim_start();
+                dependency.starts_with("ui-platform ")
+                    || dependency.starts_with("ui-platform=")
+                    || dependency.starts_with("ui-platform.")
+            }),
+            "{krate} must depend on ui-webview rather than ui-platform"
+        );
+        assert!(
+            text.lines().any(|line| {
+                let dependency = line.trim_start();
+                dependency.starts_with("ui-webview ") || dependency.starts_with("ui-webview.")
+            }),
+            "{krate} must depend on ui-webview"
+        );
+    }
 }

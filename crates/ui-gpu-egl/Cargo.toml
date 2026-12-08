@@ -10,6 +10,8 @@ license.workspace = true
 # an empty crate still builds whatever it declares.
 [target.'cfg(unix)'.dependencies]
 ui-gpu-scene = { workspace = true }
+ui-core = { workspace = true }
+ui-paint-gpu = { workspace = true }
 khronos-egl = { version = "6.0", features = ["dynamic"] }
 glow = "0.18"
 libc = "0.2"

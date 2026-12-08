@@ -16,16 +16,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ui_core::Event;
-use ui_core::dnd::{
+use ui_core::foundation::geom::Point;
+use ui_core::input::dnd::{
     DndEvent, DragData, DragItem, DropEffect, DropEffects, DropOutcome, Performer,
 };
-use ui_core::geom::Point;
 use wayland_client::protocol::wl_data_device_manager::DndAction;
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
     wl_data_source, wl_shm, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 
 use crate::clipboard::Outbox;
 use crate::shm::ShmBuffer;
@@ -52,6 +53,18 @@ struct DragIcon {
     /// The pool and buffer are kept for as long as the compositor may sample them.
     _buffer: ShmBuffer,
     _wl_buffer: wl_buffer::WlBuffer,
+    viewport: Option<wp_viewport::WpViewport>,
+}
+
+impl Drop for DragIcon {
+    fn drop(&mut self) {
+        if let Some(viewport) = self.viewport.take() {
+            viewport.destroy();
+        }
+        self.surface.destroy();
+        self._wl_buffer.destroy();
+        self._buffer.pool.destroy();
+    }
 }
 
 /// The payload one of our drag sources serves: each offered type and the pipes peers read it
@@ -470,39 +483,65 @@ impl Drag {
     /// Build a drag icon from the engine's straight sRGB BGRA image.
     ///
     /// Wayland interprets ARGB8888 with premultiplied alpha, so the engine's colour
-    /// channels are scaled by their alpha here, the same conversion the Win32 backend
-    /// makes before handing OLE a bitmap.
+    /// channels are scaled by their alpha exactly once here.
     fn make_icon(
         &self,
-        image: &ui_platform::view::DragImage,
+        image: &ui_platform::session::DragImage,
         compositor: &wl_compositor::WlCompositor,
+        viewporter: Option<&wp_viewporter::WpViewporter>,
         shm: Option<&wl_shm::WlShm>,
         qh: &QueueHandle<WindowState>,
     ) -> Option<DragIcon> {
-        let (width, height) = image.size;
-        let length = (width as usize)
-            .checked_mul(height as usize)?
+        let (source_width, source_height) = image.size;
+        let (width, height) = if viewporter.is_some() {
+            image.size
+        } else {
+            image.logical_size
+        };
+        let length = (source_width as usize)
+            .checked_mul(source_height as usize)?
             .checked_mul(4)?;
-        if width == 0 || height == 0 || image.bgra.len() < length {
+        if width == 0
+            || height == 0
+            || source_width == 0
+            || source_height == 0
+            || image.logical_size.0 == 0
+            || image.logical_size.1 == 0
+            || width > i32::MAX as u32
+            || height > i32::MAX as u32
+            || image.logical_size.0 > i32::MAX as u32
+            || image.logical_size.1 > i32::MAX as u32
+            || image.bgra.len() < length
+        {
             return None;
         }
         let shm = shm?;
-        let surface = compositor.create_surface(qh, ());
-        // `attach`'s x and y are deprecated from version 5 onwards; the hotspot lives in
-        // the surface's own offset instead.
-        if surface.version() >= 5 {
-            surface.offset(-image.hotspot.0, -image.hotspot.1);
-        }
         let mut buffer = ShmBuffer::new(shm, qh, width, height)?;
-        let (sources, _) = image.bgra[..length].as_chunks::<4>();
-        let (pixels, _) = buffer.bytes_mut().as_chunks_mut::<4>();
-        for (source, pixel) in sources.iter().zip(pixels) {
+        for (index, pixel) in buffer
+            .bytes_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let x = index % width as usize;
+            let y = index / width as usize;
+            let source_x = x * source_width as usize / width as usize;
+            let source_y = y * source_height as usize / height as usize;
+            let offset = (source_y * source_width as usize + source_x) * 4;
+            let source = image.bgra.get(offset..offset + 4)?;
             let alpha = u32::from(source[3]);
             pixel[0] = (u32::from(source[0]) * alpha / 255) as u8;
             pixel[1] = (u32::from(source[1]) * alpha / 255) as u8;
             pixel[2] = (u32::from(source[2]) * alpha / 255) as u8;
             pixel[3] = source[3];
         }
+        let surface = compositor.create_surface(qh, ());
+        let viewport = viewporter.map(|manager| {
+            let viewport = manager.get_viewport(&surface, qh, ());
+            viewport.set_destination(image.logical_size.0 as i32, image.logical_size.1 as i32);
+            viewport
+        });
         let wl_buffer = buffer.pool.create_buffer(
             0,
             width as i32,
@@ -512,13 +551,24 @@ impl Drag {
             qh,
             (),
         );
-        surface.attach(Some(&wl_buffer), 0, 0);
+        if surface.version() >= 5 {
+            surface.attach(Some(&wl_buffer), 0, 0);
+            // Apply after attach: some compositors copy its zero offset into pending state.
+            surface.offset(-image.logical_hotspot.0, -image.logical_hotspot.1);
+        } else {
+            surface.attach(
+                Some(&wl_buffer),
+                -image.logical_hotspot.0,
+                -image.logical_hotspot.1,
+            );
+        }
         surface.damage_buffer(0, 0, width as i32, height as i32);
         surface.commit();
         Some(DragIcon {
             surface,
             _buffer: buffer,
             _wl_buffer: wl_buffer,
+            viewport,
         })
     }
 
@@ -530,8 +580,9 @@ impl Drag {
         device: &wl_data_device::WlDataDevice,
         surface: &wl_surface::WlSurface,
         compositor: &wl_compositor::WlCompositor,
+        viewporter: Option<&wp_viewporter::WpViewporter>,
         shm: Option<&wl_shm::WlShm>,
-        image: Option<&ui_platform::view::DragImage>,
+        image: Option<&ui_platform::session::DragImage>,
         serial: u32,
         qh: &QueueHandle<WindowState>,
         conn: &Connection,
@@ -541,7 +592,7 @@ impl Drag {
         if offers.is_empty() || actions.is_empty() || serial == 0 {
             return false;
         }
-        let icon = image.and_then(|image| self.make_icon(image, compositor, shm, qh));
+        let icon = image.and_then(|image| self.make_icon(image, compositor, viewporter, shm, qh));
         // The compositor tracks one drag at a time; a second gesture replaces the first.
         if let Some(previous) = self.outgoing.take() {
             previous.source.destroy();
@@ -559,8 +610,6 @@ impl Drag {
         for (mime, _) in &offers {
             source.offer(mime.clone());
         }
-        // A DnD icon surface takes the compositor's drag-icon role. It has no viewport:
-        // one image pixel is one surface pixel, so the hotspot offset is in the same units.
         device.start_drag(
             Some(&source),
             surface,
@@ -807,14 +856,14 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for WindowState {
                 if state.drag().owns_source(source) {
                     events.extend(state.drag().serve(&mime_type, fd));
                 } else {
-                    state.clipboard().serve_source(&mime_type, fd);
+                    state.clipboard().serve_source(source, &mime_type, fd);
                 }
             }
             wl_data_source::Event::Cancelled => {
                 if state.drag().owns_source(source) {
                     events.extend(state.drag().settle(false));
                 } else {
-                    state.clipboard().cancel_source();
+                    state.clipboard().cancel_source(source);
                 }
             }
             // Version 3: the action the destination chose for this session.

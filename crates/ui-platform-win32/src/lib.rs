@@ -13,6 +13,7 @@
 
 #![cfg(windows)]
 
+mod assets;
 mod backend;
 mod capture;
 mod chooser;
@@ -37,6 +38,7 @@ mod tray;
 mod tsf;
 mod volumes;
 mod watch;
+mod webview;
 mod wgc;
 mod window;
 

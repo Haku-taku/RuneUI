@@ -4,6 +4,7 @@
 //! and filters it, keeps the previous rows while the next directory is in flight, and drops
 //! an answer for a directory the user has already left.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,7 +44,13 @@ impl Default for ThumbnailPolicy {
 ///
 /// A trait so the model can be driven from a table in a test, without a worker thread.
 pub trait ListingSource {
-    fn get(&self, request: &ListingRequest) -> ListingState;
+    fn read_untracked(&self, request: &ListingRequest) -> ListingState;
+    fn read_with_stamp(
+        &self,
+        request: &ListingRequest,
+    ) -> (ListingState, Option<ui_core::DependencyStamp>) {
+        (self.read_untracked(request), None)
+    }
     fn invalidate(&self, path: &Path);
 
     /// A claim on the source's own cache, so a dialog left open does not lose its listing
@@ -54,8 +61,16 @@ pub trait ListingSource {
 }
 
 impl ListingSource for Listings {
-    fn get(&self, request: &ListingRequest) -> ListingState {
-        Listings::get(self, request)
+    fn read_with_stamp(
+        &self,
+        request: &ListingRequest,
+    ) -> (ListingState, Option<ui_core::DependencyStamp>) {
+        let (answer, stamp) = Listings::read_with_stamp(self, request);
+        (answer, Some(stamp))
+    }
+
+    fn read_untracked(&self, request: &ListingRequest) -> ListingState {
+        Listings::read_untracked(self, request)
     }
 
     fn invalidate(&self, path: &Path) {
@@ -81,7 +96,7 @@ pub(crate) enum Load {
 /// which names it when this folder is the one on screen.
 pub(crate) enum Subfolders {
     Loading,
-    Ready(Vec<Entry>),
+    Ready(Arc<Vec<Entry>>),
     Failed,
 }
 
@@ -115,6 +130,12 @@ struct DragSelect {
     base: Vec<usize>,
 }
 
+struct SubfolderSnapshot {
+    request: ListingRequest,
+    source: Arc<Vec<Entry>>,
+    folders: Arc<Vec<Entry>>,
+}
+
 pub(crate) struct Model {
     source: Arc<dyn ListingSource>,
     request: ListingRequest,
@@ -129,6 +150,8 @@ pub(crate) struct Model {
     /// Rows the user has marked, always sorted. The answer in a multi mode, and the set the
     /// file verbs act on in every mode.
     marked: Vec<usize>,
+    /// Changes whenever the marked paths can change, so the view can reuse their drag payload.
+    selection_revision: u64,
     /// The row a Shift extension grows from: the last row a plain click or arrow selected.
     anchor: Option<usize>,
     /// The live pointer drag over the rows and the marks it started with, so a drag can
@@ -155,6 +178,8 @@ pub(crate) struct Model {
     pending_select: Option<PathBuf>,
     /// Whether the rows on screen are a search's matches rather than the directory's entries.
     searching: bool,
+    observed_listings: RefCell<Vec<ui_core::DependencyStamp>>,
+    subfolder_snapshot: RefCell<Option<SubfolderSnapshot>>,
 }
 
 impl Model {
@@ -167,6 +192,7 @@ impl Model {
             load: Load::Loading,
             cursor: None,
             marked: Vec::new(),
+            selection_revision: 0,
             anchor: None,
             drag: None,
             filters: Vec::new(),
@@ -180,10 +206,26 @@ impl Model {
             strict_types: false,
             pending_select: None,
             searching: false,
+            observed_listings: RefCell::default(),
+            subfolder_snapshot: RefCell::default(),
         };
         // A folder picker answers with the folder it is in until a row says otherwise.
         model.sync_answer();
         model
+    }
+
+    fn read_listing(&self, request: &ListingRequest) -> ListingState {
+        let (answer, stamp) = self.source.read_with_stamp(request);
+        if let Some(stamp) = stamp {
+            self.observed_listings.borrow_mut().push(stamp);
+        }
+        answer
+    }
+
+    pub(crate) fn track_listing_dependencies(&self, cx: &ui_core::Cx<'_>) {
+        for stamp in self.observed_listings.borrow_mut().drain(..) {
+            cx.track_dependency(&stamp);
+        }
     }
 
     /// Put the cursor on `path` as soon as a listing names it; a path the directory does
@@ -215,19 +257,40 @@ impl Model {
             path: path.to_path_buf(),
             show_hidden: self.request.show_hidden,
         };
-        match self.source.get(&request) {
+        match self.read_listing(&request) {
             ListingState::Loading => Subfolders::Loading,
             ListingState::Failed(_) => Subfolders::Failed,
             ListingState::Ready(entries) => {
+                if let Some(snapshot) = self.subfolder_snapshot.borrow().as_ref()
+                    && snapshot.request == request
+                    && Arc::ptr_eq(&snapshot.source, &entries)
+                {
+                    return Subfolders::Ready(Arc::clone(&snapshot.folders));
+                }
                 let mut folders: Vec<Entry> = entries
                     .iter()
                     .filter(|entry| entry.directory)
                     .cloned()
                     .collect();
                 folders.sort_by(compare_entries);
+                let folders = Arc::new(folders);
+                *self.subfolder_snapshot.borrow_mut() = Some(SubfolderSnapshot {
+                    request,
+                    source: entries,
+                    folders: Arc::clone(&folders),
+                });
                 Subfolders::Ready(folders)
             }
         }
+    }
+
+    pub(crate) fn has_subfolders(&self, path: &Path) -> bool {
+        let request = ListingRequest {
+            path: path.to_path_buf(),
+            show_hidden: self.request.show_hidden,
+        };
+        matches!(self.read_listing(&request), ListingState::Ready(entries)
+            if entries.iter().any(|entry| entry.directory))
     }
 
     /// The active filter, or `None` when every file is shown.
@@ -312,6 +375,10 @@ impl Model {
     /// the marks alone cannot say where the keyboard is: the view paints it separately.
     pub(crate) fn is_cursor(&self, index: usize) -> bool {
         self.cursor == Some(index)
+    }
+
+    pub(crate) fn selection_revision(&self) -> u64 {
+        self.selection_revision
     }
 
     /// The paths accept would return now, with the filter they were chosen under.
@@ -457,7 +524,7 @@ impl Model {
         self.marked.clear();
         self.anchor = None;
         self.drag = None;
-        self.sync_answer();
+        self.selection_changed();
     }
 
     /// Whether a save may accept these names: the active filter, when the request enforces
@@ -480,8 +547,7 @@ impl Model {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or_default();
-            filter.matches(name)
-                || mime_type(path).is_some_and(|mime| filter.matches_mime(mime))
+            filter.matches(name) || mime_type(path).is_some_and(|mime| filter.matches_mime(mime))
         })
     }
 
@@ -531,7 +597,7 @@ impl Model {
         self.marked.clear();
         self.anchor = None;
         self.drag = None;
-        self.sync_answer();
+        self.selection_changed();
     }
 
     pub(crate) fn up(&mut self) {
@@ -554,12 +620,15 @@ impl Model {
 
     /// Turn whatever the worker finished into rows.
     pub(crate) fn poll(&mut self) {
-        if self.searching || !matches!(self.load, Load::Loading) {
+        if self.searching {
             return;
         }
-        match self.source.get(&self.request) {
+        match self.read_listing(&self.request) {
             ListingState::Loading => {}
             ListingState::Ready(entries) => {
+                if Arc::ptr_eq(&self.entries, &entries) && matches!(self.load, Load::Ready) {
+                    return;
+                }
                 self.entries = entries;
                 self.sort_and_filter();
                 self.load = Load::Ready;
@@ -641,7 +710,7 @@ impl Model {
             }
             Err(at) => self.marked.insert(at, index),
         }
-        self.sync_answer();
+        self.selection_changed();
     }
 
     /// The paths a file verb acts on: the marked rows, or the cursor's row when nothing is
@@ -683,7 +752,7 @@ impl Model {
             self.cursor = Some(first);
             self.anchor = Some(first);
         }
-        self.sync_answer();
+        self.selection_changed();
         Action::Redraw
     }
 
@@ -708,7 +777,7 @@ impl Model {
         self.marked.clear();
         self.marked.push(next);
         self.anchor = Some(next);
-        self.sync_answer();
+        self.selection_changed();
         Action::Redraw
     }
 
@@ -724,7 +793,7 @@ impl Model {
         self.anchor = Some(anchor);
         self.cursor = Some(next);
         self.marked = self.marks_in(anchor, next, shape);
-        self.sync_answer();
+        self.selection_changed();
         Action::Redraw
     }
 
@@ -739,15 +808,13 @@ impl Model {
         }
         let count = self.rows.len();
         let start = self.cursor.map_or(0, |index| (index + 1) % count);
-        let found = (start..start + count)
-            .map(|at| at % count)
-            .find(|index| {
-                self.rows[*index]
-                    .name
-                    .chars()
-                    .next()
-                    .is_some_and(|initial| initial.to_ascii_lowercase() == letter.to_ascii_lowercase())
-            });
+        let found = (start..start + count).map(|at| at % count).find(|index| {
+            self.rows[*index]
+                .name
+                .chars()
+                .next()
+                .is_some_and(|initial| initial.to_ascii_lowercase() == letter.to_ascii_lowercase())
+        });
         let Some(index) = found else {
             return false;
         };
@@ -762,7 +829,7 @@ impl Model {
             self.cursor = Some(first);
             self.anchor = Some(first);
         }
-        self.sync_answer();
+        self.selection_changed();
         Action::Redraw
     }
 
@@ -787,7 +854,7 @@ impl Model {
         self.marked.clear();
         self.marked.push(index);
         self.anchor = Some(index);
-        self.sync_answer();
+        self.selection_changed();
     }
 
     /// Every cell between two indices, inclusive, in the shape the view shows.
@@ -889,7 +956,7 @@ impl Model {
             marks.dedup();
         }
         self.marked = marks;
-        self.sync_answer();
+        self.selection_changed();
         Action::Redraw
     }
 
@@ -989,14 +1056,14 @@ impl Model {
             let anchor = self.anchor.or(self.cursor).unwrap_or(index);
             self.cursor = Some(index);
             self.marked = self.marks_in(anchor, index, shape);
-            self.sync_answer();
+            self.selection_changed();
             return;
         }
         self.cursor = Some(index);
         self.anchor = Some(index);
         self.marked.clear();
         self.marked.push(index);
-        self.sync_answer();
+        self.selection_changed();
     }
 
     pub(crate) fn accept_enabled(&self) -> bool {
@@ -1013,9 +1080,7 @@ impl Model {
         if !policy.show || entry.directory || entry.len > policy.max_file_size {
             return None;
         }
-        Some(
-            ThumbnailRequest::new(entry.path.clone(), size).versioned(entry.version()),
-        )
+        Some(ThumbnailRequest::new(entry.path.clone(), size).versioned(entry.version()))
     }
 
     /// Ask for the current directory again after a read failed.
@@ -1071,6 +1136,11 @@ impl Model {
             .collect();
         self.marked.sort_unstable();
         self.marked.dedup();
+        self.selection_changed();
+    }
+
+    fn selection_changed(&mut self) {
+        self.selection_revision = self.selection_revision.wrapping_add(1);
         self.sync_answer();
     }
 }
@@ -1167,7 +1237,7 @@ mod tests {
     struct Answers(RefCell<HashMap<ListingRequest, ListingState>>);
 
     impl ListingSource for Answers {
-        fn get(&self, request: &ListingRequest) -> ListingState {
+        fn read_untracked(&self, request: &ListingRequest) -> ListingState {
             match self.0.borrow().get(request) {
                 Some(state) => state.clone(),
                 None => ListingState::Loading,
@@ -1210,7 +1280,11 @@ mod tests {
     }
 
     fn names(model: &Model) -> Vec<&str> {
-        model.rows().iter().map(|entry| entry.name.as_str()).collect()
+        model
+            .rows()
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect()
     }
 
     fn ctrl() -> Modifiers {
@@ -1228,6 +1302,44 @@ mod tests {
     }
 
     #[test]
+    fn subfolder_snapshot_reuses_sorted_rows_and_refreshes_on_source_replacement() {
+        struct SnapshotSource(std::sync::Mutex<Arc<Vec<Entry>>>);
+        impl ListingSource for SnapshotSource {
+            fn read_untracked(&self, _: &ListingRequest) -> ListingState {
+                ListingState::Ready(Arc::clone(&self.0.lock().unwrap()))
+            }
+
+            fn invalidate(&self, _: &Path) {}
+        }
+        let source = Arc::new(SnapshotSource(std::sync::Mutex::new(Arc::new(vec![
+            entry("folder10", true),
+            entry("file", false),
+            entry("folder2", true),
+        ]))));
+        let model = Model::new(source.clone(), PathBuf::from("/dir"), Mode::OpenFile);
+        let ready = || match model.subfolders(Path::new("/dir")) {
+            Subfolders::Ready(rows) => rows,
+            _ => panic!("fixture provides a ready listing"),
+        };
+        let first = ready();
+        assert_eq!(
+            first
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["folder2", "folder10"]
+        );
+        assert!(
+            Arc::ptr_eq(&first, &ready()),
+            "unchanged listing keeps its sorted allocation"
+        );
+        *source.0.lock().unwrap() = Arc::new(vec![entry("replacement", true)]);
+        let replacement = ready();
+        assert!(!Arc::ptr_eq(&first, &replacement));
+        assert_eq!(replacement[0].name, "replacement");
+    }
+
+    #[test]
     fn directories_sort_before_files() {
         let model = model_with("/a", vec![entry("z.txt", false), entry("m", true)]);
         assert_eq!(names(&model), ["m", "z.txt"]);
@@ -1237,7 +1349,11 @@ mod tests {
     fn a_natural_name_order_compares_digit_runs() {
         let model = model_with(
             "/a",
-            vec![entry("file10", false), entry("file2", false), entry("file1", false)],
+            vec![
+                entry("file10", false),
+                entry("file2", false),
+                entry("file1", false),
+            ],
         );
         assert_eq!(names(&model), ["file1", "file2", "file10"]);
     }
@@ -1246,7 +1362,11 @@ mod tests {
     fn a_filter_never_hides_a_directory() {
         let mut model = model_with(
             "/a",
-            vec![entry("keep", true), entry("notes.txt", false), entry("photo.png", false)],
+            vec![
+                entry("keep", true),
+                entry("notes.txt", false),
+                entry("photo.png", false),
+            ],
         );
         model.set_filters(
             vec![FileTypeFilter::new("Text", vec!["*.txt".to_string()])],
@@ -1290,13 +1410,10 @@ mod tests {
     fn a_failed_listing_leaves_no_rows_from_the_one_before_it() {
         let source = Answers(RefCell::new(HashMap::new()));
         answer(&source, "/first", vec![entry("from-first", false)]);
-        source
-            .0
-            .borrow_mut()
-            .insert(
-                ListingRequest::new("/second"),
-                ListingState::Failed(Arc::from("permission denied")),
-            );
+        source.0.borrow_mut().insert(
+            ListingRequest::new("/second"),
+            ListingState::Failed(Arc::from("permission denied")),
+        );
         let mut model = Model::new(Arc::new(source), PathBuf::from("/first"), Mode::OpenFile);
         model.poll();
         model.navigate(PathBuf::from("/second"));
@@ -1313,7 +1430,11 @@ mod tests {
         answer(
             &source,
             "/a",
-            vec![entry("b.txt", false), entry("a.txt", false), entry("c.txt", false)],
+            vec![
+                entry("b.txt", false),
+                entry("a.txt", false),
+                entry("c.txt", false),
+            ],
         );
         let mut model = Model::new(Arc::new(source), PathBuf::from("/a"), Mode::OpenFiles);
         model.poll();
@@ -1414,21 +1535,30 @@ mod tests {
     fn a_single_mode_answers_one_mark_and_clears_when_the_set_cannot() {
         let mut model = model_with(
             "/a",
-            vec![entry("folder", true), entry("a.txt", false), entry("b.txt", false)],
+            vec![
+                entry("folder", true),
+                entry("a.txt", false),
+                entry("b.txt", false),
+            ],
         );
         model.row_clicked(1, Modifiers::NONE, RangeShape::Column, false);
         let (paths, _) = model.accepted().expect("one file is the answer");
         assert_eq!(paths, [PathBuf::from("/dir/a.txt")]);
         // A folder marked for the verbs is not a second candidate.
         model.row_clicked(0, ctrl(), RangeShape::Column, false);
-        let (paths, _) = model.accepted().expect("the folder does not take the file's place");
+        let (paths, _) = model
+            .accepted()
+            .expect("the folder does not take the file's place");
         assert_eq!(paths, [PathBuf::from("/dir/a.txt")]);
         model.row_clicked(2, ctrl(), RangeShape::Column, false);
         assert!(
             model.accepted().is_none(),
             "two files answer no single-file mode"
         );
-        assert!(model.answer().is_empty(), "the field says there is no answer");
+        assert!(
+            model.answer().is_empty(),
+            "the field says there is no answer"
+        );
         model.clear_selection();
         assert!(model.accepted().is_none(), "no mark answers no file");
     }
@@ -1437,17 +1567,25 @@ mod tests {
     fn a_folder_mode_answers_the_marked_folder_or_the_folder_on_screen() {
         let mut model = model_with(
             "/a",
-            vec![entry("one", true), entry("two", true), entry("notes.txt", false)],
+            vec![
+                entry("one", true),
+                entry("two", true),
+                entry("notes.txt", false),
+            ],
         );
         model.mode = Mode::SelectFolder;
         model.sync_answer();
-        let (paths, _) = model.accepted().expect("the folder on screen is the answer");
+        let (paths, _) = model
+            .accepted()
+            .expect("the folder on screen is the answer");
         assert_eq!(paths, [PathBuf::from("/a")]);
         model.row_clicked(0, Modifiers::NONE, RangeShape::Column, false);
         let (paths, _) = model.accepted().expect("the marked folder is the answer");
         assert_eq!(paths, [PathBuf::from("/dir/one")]);
         model.row_clicked(2, ctrl(), RangeShape::Column, false);
-        let (paths, _) = model.accepted().expect("a marked file does not take the folder's place");
+        let (paths, _) = model
+            .accepted()
+            .expect("a marked file does not take the folder's place");
         assert_eq!(paths, [PathBuf::from("/dir/one")]);
         model.row_clicked(1, ctrl(), RangeShape::Column, false);
         assert!(
@@ -1455,7 +1593,9 @@ mod tests {
             "two folders answer no single-folder mode"
         );
         model.clear_selection();
-        let (paths, _) = model.accepted().expect("Ctrl+D falls back to the folder on screen");
+        let (paths, _) = model
+            .accepted()
+            .expect("Ctrl+D falls back to the folder on screen");
         assert_eq!(paths, [PathBuf::from("/a")]);
     }
 
@@ -1474,7 +1614,7 @@ mod tests {
 
     #[test]
     fn a_typed_path_answers_without_being_on_screen() {
-        let file = std::env::temp_dir().join("crabsnap-picker-typed-answer");
+        let file = std::env::temp_dir().join("ui-picker-typed-answer");
         std::fs::write(&file, b"x").expect("the test writes its own file");
         let mut model = model_with("/a", vec![entry("on-screen.txt", false)]);
         model.set_answer(file.display().to_string());
@@ -1482,7 +1622,10 @@ mod tests {
         assert_eq!(paths, [file.clone()]);
         // Enter on a folder path is a step into it, as the platform's name box enters one.
         model.set_answer(std::env::temp_dir().display().to_string());
-        assert!(model.accepted().is_none(), "a folder is no answer in a file mode");
+        assert!(
+            model.accepted().is_none(),
+            "a folder is no answer in a file mode"
+        );
         assert!(matches!(model.activate(), Action::Redraw));
         assert_eq!(model.path(), std::env::temp_dir());
         std::fs::remove_file(&file).expect("the test removes its own file");
@@ -1500,16 +1643,31 @@ mod tests {
             ],
         );
         assert!(model.type_ahead('a'));
-        assert_eq!(model.cursor, Some(0), "nothing focused starts at the first match");
+        assert_eq!(
+            model.cursor,
+            Some(0),
+            "nothing focused starts at the first match"
+        );
         assert!(model.type_ahead('a'));
-        assert_eq!(model.cursor, Some(1), "the same letter advances past the focused name");
+        assert_eq!(
+            model.cursor,
+            Some(1),
+            "the same letter advances past the focused name"
+        );
         assert!(model.type_ahead('A'));
         assert_eq!(model.cursor, Some(2), "a capital finds the same names");
         assert!(model.type_ahead('a'));
         assert_eq!(model.cursor, Some(0), "the search wraps around the end");
         assert!(model.type_ahead('b'));
-        assert_eq!(model.cursor, Some(3), "another letter jumps to its own first name");
-        assert!(!model.type_ahead('z'), "a letter no name starts with changes nothing");
+        assert_eq!(
+            model.cursor,
+            Some(3),
+            "another letter jumps to its own first name"
+        );
+        assert!(
+            !model.type_ahead('z'),
+            "a letter no name starts with changes nothing"
+        );
         assert_eq!(model.cursor, Some(3));
     }
 
@@ -1546,7 +1704,9 @@ mod tests {
         model.mode = Mode::SaveFile;
         model.set_default_extension(Some("png".to_string()));
         model.set_answer("shot".to_string());
-        let (paths, _) = model.accepted().expect("a name in a readable folder is a path");
+        let (paths, _) = model
+            .accepted()
+            .expect("a name in a readable folder is a path");
         assert_eq!(paths, [PathBuf::from("/a/shot.png")]);
         model.set_answer("shot.png".to_string());
         let (paths, _) = model.accepted().expect("the name already has an extension");
@@ -1564,7 +1724,11 @@ mod tests {
         answer(
             &source,
             "/a",
-            vec![entry("one", true), entry("two", true), entry("notes.txt", false)],
+            vec![
+                entry("one", true),
+                entry("two", true),
+                entry("notes.txt", false),
+            ],
         );
         answer(&source, "/dir/two", vec![entry("inside", true)]);
         let mut model = Model::new(Arc::new(source), PathBuf::from("/a"), Mode::SelectFolders);
@@ -1575,7 +1739,10 @@ mod tests {
         model.row_clicked(0, ctrl(), RangeShape::Column, false);
         model.row_clicked(1, ctrl(), RangeShape::Column, false);
         let (paths, _) = model.accepted().expect("two folders are marked");
-        assert_eq!(paths, [PathBuf::from("/dir/one"), PathBuf::from("/dir/two")]);
+        assert_eq!(
+            paths,
+            [PathBuf::from("/dir/one"), PathBuf::from("/dir/two")]
+        );
         // A double click on a marked folder steps into it, dropping the marks: browsing
         // must stay possible while an answer is being assembled.
         model.row_clicked(1, Modifiers::NONE, RangeShape::Column, true);
@@ -1631,7 +1798,14 @@ mod tests {
         );
         assert!(
             model
-                .thumbnail_request(file, ThumbnailPolicy { show: false, ..policy }, 32)
+                .thumbnail_request(
+                    file,
+                    ThumbnailPolicy {
+                        show: false,
+                        ..policy
+                    },
+                    32
+                )
                 .is_none(),
             "previews off sends no request"
         );

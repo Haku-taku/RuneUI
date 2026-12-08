@@ -4,7 +4,7 @@
 //! of `AppLoop`. They use a bare `Decl` with `Sense::SCROLL_OWNED`, never ui-widgets, so the
 //! layering boundary (platform must not depend on widgets) stays intact.
 
-use ui_core::{Decl, Id, NodeKind, Sense, SizeClass, geom, layout};
+use ui_core::{Decl, Id, NodeKind, Sense, SizeClass, foundation::geom, layout};
 
 use crate::{App, AppLoop, OffscreenTarget};
 
@@ -45,7 +45,7 @@ impl App for ScrollApp {
         // A filled box: an unpainted container emits no primitive, and damage has nothing
         // to compare.
         let content = Decl {
-            shapes: vec![ui_core::draw::Shape::Box {
+            shapes: vec![ui_core::render::draw::Shape::Box {
                 corners: geom::Corners::ZERO,
                 fill: geom::Color::WHITE,
                 gradient: None,
@@ -806,6 +806,8 @@ fn tall_paragraph(index: usize) -> Decl {
         data: NodeData::Text {
             ink: geom::Color::BLACK,
             block: std::sync::Arc::new(TextBlock {
+                overflow_wrap: Default::default(),
+                base_style: None,
                 runs: vec![TextRun::new(
                     format!("row {index} of a column taller than its viewport"),
                     TextStyle::new(14.0),
@@ -819,6 +821,7 @@ fn tall_paragraph(index: usize) -> Decl {
                 input_base: None,
                 line_numbers: None,
                 structures: Vec::new(),
+                decorations: Default::default(),
             }),
             caret: None,
             selection: None,
@@ -1021,7 +1024,7 @@ impl App for PaintedRows {
         for row in 0..self.0 {
             let id = Id::of(("painted-row", row));
             column = column.child(Decl {
-                shapes: vec![ui_core::draw::Shape::Box {
+                shapes: vec![ui_core::render::draw::Shape::Box {
                     corners: geom::Corners::ZERO,
                     fill: geom::Color::WHITE,
                     gradient: None,

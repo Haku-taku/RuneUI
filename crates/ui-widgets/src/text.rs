@@ -1,6 +1,6 @@
 //! The text control: the one place a widget states *what* it is drawing and *in what font*.
 
-use ui_core::geom::{Color, Insets};
+use ui_core::foundation::geom::{Color, Insets};
 use ui_core::layout::{AxisSize, Grow};
 use ui_core::{
     Decl, Family, Features, Id, NodeData, NodeKind, SizeClass, TextAlign, TextBlock, TextRun,
@@ -157,7 +157,11 @@ impl Text {
 
     /// Builder: draw the insertion caret at byte `offset` in `ink`.
     pub fn caret(mut self, offset: usize, ink: Color) -> Self {
-        self.caret = Some(ui_core::Caret { offset, color: ink });
+        self.caret = Some(ui_core::Caret {
+            offset,
+            affinity: ui_core::TextAffinity::Downstream,
+            color: ink,
+        });
         self
     }
 
@@ -214,7 +218,7 @@ impl Text {
     ///
     /// `None` when the host supplied no measurer: a caller that needs a number must then
     /// fall back to geometry it already has, never to a guessed advance.
-    pub fn size_in(&self, cx: &crate::cx::Cx<'_, '_>) -> Option<ui_core::geom::Size> {
+    pub fn size_in(&self, cx: &crate::cx::Cx<'_, '_>) -> Option<ui_core::foundation::geom::Size> {
         let decl = self.build(None);
         let ui_core::NodeData::Text { block, .. } = &decl.data else {
             return None;
@@ -254,18 +258,14 @@ impl Text {
                             .weight(self.weight)
                             .family(self.family)
                             .variations(self.variations)
-                            .features(self.features)
+                            .features(self.features.clone())
                             .outline(self.outline.width, self.outline.color),
                     )],
                     align: self.align,
                     max_lines: self.max_lines,
                     line_gap: self.line_gap,
                     indent: self.indent,
-                    hanging: 0.0,
-                    atoms: Vec::new(),
-                    input_base: None,
-                    line_numbers: None,
-                    structures: Vec::new(),
+                    ..Default::default()
                 }),
                 caret: self.caret,
                 selection: selection.or_else(|| self.painted.clone()),
@@ -282,7 +282,7 @@ impl Text {
             },
             ink_margin: Insets::ZERO,
             box_model: Default::default(),
-            offset: ui_core::geom::Point::new(0.0, 0.0),
+            offset: ui_core::foundation::geom::Point::new(0.0, 0.0),
             paint: ui_core::tree::PaintDecl::NONE,
             transitions: ui_core::tree::PaintTransitions::NONE,
             cursor: None,
@@ -335,7 +335,7 @@ pub fn typed_input(
     match preedit {
         Some(p) if !p.is_empty() => {
             let (shown, at) =
-                ui_core::text_input::composed(text, &p.text, caret.unwrap_or(text.len()));
+                ui_core::text::text_input::composed(text, &p.text, caret.unwrap_or(text.len()));
             (
                 shown,
                 Some(at..at + p.text.len()),
@@ -495,7 +495,7 @@ impl LineEdit<'_> {
             content = content.child(
                 Decl::container(self.id.with("caret"), NodeKind::Box)
                     .size(SizeClass::fixed(self.caret_width, self.size * LINE_HINT))
-                    .background(self.caret_ink, ui_core::geom::Corners::ZERO),
+                    .background(self.caret_ink, ui_core::foundation::geom::Corners::ZERO),
             );
         }
         content

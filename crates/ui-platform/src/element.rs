@@ -1,13 +1,16 @@
 //! What the engine needs from a live control: a declaration, children, and a change.
 
-use ui_core::change::Change;
-use ui_core::geom::Rect;
-use ui_core::memo::CachedKey;
+use ui_core::foundation::geom::Rect;
+use ui_core::input::change::Change;
+use ui_core::reactive::memo::CachedKey;
 use ui_core::{Decl, Id, NodeKind};
 
 use crate::state::WidgetState;
 
 /// One node of the live control tree, alive for the whole frame.
+///
+/// Compatibility protocol for unmigrated consumers. New retained components
+/// implement `ui_core::Component` and compose through `ui_core::View` instead.
 ///
 /// Style-free: styles are already resolved into the declaration, so a container and a
 /// themed slider are the same kind of thing here.
@@ -48,7 +51,7 @@ pub trait Element {
 /// Build one child's declaration, reusing the cached subtree when its facts still hold.
 ///
 /// The cache is only as sound as the app's invalidation: state the engine cannot see must
-/// be announced with `changed` or `Cx::invalidate_decls`.
+/// be announced with `changed` or `Cx::invalidate_build`.
 pub fn element_decl(el: &dyn Element, cx: &mut ui_core::cx::Cx<'_>) -> std::rc::Rc<Decl> {
     if let Some(shared) = el.decl_shared() {
         // A finished declaration is app input: this frame's build may differ from the one
@@ -56,7 +59,7 @@ pub fn element_decl(el: &dyn Element, cx: &mut ui_core::cx::Cx<'_>) -> std::rc::
         cx.note_rebuilt_child();
         return shared;
     }
-    // Probe: `CRABSNAP_NO_DECL_CACHE=1` rebuilds every declaration, so an A/B can price reuse.
+    // Probe: `UI_NO_DECL_CACHE=1` rebuilds every declaration, so an A/B can price reuse.
     let key = el.cache_key().filter(|_| decl_cache_enabled());
     let Some(key) = key else {
         // No key: this child is rebuilt, so the parent's declaration is no longer provable.
@@ -83,7 +86,7 @@ pub fn element_decl(el: &dyn Element, cx: &mut ui_core::cx::Cx<'_>) -> std::rc::
 /// Read once: the answer cannot change within a run, and this is asked once per element.
 fn decl_cache_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("CRABSNAP_NO_DECL_CACHE").is_none())
+    *ON.get_or_init(|| std::env::var_os("UI_NO_DECL_CACHE").is_none())
 }
 
 /// Forwarding so `Box<dyn Element>` composes without ceremony.
@@ -212,7 +215,7 @@ impl Container {
         self
     }
 
-    pub fn padding(mut self, p: ui_core::Insets) -> Self {
+    pub fn padding(mut self, p: impl Into<ui_core::layout::LenInsets>) -> Self {
         self.own = self.own.padding(p);
         self
     }
@@ -224,8 +227,8 @@ impl Container {
 
     pub fn background(
         mut self,
-        fill: ui_core::geom::Color,
-        radius: ui_core::geom::Corners,
+        fill: ui_core::foundation::geom::Color,
+        radius: ui_core::foundation::geom::Corners,
     ) -> Self {
         self.own = self.own.background(fill, radius);
         self
@@ -238,12 +241,12 @@ impl Container {
     }
 
     /// Read the background texture as texels rather than blending between them.
-    pub fn image_sampling(mut self, sampling: ui_core::draw::Sampling) -> Self {
+    pub fn image_sampling(mut self, sampling: ui_core::render::draw::Sampling) -> Self {
         self.own = self.own.image_sampling(sampling);
         self
     }
 
-    pub fn border(mut self, color: ui_core::geom::Color, width: f32) -> Self {
+    pub fn border(mut self, color: ui_core::foundation::geom::Color, width: f32) -> Self {
         self.own = self.own.border(color, width);
         self
     }

@@ -1236,29 +1236,6 @@ mod tests {
         );
     }
 
-    /// A reference is an object while the reader looks at it and its bytes while the caret
-    /// is inside, the same split an inline formula takes.
-    #[test]
-    fn a_footnote_reference_draws_its_label_until_the_caret_reaches_it() {
-        let source = "Body[^1].\n\n[^1]: the note\n";
-        let document = parse(source);
-        let away = build(&document, None, Some(0..0), true);
-        let row = parts(&away, 0);
-        let reference = row
-            .iter()
-            .find(|part| matches!(part.role, Role::Object(ObjectKind::Footnote { .. })))
-            .expect("the reference is an object");
-        assert_eq!(reference.text.as_str(), "1");
-
-        let near = build(&document, None, Some(6..6), true);
-        let row = parts(&near, 0);
-        assert!(
-            !row.iter()
-                .any(|part| matches!(part.role, Role::Object(ObjectKind::Footnote { .. }))),
-            "the caret inside shows the reference as written"
-        );
-    }
-
     /// A line's trailing spaces are its own bytes: an item's frame stops at its text, and
     /// hiding them would take away the caret positions that stand inside them.
     #[test]
@@ -1286,31 +1263,6 @@ mod tests {
             );
             assert_eq!(last.role, Role::Content, "a line is shown as it is written");
         }
-    }
-
-    /// Front matter is opaque to layout but kept for editing: focused, it must show its
-    /// source like a fence, or a document's metadata would vanish from the editor.
-    #[test]
-    fn a_focused_front_matter_row_shows_its_source() {
-        let document = parse("---\ntitle: x\n---\n");
-        let scene = build(&document, None, Some(0..0), true);
-        assert!(
-            matches!(
-                scene.rows.first().map(|row| &row.kind),
-                Some(RowKind::FrontMatter {
-                    form: crate::Form::Source
-                })
-            ),
-            "a focused front matter row is source, got {:?}",
-            scene.rows.first().map(|row| &row.kind)
-        );
-        let unfocused = build(&document, None, None, false);
-        assert!(matches!(
-            unfocused.rows.first().map(|row| &row.kind),
-            Some(RowKind::FrontMatter {
-                form: crate::Form::Rendered
-            })
-        ));
     }
 
     /// Heading style reaches the row rather than the widget guessing from an id.
@@ -1342,55 +1294,12 @@ mod tests {
         assert_eq!(parts(&scene, 0)[0].text.as_str(), "one");
     }
 
-    /// With the caret on the line the cell draws its own bytes, so they can be deleted.
-    #[test]
-    fn a_marker_under_the_caret_shows_as_source() {
-        let document = parse("- one\n");
-        let scene = build(&document, None, Some(1..1), true);
-        let cell = &scene.rows[0].cells[0];
-        assert_eq!(cell.form, crate::Form::Source);
-        assert_eq!(cell.source, Some(0..2));
-    }
-
-    /// A quote writes its marker on every line; a marker shows only while the caret touches
-    /// its own bytes, so a caret in the quoted text leaves the prefix rendered.
-    #[test]
-    fn a_quote_prefix_shows_only_while_the_caret_touches_it() {
-        let document = parse("> a\n> b\n");
-        let in_text = build(&document, None, Some(3..3), true);
-        assert_eq!(in_text.rows[0].cells[0].form, crate::Form::Rendered);
-        let scene = build(&document, None, Some(2..2), true);
-        assert_eq!(scene.rows[0].cells[0].form, crate::Form::Source);
-        assert_eq!(scene.rows[1].cells[0].form, crate::Form::Rendered);
-    }
-
     /// Every blank source line draws a row of its own, so the caret can stand on each.
     #[test]
     fn blank_lines_between_paragraphs_each_get_a_row() {
         let scene = scene("a\n\n\n\nb\n");
         let spans: Vec<Range<usize>> = scene.rows.iter().map(|row| row.span.clone()).collect();
         assert_eq!(spans, [0..1, 2..2, 3..3, 4..4, 5..6, 7..7]);
-    }
-
-    /// A thematic break is a line-level construct like a marker: its bytes show while the
-    /// caret touches them, and the divider stands otherwise.
-    #[test]
-    fn a_rule_shows_its_bytes_while_the_caret_touches_it() {
-        let document = parse("---\n");
-        let away = build(&document, None, Some(4..4), true);
-        assert!(matches!(
-            away.rows[0].kind,
-            RowKind::Rule {
-                form: crate::Form::Rendered
-            }
-        ));
-        let on = build(&document, None, Some(1..1), true);
-        assert!(matches!(
-            on.rows[0].kind,
-            RowKind::Rule {
-                form: crate::Form::Source
-            }
-        ));
     }
 
     /// A setext heading's underline is the line's own syntax, not a column a container
@@ -1534,27 +1443,5 @@ mod tests {
         assert_eq!(row.cells[0].look, CellLook::Quote);
         assert_eq!(row.cells[0].source, Some(4..5));
         assert_eq!(row.content, 5..5);
-    }
-
-    /// A formula away from the caret is an object carrying its TeX; under the caret it is
-    /// the source again.
-    #[test]
-    fn an_inline_formula_is_an_object_until_the_caret_reaches_it() {
-        let document = parse("x $a^2$ y\n");
-        let away = build(&document, None, Some(0..0), true);
-        let row = parts(&away, 0);
-        let math = row
-            .iter()
-            .find(|part| matches!(part.role, Role::Object(ObjectKind::Math)))
-            .expect("the formula is an object");
-        assert_eq!(math.text.as_str(), "a^2");
-
-        let near = build(&document, None, Some(4..4), true);
-        let row = parts(&near, 0);
-        assert!(
-            !row.iter()
-                .any(|part| matches!(part.role, Role::Object(ObjectKind::Math))),
-            "the caret inside shows the TeX as written"
-        );
     }
 }

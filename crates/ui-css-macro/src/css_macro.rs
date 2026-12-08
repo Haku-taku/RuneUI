@@ -2,29 +2,33 @@
 //!
 //! Both macros take a string literal because a Rust token stream cannot tell
 //! `div.card` from `div .card`: whitespace between a punctuation token and the
-//! token after it is not recorded. With the text intact, the macros only add a
-//! compile-time parse and a `LazyLock`; every rule goes through the same
-//! `StyleSheet::parse` as a runtime sheet.
+//! token after it is not recorded. With the text intact, the macros parse and
+//! validate it here, then emit the constructor for the same `StyleSheet` IR a
+//! runtime parse would produce.
 
 use std::path::PathBuf;
 
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::{LitStr, parse_macro_input};
+use ui_css::{Origin, StyleSheet};
 
-/// Parse a CSS literal at compile time and embed the sheet.
+mod codegen;
+
+/// Parse a CSS literal at compile time and emit its sheet constructor.
 ///
-/// The result is a `&'static StyleSheet` at `Origin::App`.
+/// The result is a [`ui_css::CompiledSheet`] at `Origin::App`; the source text is
+/// not retained.
 #[proc_macro]
 pub fn css(input: TokenStream) -> TokenStream {
     let source = parse_macro_input!(input as LitStr);
-    if let Err(error) = validate(&source) {
-        return error.into_compile_error().into();
+    match parse(&source) {
+        Ok(sheet) => expand(None, &sheet),
+        Err(error) => error.into_compile_error().into(),
     }
-    expand(&source)
 }
 
-/// Read a CSS file relative to the crate root, validate it, and embed the sheet.
+/// Read a CSS file relative to the crate root, compile it, and track the file.
 ///
 /// The generated `include_str!` makes Cargo track the file for rebuilds.
 #[proc_macro]
@@ -44,35 +48,32 @@ pub fn css_file(input: TokenStream) -> TokenStream {
         }
     };
     let source = LitStr::new(&contents, path.span());
-    if let Err(error) = validate(&source) {
-        return error.into_compile_error().into();
-    }
     let absolute = LitStr::new(&file.to_string_lossy(), path.span());
-    let included = quote! { include_str!(#absolute) };
-    expand(&included)
+    match parse(&source) {
+        Ok(sheet) => expand(
+            Some(quote!(
+                const _: &str = include_str!(#absolute);
+            )),
+            &sheet,
+        ),
+        Err(error) => error.into_compile_error().into(),
+    }
 }
 
-/// `include` is a string literal or an `include_str!` expression.
-fn expand(include: &impl quote::ToTokens) -> TokenStream {
+fn expand(track: Option<proc_macro2::TokenStream>, sheet: &StyleSheet) -> TokenStream {
+    let sheet = codegen::sheet(sheet);
     quote! {{
+        #track
         static SHEET: ::std::sync::LazyLock<::ui_css::StyleSheet> =
-            ::std::sync::LazyLock::new(|| {
-                let source: &'static str = #include;
-                match ::ui_css::StyleSheet::parse(source, ::ui_css::Origin::App) {
-                    Ok(sheet) => sheet,
-                    Err(diagnostics) => {
-                        panic!("a `css!` sheet failed to parse: {diagnostics}")
-                    }
-                }
-            });
-        &*SHEET
+            ::std::sync::LazyLock::new(|| #sheet);
+        ::ui_css::CompiledSheet::new(&SHEET)
     }}
     .into()
 }
 
-fn validate(source: &LitStr) -> Result<(), syn::Error> {
-    match ::ui_css::StyleSheet::parse(&source.value(), ::ui_css::Origin::App) {
-        Ok(_) => Ok(()),
+fn parse(source: &LitStr) -> Result<StyleSheet, syn::Error> {
+    match StyleSheet::parse(&source.value(), Origin::App) {
+        Ok(sheet) => Ok(sheet),
         Err(diagnostics) => {
             let mut combined: Option<syn::Error> = None;
             for diagnostic in diagnostics.iter() {

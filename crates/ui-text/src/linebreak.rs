@@ -18,7 +18,7 @@ pub struct Line {
     pub ellipsis: bool,
 }
 
-/// Break `text` into lines no wider than `max_width`.
+/// Break `text` at UAX #14 opportunities, allowing unbreakable segments to overflow.
 ///
 /// `width_of` is measured once per segment and width, so the greedy pass stays linear;
 /// kerning across a break opportunity is therefore not counted, which no line count
@@ -68,6 +68,27 @@ pub fn break_lines_indented<F>(
     max_width: f32,
     indent: f32,
     hanging: f32,
+    width_of: F,
+) -> Vec<Line>
+where
+    F: FnMut(&str, Range<usize>) -> f32,
+{
+    break_lines_with_overflow(
+        text,
+        max_width,
+        indent,
+        hanging,
+        ui_core::text::OverflowWrap::Normal,
+        width_of,
+    )
+}
+
+fn break_lines_with_overflow<F>(
+    text: &str,
+    max_width: f32,
+    indent: f32,
+    hanging: f32,
+    overflow: ui_core::text::OverflowWrap,
     mut width_of: F,
 ) -> Vec<Line>
 where
@@ -115,7 +136,7 @@ where
         ));
     }
 
-    let wrap = max_width.is_finite() && max_width > 0.0;
+    let wrap = max_width.is_finite();
     let first_limit = (max_width - indent.max(0.0)).max(0.0);
     let body_limit = (max_width - hanging.max(0.0)).max(0.0);
     // Count lines, not segments: `first` is a segment index and stays 0 when the text has
@@ -127,6 +148,7 @@ where
     let mut prefix = 0.0f32;
     let mut ink = 0.0f32;
     let mut last_end = segments.first().map_or(0, |s| s.0.start);
+    let mut line_start = last_end;
 
     for (i, (range, body, trimmed, mandatory)) in segments.iter().enumerate() {
         let starts_line = i == first;
@@ -139,16 +161,80 @@ where
         };
         if !starts_line && wrap && candidate > limit {
             lines.push(Line {
-                range: segments[first].0.start..last_end,
+                range: line_start..last_end,
                 width: ink,
                 ellipsis: false,
             });
             line_no += 1;
             first = i;
             prefix = 0.0;
+            line_start = range.start;
+        }
+        let mut body = *body;
+        let mut trimmed = *trimmed;
+        let limit = if line_no == 0 {
+            first_limit
+        } else {
+            body_limit
+        };
+        if wrap && overflow != ui_core::text::OverflowWrap::Normal && trimmed > limit {
+            let visible = trim_end(text, range.start, range.end);
+            let boundaries: Vec<_> = ui_core::text::grapheme::clusters(&text[range.start..visible])
+                .map(|(offset, cluster)| range.start + offset + cluster.len())
+                .collect();
+            let mut consumed = 0;
+            let mut start = range.start;
+            while consumed < boundaries.len() {
+                let limit = if line_no == 0 {
+                    first_limit
+                } else {
+                    body_limit
+                };
+                let mut lower = consumed;
+                let mut upper = consumed + 1;
+                while upper < boundaries.len()
+                    && width_of(
+                        &text[start..boundaries[upper - 1]],
+                        start..boundaries[upper - 1],
+                    ) <= limit
+                {
+                    lower = upper;
+                    upper = (consumed + (upper - consumed).saturating_mul(2)).min(boundaries.len());
+                }
+                while lower < upper {
+                    let middle = lower + (upper - lower) / 2;
+                    let end = boundaries[middle];
+                    if width_of(&text[start..end], start..end) <= limit {
+                        lower = middle + 1;
+                    } else {
+                        upper = middle;
+                    }
+                }
+                let fitted = lower.max(consumed + 1);
+                if fitted == boundaries.len() {
+                    break;
+                }
+                let end = boundaries[fitted - 1];
+                lines.push(Line {
+                    range: start..end,
+                    width: width_of(&text[start..end], start..end),
+                    ellipsis: false,
+                });
+                line_no += 1;
+                start = end;
+                consumed = fitted;
+            }
+            line_start = start;
+            let body_end = if *mandatory {
+                trim_break(text, start, range.end)
+            } else {
+                range.end
+            };
+            body = width_of(&text[start..body_end], start..body_end);
+            trimmed = width_of(&text[start..visible], start..visible);
         }
         let candidate = if i == first {
-            *trimmed
+            trimmed
         } else {
             prefix + trimmed
         };
@@ -161,7 +247,7 @@ where
         };
         if *mandatory {
             lines.push(Line {
-                range: segments[first].0.start..last_end,
+                range: line_start..last_end,
                 width: prefix,
                 ellipsis: false,
             });
@@ -169,11 +255,12 @@ where
             first = i + 1;
             prefix = 0.0;
             ink = 0.0;
+            line_start = range.end;
         }
     }
     if first < segments.len() {
         lines.push(Line {
-            range: segments[first].0.start..last_end,
+            range: line_start..last_end,
             width: ink,
             ellipsis: false,
         });
@@ -190,32 +277,6 @@ where
         });
     }
 
-    // A single segment wider than the limit still has to fit: cut it by cluster.
-    if wrap {
-        let mut out = Vec::with_capacity(lines.len());
-        for (index, line) in lines.into_iter().enumerate() {
-            let limit = if index == 0 { first_limit } else { body_limit };
-            // The spaces a line ends at take room but hang: they may not wrap the line.
-            let ink = if line.width <= limit {
-                line.width
-            } else {
-                let visible = trim_end(text, line.range.start, line.range.end);
-                width_of(&text[line.range.start..visible], line.range.start..visible)
-            };
-            if ink <= limit {
-                out.push(line);
-                continue;
-            }
-            out.extend(split_by_cluster_with(
-                text,
-                line.range,
-                limit,
-                body_limit,
-                &mut width_of,
-            ));
-        }
-        lines = out;
-    }
     lines
 }
 
@@ -258,12 +319,38 @@ pub fn wrap_indented<F>(
     indent: f32,
     hanging: f32,
     ellipsis_width: f32,
+    width_of: F,
+) -> Vec<Line>
+where
+    F: FnMut(&str, Range<usize>) -> f32,
+{
+    wrap_with_overflow(
+        text,
+        max_width,
+        max_lines,
+        indent,
+        hanging,
+        ellipsis_width,
+        ui_core::text::OverflowWrap::Normal,
+        width_of,
+    )
+}
+
+pub fn wrap_with_overflow<F>(
+    text: &str,
+    max_width: f32,
+    max_lines: Option<u32>,
+    indent: f32,
+    hanging: f32,
+    ellipsis_width: f32,
+    overflow: ui_core::text::OverflowWrap,
     mut width_of: F,
 ) -> Vec<Line>
 where
     F: FnMut(&str, Range<usize>) -> f32,
 {
-    let mut lines = break_lines_indented(text, max_width, indent, hanging, &mut width_of);
+    let mut lines =
+        break_lines_with_overflow(text, max_width, indent, hanging, overflow, &mut width_of);
     let Some(limit) = max_lines.filter(|l| *l > 0) else {
         return lines;
     };
@@ -285,7 +372,7 @@ where
         (max_width - hanging.max(0.0)).max(0.0)
     };
     let mut cut = start;
-    for (offset, cluster) in ui_core::grapheme::clusters(&text[kept]) {
+    for (offset, cluster) in ui_core::text::grapheme::clusters(&text[kept]) {
         let end = start + offset + cluster.len();
         if width_of(&text[start..end], start..end) + ellipsis_width > room {
             break;
@@ -298,53 +385,6 @@ where
         ellipsis: true,
     };
     lines
-}
-
-/// Split one over-long range at cluster boundaries, allowing a narrower first piece.
-fn split_by_cluster_with<F>(
-    text: &str,
-    range: Range<usize>,
-    first_width: f32,
-    max_width: f32,
-    width_of: &mut F,
-) -> Vec<Line>
-where
-    F: FnMut(&str, Range<usize>) -> f32,
-{
-    let mut out = Vec::new();
-    let mut start = range.start;
-    let mut last_fit = range.start;
-    for (offset, cluster) in ui_core::grapheme::clusters(&text[range.clone()]) {
-        let end = range.start + offset + cluster.len();
-        let width = width_of(&text[start..end], start..end);
-        let limit = if out.is_empty() {
-            first_width
-        } else {
-            max_width
-        };
-        if width > limit && end > start {
-            // A cluster wider than the limit still takes a line of its own; never split it.
-            let first = ui_core::grapheme::next(text, start);
-            let cut = last_fit.max(first);
-            out.push(Line {
-                range: start..cut,
-                width: width_of(&text[start..cut], start..cut),
-                ellipsis: false,
-            });
-            start = cut;
-            last_fit = start;
-            continue;
-        }
-        last_fit = end;
-    }
-    if start < range.end {
-        out.push(Line {
-            range: start..range.end,
-            width: width_of(&text[start..range.end], start..range.end),
-            ellipsis: false,
-        });
-    }
-    out
 }
 
 /// Whether trailing white of this kind hangs past the line's end.
@@ -432,8 +472,6 @@ mod tests {
 
     #[test]
     fn an_indent_narrows_only_the_first_line() {
-        // Spaces are what make this test meaningful: without a break opportunity the text
-        // takes the character-splitting path, where the indent is applied elsewhere.
         // Every char (space included) is 10 wide, so "aaa bbb ccc" is 110.
         let width = |s: &str, _r: std::ops::Range<usize>| s.chars().count() as f32 * 10.0;
         let plain = break_lines("aaa bbb ccc", 110.0, width);
@@ -523,16 +561,58 @@ mod tests {
     }
 
     #[test]
-    fn an_overlong_word_is_cut_by_character() {
-        // "abcdefgh" is 80 wide and has no opportunity, so it must be split to fit 30.
-        let got = lines("abcdefgh", 30.0);
-        assert!(got.len() >= 3, "expected a character split, got {got:?}");
-        assert!(
-            got.iter().all(|(_, w)| *w <= 30.0),
-            "every piece must fit: {got:?}"
-        );
-        let joined: String = got.iter().map(|(r, _)| &"abcdefgh"[r.clone()]).collect();
-        assert_eq!(joined, "abcdefgh", "splitting must not lose text");
+    fn normal_wrapping_preserves_unbreakable_segments_even_without_room() {
+        for width in [30.0, 4.2, 0.16, 0.0] {
+            for text in ["abcdefgh", "95", "96", "98", "99", "100", "a\u{a0}b"] {
+                assert_eq!(
+                    lines(text, width),
+                    vec![(0..text.len(), text.chars().count() as f32 * 10.0)],
+                    "an unbreakable segment overflows instead of splitting: {text:?}, {width}"
+                );
+            }
+            if width < 30.0 {
+                assert_eq!(lines("aa bb", width), vec![(0..2, 20.0), (3..5, 20.0)]);
+            }
+        }
+        for overflow in [
+            ui_core::text::OverflowWrap::BreakWord,
+            ui_core::text::OverflowWrap::Anywhere,
+        ] {
+            let wrapped = wrap_with_overflow(
+                "aa abcdefgh zz\n",
+                50.0,
+                None,
+                0.0,
+                0.0,
+                10.0,
+                overflow,
+                ten,
+            );
+            let ranges: Vec<_> = wrapped.iter().map(|line| line.range.clone()).collect();
+            assert_eq!(ranges, [0..2, 3..8, 8..11, 12..14, 15..15]);
+            let wrapped =
+                wrap_with_overflow("abcdefgh", 50.0, None, 20.0, 10.0, 10.0, overflow, ten);
+            assert_eq!(
+                wrapped
+                    .iter()
+                    .map(|line| line.range.clone())
+                    .collect::<Vec<_>>(),
+                [0..3, 3..7, 7..8]
+            );
+            let text = "a\u{301}👩‍👩‍👧‍👦z";
+            let wrapped = wrap_with_overflow(text, 0.0, None, 0.0, 0.0, 10.0, overflow, ten);
+            assert_eq!(
+                wrapped
+                    .iter()
+                    .map(|line| &text[line.range.clone()])
+                    .collect::<Vec<_>>(),
+                ["a\u{301}", "👩‍👩‍👧‍👦", "z"]
+            );
+            assert_eq!(
+                wrap_with_overflow(text, f32::INFINITY, None, 0.0, 0.0, 10.0, overflow, ten).len(),
+                1
+            );
+        }
     }
 
     /// A justified line widens at its own opportunities: at each space, and between CJK

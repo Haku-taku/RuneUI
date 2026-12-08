@@ -2,283 +2,17 @@
 
 use std::rc::Rc;
 
-use ui_core::geom::{Color, Corners, Rect};
+use ui_core::foundation::geom::{Color, Corners, Rect};
 use ui_core::{AxisSize, Decl, Grow, Id, NodeKind, Sense, SizeClass};
 
 use crate::cx::Cx;
 
-/// The visible thumb's length and travel for a viewport and content, GPUI's sizing rule:
-/// the thumb is the content's visible fraction, floored to `min`, and it travels the
-/// leftover track exactly as the offset travels the content's overflow.
-pub fn thumb_geometry(viewport: f32, extent: f32, offset: f32, min: f32) -> (f32, f32) {
-    let overflow = (extent - viewport).max(0.0);
-    if overflow <= 0.0 {
-        // Nothing to scroll: a full-length, pinned thumb would be a lie.
-        return (0.0, 0.0);
-    }
-    let size = (viewport * viewport / extent).max(min);
-    let travel = (viewport - size).max(0.0);
-    let start = (offset / overflow) * travel;
-    (size, start)
-}
-
-/// When the scrollbar is drawn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScrollbarVisibility {
-    /// Show while the pointer is over the container or a wheel moved it recently, fade out
-    /// after the activity stops. The default, matching GPUI's `Auto`.
-    Auto,
-    /// Always drawn, even when the content fits.
-    Always,
-    /// Never drawn; scrolling stays a wheel-only interaction.
-    Never,
-}
-
-/// The scrollbar's visual treatment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScrollbarStyle {
-    /// A slim floating thumb over the content. The default, matching GPUI's `Thin`.
-    Thin,
-    /// A sturdier thumb that reserves its own track.
-    Solid,
-}
-
-/// Scrollbar appearance and behaviour; the geometry is computed fresh each frame from the
-/// engine's scroll state, never stored.
-#[derive(Clone, Copy, Debug)]
-pub struct ScrollbarConf {
-    pub visibility: ScrollbarVisibility,
-    pub style: ScrollbarStyle,
-    /// The shortest a thumb may be, so a huge content does not shrink it to nothing.
-    pub thumb_min: f32,
-    /// The thumb colour. The default is translucent black, which is invisible on a dark
-    /// surface; a scroller that knows its pack takes [`ScrollbarConf::on`] instead.
-    pub thumb: Color,
-    pub track: Color,
-}
-
-impl Default for ScrollbarConf {
-    fn default() -> Self {
-        Self {
-            visibility: ScrollbarVisibility::Auto,
-            style: ScrollbarStyle::Thin,
-            thumb_min: 25.0,
-            thumb: Color::from_rgba8(0, 0, 0, 64),
-            track: Color::TRANSPARENT,
-        }
-    }
-}
-
-impl ScrollbarConf {
-    /// A thin floating scrollbar that fades in on interaction (the default).
-    pub fn auto() -> Self {
-        Self::default()
-    }
-
-    /// A scrollbar that is always visible, no matter the scroll state.
-    pub fn always() -> Self {
-        Self {
-            visibility: ScrollbarVisibility::Always,
-            ..Self::default()
-        }
-    }
-
-    /// No scrollbar: wheel-only scrolling.
-    pub fn never() -> Self {
-        Self {
-            visibility: ScrollbarVisibility::Never,
-            ..Self::default()
-        }
-    }
-
-    /// The bar a pack draws over its own surface: the pack's ink at 40 %.
-    ///
-    /// The shared default is translucent black, which is right on a light surface and
-    /// invisible on a dark one. A scroller that knows its pack takes this, so the bar is
-    /// visible in both appearances without each caller deriving a colour of its own.
-    pub fn on(pack: &ui_style::Style) -> Self {
-        let thumb = Color {
-            a: 0.4,
-            ..pack.colour_or(ui_design::CommonColor::OnSurface, Color::WHITE)
-        };
-        Self {
-            thumb,
-            ..Self::default()
-        }
-    }
-
-    /// Raise the minimum thumb length; long content otherwise shrinks it to a dot.
-    pub fn thumb_min(mut self, min: f32) -> Self {
-        self.thumb_min = min;
-        self
-    }
-}
-
-/// The viewport a window falls back to before the scroller has been laid out once.
-const UNMEASURED_VIEWPORT: f32 = 800.0;
-
-/// The rows of a long list that a viewport can show, and the space the rest takes.
-///
-/// A list of ten thousand rows declares ten thousand nodes every frame; a window declares the
-/// visible ones between two spacers. The heights given here must be the heights the rows are
-/// declared at, or the spacers and the scroll extent disagree.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RowWindow {
-    /// First row in the window.
-    pub first: usize,
-    /// One past the last row in the window.
-    pub last: usize,
-    /// Height the rows before the window take.
-    pub above: f32,
-    /// Height the rows after it take.
-    pub below: f32,
-}
-
-impl RowWindow {
-    /// The rows meeting the scroller's viewport, widened by `overscan` on both sides.
-    ///
-    /// The scroller's geometry is one frame old, so a fling moves the content under a window
-    /// chosen from the offset it had; `overscan` is what hides that. Before the first layout
-    /// there is no viewport at all and the window assumes `UNMEASURED_VIEWPORT`.
-    pub fn of(
-        cx: &ui_core::cx::Cx<'_>,
-        scroller: Id,
-        count: usize,
-        overscan: f32,
-        height: impl Fn(usize) -> f32,
-    ) -> Self {
-        let (offset, viewport) = match cx.scroll_of(scroller) {
-            Some(geom) => {
-                // A rubber band paints the content past its end for a frame or two; the rows
-                // at that end are still the ones on screen, so clamp before looking for them.
-                let viewport = geom.viewport_h.max(0.0);
-                let end = (geom.extent_h - viewport).max(0.0);
-                (geom.offset_y.clamp(0.0, end), viewport)
-            }
-            None => (0.0, UNMEASURED_VIEWPORT),
-        };
-        let overscan = overscan.max(0.0);
-        let top_edge = (offset - overscan).max(0.0);
-        let bottom_edge = offset + viewport + overscan;
-
-        // One pass finds the first row whose bottom passes the top edge, and the first row
-        // that starts at or past the bottom one; both are `count` when nothing qualifies.
-        let mut top = 0.0;
-        let mut above = 0.0;
-        let mut first = count;
-        let mut last = count;
-        for row in 0..count {
-            let height = height(row).max(0.0);
-            if first == count && top + height > top_edge {
-                first = row;
-                above = top;
-            }
-            if last == count && top >= bottom_edge {
-                last = row;
-            }
-            top += height;
-        }
-        let total = top;
-        if first == count {
-            // No row reaches the viewport: an empty list, or rows of no height.
-            return Self {
-                first: count,
-                last: count,
-                above: total,
-                below: 0.0,
-            };
-        }
-        let last = last.max(first);
-        let mut shown = 0.0;
-        for row in first..last {
-            shown += height(row).max(0.0);
-        }
-        Self {
-            first,
-            last,
-            above,
-            below: (total - above - shown).max(0.0),
-        }
-    }
-}
-
-/// The heights a list's rows have been measured at, with an estimate standing in for the rows
-/// that have never been laid out.
-///
-/// A row is measured by being declared: its box is read on the following frame, and a row that
-/// has been on screen keeps its true height when scrolled back to. Only a row never seen is
-/// estimated, so a jump into the middle of a list lands approximately and settles as the rows
-/// around it are measured. A width change invalidates every measurement: start a fresh table.
-pub struct RowHeights {
-    /// The floor for an unmeasured row: a one-line row's height, as the caller declares it.
-    estimate: f32,
-    measured: std::collections::HashMap<usize, f32>,
-    /// The height unmeasured rows are predicted at: the average of what layout has given the
-    /// rows it declared, never below `estimate`.
-    ///
-    /// A fixed floor is always the shortest row, so a stretch never laid out scrolls past at
-    /// the floor's rate — five times too fast for a list whose rows wrap to five lines — and
-    /// the rate changes the moment the stretch is measured. The average of the rows already
-    /// laid out predicts their neighbours within a line.
-    predicted: f32,
-    measured_sum: f32,
-    /// The rows the last window declared; their boxes are what this frame reads.
-    last: Option<(usize, usize)>,
-}
-
-impl RowHeights {
-    /// A table whose unmeasured rows all take `estimate` until layout measures some.
-    pub fn new(estimate: f32) -> Self {
-        let estimate = if estimate.is_finite() {
-            estimate.max(0.0)
-        } else {
-            0.0
-        };
-        Self {
-            estimate,
-            measured: std::collections::HashMap::new(),
-            predicted: estimate,
-            measured_sum: 0.0,
-            last: None,
-        }
-    }
-
-    /// The height of `row`: what layout gave it, or what the measured rows predict.
-    pub fn height(&self, row: usize) -> f32 {
-        self.measured.get(&row).copied().unwrap_or(self.predicted)
-    }
-
-    /// The rows meeting `scroller`'s viewport, after learning the heights the last window
-    /// declared through `row_id`.
-    pub fn window(
-        &mut self,
-        cx: &ui_core::cx::Cx<'_>,
-        scroller: Id,
-        count: usize,
-        overscan: f32,
-        row_id: impl Fn(usize) -> Id,
-    ) -> RowWindow {
-        if let Some((first, last)) = self.last {
-            for row in first..last.min(count) {
-                let Some(rect) = cx.rect_of(row_id(row)) else {
-                    continue;
-                };
-                let height = rect.size.h;
-                if height.is_finite() && height >= 0.0 && self.measured.get(&row) != Some(&height) {
-                    if let Some(previous) = self.measured.insert(row, height) {
-                        self.measured_sum -= previous;
-                    }
-                    self.measured_sum += height;
-                    let count = self.measured.len() as f32;
-                    self.predicted = (self.measured_sum / count).max(self.estimate);
-                }
-            }
-        }
-        let window = RowWindow::of(cx, scroller, count, overscan, |row| self.height(row));
-        self.last = Some((window.first, window.last));
-        window
-    }
-}
+// Geometry and scrollbar configuration shared with the retained scroller live with
+// that control; re-export them so the legacy scroll module keeps its established
+// paths until its last callers move.
+pub use crate::control::{
+    RowHeights, RowWindow, ScrollbarConf, ScrollbarStyle, ScrollbarVisibility, thumb_geometry,
+};
 
 /// A scroll container. The engine owns the offset: a wheel routes here, the engine
 /// accumulates and clamps it, and the app never sees a `Value` change for it.
@@ -454,7 +188,7 @@ impl Scroll {
             clip.y = ui_core::layout::Overflow::Scroll;
         }
         let mut decl = Decl::container(self.id, self.kind)
-            .size(self.size)
+            .size(self.size.clone())
             // `HOVER` puts the container on the hover path, which is how the engine knows the
             // pointer is on the scroller and keeps an auto scrollbar shown; it does not change
             // how the wheel routes.
@@ -545,10 +279,10 @@ impl Scroll {
         if !thin {
             // A solid bar owns its track instead of floating over the content: the inset
             // takes the thickness out of the content box, and the bar then sits in it.
-            decl = decl.padding(ui_core::geom::Insets {
+            decl = decl.padding(ui_core::foundation::geom::Insets {
                 right: if vertical.is_some() { thickness } else { 0.0 },
                 bottom: if horizontal.is_some() { thickness } else { 0.0 },
-                ..ui_core::geom::Insets::ZERO
+                ..ui_core::foundation::geom::Insets::ZERO
             });
         }
         // The bars are handed to the engine rather than drawn as shapes: they have to land
@@ -890,7 +624,8 @@ mod tests {
         });
         let decl = scroll.resolve_in(&cx);
         assert_eq!(
-            decl.box_model.padding.right, 8.0,
+            decl.box_model.padding.right,
+            ui_core::layout::Len::Px(8.0),
             "the track takes its width out of the content box"
         );
         let bar = decl

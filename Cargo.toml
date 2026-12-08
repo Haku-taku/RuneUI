@@ -2,8 +2,20 @@
 # Edition 2024 defaults to resolver 3; the workspace root is virtual, so it must say so.
 resolver = "3"
 members = ["crates/*"]
-# Shared assets, not a crate: `crates/*` would otherwise try to build the fonts directory.
-exclude = ["crates/assets"]
+# Shared assets and the retired gallery are not crates in this workspace:
+# `crates/*` would otherwise try to build them.
+exclude = [
+    "crates/assets",
+    "crates/_old",
+    "vendor/cef-dll-sys",
+    "vendor/webview2-com",
+    "vendor/webview2-com-sys",
+]
+
+[patch.crates-io]
+cef-dll-sys = { path = "vendor/cef-dll-sys" }
+webview2-com = { path = "vendor/webview2-com" }
+webview2-com-sys = { path = "vendor/webview2-com-sys" }
 
 [workspace.package]
 version = "0.1.0"
@@ -16,12 +28,15 @@ ui-color-hct = { path = "crates/ui-color-hct" }
 ui-css = { path = "crates/ui-css" }
 ui-design = { path = "crates/ui-design" }
 ui-core = { path = "crates/ui-core" }
+ui-macros = { path = "crates/ui-macros" }
 ui-i18n = { path = "crates/ui-i18n" }
 ui-text = { path = "crates/ui-text" }
 ui-paint = { path = "crates/ui-paint" }
 ui-gpu-scene = { path = "crates/ui-gpu-scene" }
 ui-paint-gpu = { path = "crates/ui-paint-gpu" }
 ui-platform = { path = "crates/ui-platform" }
+ui-webview = { path = "crates/ui-webview" }
+webview2-com = "0.39.1"
 ui-style = { path = "crates/ui-style" }
 ui-text-fontique = { path = "crates/ui-text-fontique", default-features = false }
 math-core = { path = "../../mathstack/crates/math-core" }
@@ -32,9 +47,20 @@ ui-platform-wayland = { path = "crates/ui-platform-wayland" }
 ui-platform-win32 = { path = "crates/ui-platform-win32" }
 # Engine-internal maps and content digests: keys are ours, so SipHash buys nothing.
 rustc-hash = "2"
+serde_json = "1"
 # Inline child lists; most nodes have few children, and a Vec per node is the cost
 # the template arena exists to avoid.
 smallvec = "1"
+# CSS flex/grid/block box model. `ui-core` owns the adapter; the archived solver
+# stays as a reference until the remaining engine-only behaviours are ported.
+taffy = { version = "0.16", default-features = false, features = [
+    "std",
+    "flexbox",
+    "grid",
+    "block_layout",
+    "content_size",
+    "calc",
+] }
 
 # Must match the main project's profile verbatim.
 [profile.dev]

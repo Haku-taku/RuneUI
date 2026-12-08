@@ -9,10 +9,18 @@ description = "Engine + declaration layer: tree, layout, hit, events, damage."
 [features]
 # Widens the box-blur passes to four lanes. Chosen at compile time, so the scalar path
 # carries no runtime check when the feature is off.
+default = ["simd", "icu-segmentation"]
 simd = ["dep:wide"]
+icu-segmentation = ["dep:icu_segmenter"]
 
 [dependencies]
+async-task = "4.7.1"
+ui-macros.workspace = true
+log = "0.4"
 wide = { version = "0.7", optional = true }
 unicode-segmentation = "1"
+unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
+icu_segmenter = { version = "2.4", optional = true, default-features = false, features = ["compiled_data", "auto"] }
 rustc-hash.workspace = true
 smallvec.workspace = true
+taffy.workspace = true

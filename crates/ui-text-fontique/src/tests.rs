@@ -138,9 +138,8 @@ mod contracts {
             inner.family(family).map_or(0, |info| info.fonts().len())
         }
 
-        let bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(
-            include_bytes!("../../assets/fonts/InterVariable.ttf").as_slice(),
-        );
+        let bytes: std::sync::Arc<[u8]> =
+            std::sync::Arc::from(include_bytes!("../../assets/fonts/InterVariable.ttf").as_slice());
         let mut p = FontiqueProvider::new_isolated();
         assert!(p.register("Bundled Text", std::sync::Arc::clone(&bytes)));
         let admitted = faces(&p, "Bundled Text");

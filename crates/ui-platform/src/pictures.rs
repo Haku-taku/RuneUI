@@ -12,7 +12,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ui_core::draw::ImageEntry;
+use ui_core::DependencyStamp;
+use ui_core::reactive::memo::WeakDependencySource;
+use ui_core::render::draw::ImageEntry;
 
 use crate::jobs::Waker;
 use crate::keep_alive::{self, KeepAlive};
@@ -30,7 +32,7 @@ pub(crate) struct Produced {
     pub entry: ImageEntry,
 }
 
-/// What [`Pictures::get`] answers.
+/// What [`Pictures::read_untracked`] answers.
 #[derive(Clone, Debug)]
 pub(crate) enum State {
     /// The worker is on it; ask again after the frame its completion forces.
@@ -85,8 +87,9 @@ struct Shared<R> {
     /// so a displaced request cannot linger behind the ones the user is looking at.
     ready: Condvar,
     waker: Arc<dyn Waker>,
-    /// Completions so far; the loop compares it to know a picture is waiting.
+    /// Worker completion statistic; publications have a separate revision.
     completed: AtomicU64,
+    publication_revision: AtomicU64,
     limits: Limits,
     /// The worker's thread started; a `get` otherwise has nobody to hand its request to.
     up: AtomicBool,
@@ -106,6 +109,11 @@ struct Queue<R> {
     /// Keys the worker has not taken, oldest first; it takes from the back.
     waiting: VecDeque<R>,
     pending: HashSet<R>,
+    running: HashMap<R, u64>,
+    deferred: VecDeque<R>,
+    generations: HashMap<R, u64>,
+    sources: HashMap<R, WeakDependencySource>,
+    next_generation: u64,
     total_bytes: usize,
     tick: u64,
     /// When the last `get` or taken request arrived; the cache is dropped once this is older
@@ -164,6 +172,11 @@ impl<R: Clone + Eq + Hash + Send + 'static> Pictures<R> {
                 pictures: HashMap::new(),
                 waiting: VecDeque::new(),
                 pending: HashSet::new(),
+                running: HashMap::new(),
+                deferred: VecDeque::new(),
+                generations: HashMap::new(),
+                sources: HashMap::new(),
+                next_generation: 0,
                 total_bytes: 0,
                 tick: 0,
                 asked_at: Instant::now(),
@@ -172,6 +185,7 @@ impl<R: Clone + Eq + Hash + Send + 'static> Pictures<R> {
             ready: Condvar::new(),
             waker,
             completed: AtomicU64::new(0),
+            publication_revision: AtomicU64::new(0),
             limits,
             up: AtomicBool::new(false),
             handles: AtomicUsize::new(1),
@@ -189,9 +203,26 @@ impl<R: Clone + Eq + Hash + Send + 'static> Pictures<R> {
     }
 
     /// The answer for this request: from memory, or a queued request that answers `Loading`.
-    pub(crate) fn get(&self, request: &R) -> State {
-        let limits = self.shared.limits;
+    pub(crate) fn read_untracked(&self, request: &R) -> State {
+        self.answer(&mut lock(&self.shared.queue), request)
+    }
+
+    pub(crate) fn read(&self, request: &R) -> (State, DependencyStamp) {
         let mut queue = lock(&self.shared.queue);
+        queue.sources.retain(|_, source| source.upgrade().is_some());
+        let source = queue
+            .sources
+            .get(request)
+            .and_then(WeakDependencySource::upgrade)
+            .unwrap_or_default();
+        queue.sources.insert(request.clone(), source.downgrade());
+        let answer = self.answer(&mut queue, request);
+        (answer, source.stamp())
+    }
+
+    fn answer(&self, queue: &mut Queue<R>, request: &R) -> State {
+        let limits = self.shared.limits;
+
         queue.tick += 1;
         let tick = queue.tick;
         queue.asked_at = Instant::now();
@@ -211,13 +242,22 @@ impl<R: Clone + Eq + Hash + Send + 'static> Pictures<R> {
             }
             None => {}
         }
-        if queue.pending.contains(request) {
+        if queue.pending.contains(request) || queue.running.contains_key(request) {
             return State::Loading;
         }
         if queue.waiting.len() >= MAX_QUEUED
             && let Some(dropped) = queue.waiting.pop_front()
         {
             queue.pending.remove(&dropped);
+            queue.generations.remove(&dropped);
+            if queue
+                .sources
+                .get(&dropped)
+                .and_then(WeakDependencySource::upgrade)
+                .is_some()
+            {
+                queue.deferred.push_back(dropped);
+            }
         }
         if !self.shared.up.load(Ordering::Acquire) {
             queue.answers.insert(
@@ -230,6 +270,10 @@ impl<R: Clone + Eq + Hash + Send + 'static> Pictures<R> {
             queue.evict(limits);
             return State::Absent;
         }
+        queue.deferred.retain(|deferred| deferred != request);
+        queue.next_generation += 1;
+        let generation = queue.next_generation;
+        queue.generations.insert(R::clone(request), generation);
         queue.pending.insert(R::clone(request));
         queue.waiting.push_back(R::clone(request));
         self.shared.ready.notify_one();
@@ -240,18 +284,44 @@ impl<R: Clone + Eq + Hash + Send + 'static> Pictures<R> {
     /// until the bounds evict them, because another request may still name one.
     pub(crate) fn forget(&self, dropped: impl Fn(&R) -> bool) {
         let mut queue = lock(&self.shared.queue);
+        for (request, source) in &queue.sources {
+            if dropped(request)
+                && let Some(source) = source.upgrade()
+            {
+                source.notify_changed();
+            }
+        }
+        queue.generations.retain(|request, _| !dropped(request));
+        queue.deferred.retain(|request| !dropped(request));
         queue.answers.retain(|request, _| !dropped(request));
         queue.pending.retain(|request| !dropped(request));
         queue.waiting.retain(|request| !dropped(request));
+        self.shared.publish();
     }
 
     /// Drop every answer and picture. The cache is the app's memory, not the platform's.
     pub(crate) fn clear(&self) {
         let mut queue = lock(&self.shared.queue);
+        for source in queue
+            .sources
+            .values()
+            .filter_map(WeakDependencySource::upgrade)
+        {
+            source.notify_changed();
+        }
+        queue.generations.clear();
+        queue.pending.clear();
+        queue.waiting.clear();
+        queue.deferred.clear();
         queue.answers.clear();
         queue.pictures.clear();
         queue.total_bytes = 0;
         queue.asked_at = Instant::now();
+        self.shared.publish();
+    }
+
+    pub(crate) fn publication_revision(&self) -> u64 {
+        self.shared.publication_revision.load(Ordering::Acquire)
     }
 
     /// Keep this worker's cache through the idle window while the returned claim lives.
@@ -259,7 +329,7 @@ impl<R: Clone + Eq + Hash + Send + 'static> Pictures<R> {
         KeepAlive::new(&self.shared.held)
     }
 
-    /// How many requests have finished. The loop forces one frame when this moves.
+    /// How many worker requests have finished, independently of invalidation.
     pub(crate) fn completed(&self) -> u64 {
         self.shared.completed.load(Ordering::Acquire)
     }
@@ -283,16 +353,9 @@ fn wait<'a, R>(
     }
 }
 
-/// Counts a request as finished on the way out, including when the producer panicked: a
-/// count that froze would leave the loop waiting for a picture that never arrives.
-struct Finish<'a> {
-    completed: &'a AtomicU64,
-    waker: &'a dyn Waker,
-}
-
-impl Drop for Finish<'_> {
-    fn drop(&mut self) {
-        self.completed.fetch_add(1, Ordering::Release);
+impl<R> Shared<R> {
+    fn publish(&self) {
+        self.publication_revision.fetch_add(1, Ordering::Release);
         self.waker.wake();
     }
 }
@@ -306,16 +369,36 @@ fn run<R: Clone + Eq + Hash + Send + 'static>(
     produce: impl Fn(&R) -> Option<Produced>,
 ) {
     loop {
-        let request = {
+        let (request, generation) = {
             let mut queue = lock(&shared.queue);
             loop {
                 if queue.closed {
                     return;
                 }
-                if let Some(request) = queue.waiting.pop_back() {
+                let deferred = loop {
+                    let Some(request) = queue.deferred.pop_front() else {
+                        break None;
+                    };
+                    if queue
+                        .sources
+                        .get(&request)
+                        .and_then(WeakDependencySource::upgrade)
+                        .is_some()
+                    {
+                        queue.next_generation += 1;
+                        let generation = queue.next_generation;
+                        queue.generations.insert(request.clone(), generation);
+                        break Some(request);
+                    }
+                };
+                if let Some(request) = deferred.or_else(|| queue.waiting.pop_back()) {
                     queue.pending.remove(&request);
+                    let Some(generation) = queue.generations.get(&request).copied() else {
+                        continue;
+                    };
+                    queue.running.insert(request.clone(), generation);
                     queue.asked_at = Instant::now();
-                    break request;
+                    break (request, generation);
                 }
                 if queue.asked_at.elapsed() >= shared.limits.idle {
                     // Nobody asked for a picture for the whole window: the cache is the
@@ -332,16 +415,46 @@ fn run<R: Clone + Eq + Hash + Send + 'static>(
                 queue = wait(&shared.ready, queue, timeout);
             }
         };
-        let _finish = Finish {
-            completed: &shared.completed,
-            waker: &*shared.waker,
-        };
-        settle(&shared, &request, produce(&request));
+        let produced =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| produce(&request))) {
+                Ok(produced) => produced,
+                Err(_) => {
+                    log::error!("ui-platform: picture provider panicked; request has no picture");
+                    None
+                }
+            };
+        settle(&shared, &request, generation, produced);
+        shared.completed.fetch_add(1, Ordering::Release);
+        shared.publish();
     }
 }
 
-fn settle<R: Clone + Eq + Hash>(shared: &Shared<R>, request: &R, produced: Option<Produced>) {
+fn settle<R: Clone + Eq + Hash>(
+    shared: &Shared<R>,
+    request: &R,
+    generation: u64,
+    produced: Option<Produced>,
+) {
     let mut queue = lock(&shared.queue);
+    queue.running.remove(request);
+    if queue.generations.get(request).copied() != Some(generation) {
+        if let Some(source) = queue
+            .sources
+            .get(request)
+            .and_then(WeakDependencySource::upgrade)
+        {
+            source.notify_changed();
+        }
+        return;
+    }
+    queue.generations.remove(request);
+    if let Some(source) = queue
+        .sources
+        .get(request)
+        .and_then(WeakDependencySource::upgrade)
+    {
+        source.notify_changed();
+    }
     queue.tick += 1;
     let tick = queue.tick;
     let answer = match produced {
@@ -403,8 +516,8 @@ impl<R: Clone + Eq + Hash> Queue<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ui_core::colour::ContentColour;
-    use ui_core::draw::{ImageSource, Sampling};
+    use ui_core::foundation::colour::ContentColour;
+    use ui_core::render::draw::{ImageSource, Sampling};
 
     struct CountingWaker(AtomicUsize);
 
@@ -420,6 +533,80 @@ mod tests {
             thread::yield_now();
         }
         assert!(ready(), "the worker never got there");
+    }
+
+    #[test]
+    fn tracked_requests_reject_old_generations_and_retry_displaced_live_readers() {
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(Queue {
+                answers: HashMap::new(),
+                pictures: HashMap::new(),
+                waiting: VecDeque::new(),
+                pending: HashSet::new(),
+                running: HashMap::new(),
+                deferred: VecDeque::new(),
+                generations: HashMap::new(),
+                sources: HashMap::new(),
+                next_generation: 0,
+                total_bytes: 0,
+                tick: 0,
+                asked_at: Instant::now(),
+                closed: false,
+            }),
+            ready: Condvar::new(),
+            waker: Arc::new(CountingWaker(AtomicUsize::new(0))),
+            completed: AtomicU64::new(0),
+            publication_revision: AtomicU64::new(0),
+            limits: Limits {
+                requests: 8,
+                pictures: 8,
+                bytes: 1024,
+                idle: Duration::from_secs(60),
+            },
+            up: AtomicBool::new(true),
+            handles: AtomicUsize::new(1),
+            held: Arc::new(AtomicUsize::new(0)),
+        });
+        let pictures = Pictures {
+            shared: shared.clone(),
+        };
+        let (_, stamp) = pictures.read(&0_u32);
+        let generation = {
+            let mut queue = lock(&shared.queue);
+            queue.waiting.pop_back();
+            queue.pending.remove(&0);
+            let generation = queue.generations[&0];
+            queue.running.insert(0, generation);
+            generation
+        };
+        pictures.read_untracked(&0);
+        assert!(
+            lock(&shared.queue).waiting.is_empty(),
+            "running work must not be queued twice"
+        );
+        pictures.clear();
+        assert!(stamp.has_changed(), "clear must reach existing readers");
+        let (_, cleared) = pictures.read(&0);
+        settle(&shared, &0, generation, None);
+        assert!(
+            cleared.has_changed(),
+            "discarding old work must release its waiting reader"
+        );
+        assert!(
+            !lock(&shared.queue).answers.contains_key(&0),
+            "old work cannot repopulate a cleared cache"
+        );
+        let (_, live) = pictures.read(&0);
+        for request in 1..=MAX_QUEUED as u32 {
+            pictures.read_untracked(&request);
+        }
+        assert!(
+            lock(&shared.queue).deferred.contains(&0),
+            "displaced live work needs a retry"
+        );
+        pictures.forget(|request| *request == 0);
+        assert!(live.has_changed());
+        assert!(!lock(&shared.queue).deferred.contains(&0));
     }
 
     /// A cache nobody has asked from for the idle window is dropped, and the next look asks
@@ -453,9 +640,9 @@ mod tests {
                 })
             },
         );
-        assert!(matches!(pictures.get(&1), State::Loading));
+        assert!(matches!(pictures.read_untracked(&1), State::Loading));
         wait_until(|| pictures.completed() == 1);
-        assert!(matches!(pictures.get(&1), State::Ready(_)));
+        assert!(matches!(pictures.read_untracked(&1), State::Ready(_)));
         // Every `get` counts as use, so the cache must be left alone for the whole window
         // before it goes; the first look after that is a request, not a hit.
         let deadline = Instant::now() + idle * 10;
@@ -463,7 +650,7 @@ mod tests {
             thread::yield_now();
         }
         assert!(
-            matches!(pictures.get(&1), State::Loading),
+            matches!(pictures.read_untracked(&1), State::Loading),
             "the idle cache was kept"
         );
         wait_until(|| pictures.completed() == 2);
@@ -503,7 +690,7 @@ mod tests {
             },
         );
         let claim = pictures.keep_alive();
-        assert!(matches!(pictures.get(&1), State::Loading));
+        assert!(matches!(pictures.read_untracked(&1), State::Loading));
         wait_until(|| pictures.completed() == 1);
 
         let deadline = Instant::now() + idle * 10;
@@ -511,7 +698,7 @@ mod tests {
             thread::yield_now();
         }
         assert!(
-            matches!(pictures.get(&1), State::Ready(_)),
+            matches!(pictures.read_untracked(&1), State::Ready(_)),
             "the claimed cache was dropped"
         );
         assert_eq!(
@@ -526,6 +713,6 @@ mod tests {
         while Instant::now() < deadline {
             thread::yield_now();
         }
-        assert!(matches!(pictures.get(&1), State::Loading));
+        assert!(matches!(pictures.read_untracked(&1), State::Loading));
     }
 }

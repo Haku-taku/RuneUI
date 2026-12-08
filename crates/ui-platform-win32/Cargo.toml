@@ -10,6 +10,7 @@ description = "Win32 window and DXGI swap chain: the engine's scene presented on
 ui-core = { workspace = true }
 # The window draws text with the machine's own faces, as every other showcase does.
 ui-platform = { workspace = true, features = ["system-fonts"] }
+ui-webview = { workspace = true }
 ui-gpu-scene = { workspace = true }
 ui-gpu-d3d11 = { path = "../ui-gpu-d3d11" }
 
@@ -22,6 +23,8 @@ image = { version = "0.25", default-features = false, features = ["png", "bmp"] 
 log = "0.4"
 # `#[implement]` expands against the crate's own core types, not the facade's re-exports.
 windows-core = "0.62"
+windows-numerics = "0.3.1"
+webview2-com = { workspace = true }
 windows = { version = "0.62", features = [
     "Foundation",
     "Graphics_Capture",

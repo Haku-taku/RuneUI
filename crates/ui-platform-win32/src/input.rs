@@ -63,6 +63,19 @@ pub(crate) fn menu(vk: u16, shift: bool) -> bool {
     vk == VK_APPS.0 || (vk == VK_F10.0 && shift)
 }
 
+/// The engine's name for one key under the current modifiers.
+pub(crate) fn key(vk: u16, held: Modifiers) -> Option<Key> {
+    if menu(vk, held.shift) {
+        Some(Key::Menu)
+    } else {
+        named(vk).or_else(|| {
+            (held.ctrl || held.alt || held.logo)
+                .then(|| command_char(vk).map(Key::Char))
+                .flatten()
+        })
+    }
+}
+
 /// The character a command chord names: Ctrl+A arrives as `Char('a')`, never as text.
 /// `MapVirtualKeyW` reports the character on the key's unshifted face, which is what a
 /// chord is stored as.

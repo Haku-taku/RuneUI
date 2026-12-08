@@ -3,7 +3,7 @@
 mod contracts {
     use crate::text_pass::*;
     use ui_core::NodeId;
-    use ui_core::geom::{Color, Rect};
+    use ui_core::foundation::geom::{Color, Rect};
 
     /// The family a style gets when it names none.
     const DEFAULT_FAMILY: Family = Family::Generic(GenericFamily::SystemUi);
@@ -94,9 +94,12 @@ mod contracts {
         let plain = ui_core::TextStyle::new(24.0);
         let tracking = 6.0;
         let text = "abcd ef";
-        let flat = pass.layout(&ui_core::TextBlock::plain(text, plain), f32::INFINITY);
+        let flat = pass.layout(
+            &ui_core::TextBlock::plain(text, plain.clone()),
+            f32::INFINITY,
+        );
         let wide = pass.layout(
-            &ui_core::TextBlock::plain(text, plain.tracking(tracking)),
+            &ui_core::TextBlock::plain(text, plain.clone().tracking(tracking)),
             f32::INFINITY,
         );
         let clusters = text.chars().count() as f32;
@@ -106,15 +109,71 @@ mod contracts {
             wide.width,
             flat.width + tracking * clusters
         );
-        let one_line = pass.layout(&ui_core::TextBlock::plain(text, plain), flat.width + 1.0);
+        let one_line = pass.layout(
+            &ui_core::TextBlock::plain(text, plain.clone()),
+            flat.width + 1.0,
+        );
         let wrapped = pass.layout(
-            &ui_core::TextBlock::plain(text, plain.tracking(tracking)),
+            &ui_core::TextBlock::plain(text, plain.clone().tracking(tracking)),
             flat.width + 1.0,
         );
         assert_eq!(one_line.lines.len(), 1, "without tracking the line fits");
         assert!(
             wrapped.lines.len() > 1,
             "the tracking must reach the wrap, not just the paint"
+        );
+    }
+
+    /// Word spacing is not tracking: only a separator takes the extra advance, so a word
+    /// without one measures identically either way.
+    #[test]
+    fn word_spacing_widens_only_the_separator_clusters() {
+        let mut pass = TextPass::new();
+        if !pass.has_face() {
+            eprintln!("skipped: no system fonts");
+            return;
+        }
+        let plain = ui_core::TextStyle::new(24.0);
+        let spacing = 6.0;
+        let flat = pass.layout(
+            &ui_core::TextBlock::plain("abcd ef", plain.clone()),
+            f32::INFINITY,
+        );
+        let wide = pass.layout(
+            &ui_core::TextBlock::plain("abcd ef", plain.clone().word_spacing(spacing)),
+            f32::INFINITY,
+        );
+        assert!(
+            (wide.width - (flat.width + spacing)).abs() < 0.01,
+            "one space takes one spacing: {} vs {}",
+            wide.width,
+            flat.width + spacing
+        );
+
+        let no_break = pass.layout(
+            &ui_core::TextBlock::plain("abcd\u{a0}ef", plain.clone()),
+            f32::INFINITY,
+        );
+        let no_break_wide = pass.layout(
+            &ui_core::TextBlock::plain("abcd\u{a0}ef", plain.clone().word_spacing(spacing)),
+            f32::INFINITY,
+        );
+        assert!(
+            (no_break_wide.width - (no_break.width + spacing)).abs() < 0.01,
+            "a no-break space is a word separator in CSS"
+        );
+
+        let word = pass.layout(
+            &ui_core::TextBlock::plain("abcdef", plain.clone()),
+            f32::INFINITY,
+        );
+        let word_wide = pass.layout(
+            &ui_core::TextBlock::plain("abcdef", plain.clone().word_spacing(spacing)),
+            f32::INFINITY,
+        );
+        assert_eq!(
+            word.width, word_wide.width,
+            "a run without a separator must not take word spacing"
         );
     }
 
@@ -131,13 +190,13 @@ mod contracts {
         let style = ui_core::TextStyle::new(24.0);
         let marked = ui_core::TextBlock {
             runs: vec![
-                ui_core::TextRun::new("**", style).hidden(),
-                ui_core::TextRun::new("bold", style),
-                ui_core::TextRun::new("**", style).hidden(),
+                ui_core::TextRun::new("**", style.clone()).hidden(),
+                ui_core::TextRun::new("bold", style.clone()),
+                ui_core::TextRun::new("**", style.clone()).hidden(),
             ],
             ..Default::default()
         };
-        let plain = ui_core::TextBlock::plain("bold", style);
+        let plain = ui_core::TextBlock::plain("bold", style.clone());
         let marked_width = pass.layout(&marked, f32::INFINITY).width;
         let plain_width = pass.layout(&plain, f32::INFINITY).width;
         assert!(
@@ -149,8 +208,9 @@ mod contracts {
         list.push_text(
             NodeId::from_raw(1, 0),
             TextPrim {
+                decorations: Default::default(),
                 block: std::sync::Arc::new(marked.clone()),
-                origin: ui_core::geom::Point::new(10.0, 20.0),
+                origin: ui_core::foundation::geom::Point::new(10.0, 20.0),
                 ink: Color::WHITE,
                 max_width: f32::INFINITY,
                 layout: None,
@@ -191,7 +251,7 @@ mod contracts {
 
         let hidden_glyphs = pass.resolve(&list, 1.0).prims.glyphs.len();
         let plain_glyphs = pass
-            .resolve(&styled_list("bold", style), 1.0)
+            .resolve(&styled_list("bold", style.clone()), 1.0)
             .prims
             .glyphs
             .len();
@@ -214,12 +274,12 @@ mod contracts {
         let room = 60.0;
         let block = |align| ui_core::TextBlock {
             runs: vec![
-                ui_core::TextRun::new("1. ", style).roomed(room, align),
-                ui_core::TextRun::new("body", style),
+                ui_core::TextRun::new("1. ", style.clone()).roomed(room, align),
+                ui_core::TextRun::new("body", style.clone()),
             ],
             ..Default::default()
         };
-        let plain = ui_core::TextBlock::plain("body", style);
+        let plain = ui_core::TextBlock::plain("body", style.clone());
         let plain_width = pass.layout(&plain, f32::INFINITY).width;
         let ended = block(ui_core::TextAlign::End);
         let width = pass.layout(&ended, f32::INFINITY).width;
@@ -234,8 +294,9 @@ mod contracts {
             list.push_text(
                 NodeId::from_raw(1, 0),
                 TextPrim {
+                    decorations: Default::default(),
                     block: std::sync::Arc::new(text),
-                    origin: ui_core::geom::Point::new(0.0, 0.0),
+                    origin: ui_core::foundation::geom::Point::new(0.0, 0.0),
                     ink: Color::WHITE,
                     max_width: f32::INFINITY,
                     layout: None,
@@ -270,8 +331,9 @@ mod contracts {
         list.push_text(
             NodeId::from_raw(2, 0),
             TextPrim {
+                decorations: Default::default(),
                 block: std::sync::Arc::new(ended),
-                origin: ui_core::geom::Point::new(0.0, 0.0),
+                origin: ui_core::foundation::geom::Point::new(0.0, 0.0),
                 ink: Color::WHITE,
                 max_width: f32::INFINITY,
                 layout: None,
@@ -310,27 +372,27 @@ mod contracts {
             return;
         }
         let style = ui_core::TextStyle::new(24.0);
-        let body = ui_core::TextRun::new("bold text here", style);
+        let body = ui_core::TextRun::new("bold text here", style.clone());
         let width = pass
             .layout(
-                &ui_core::TextBlock::plain("bold text here", style),
+                &ui_core::TextBlock::plain("bold text here", style.clone()),
                 f32::INFINITY,
             )
             .width
             + 2.0;
         let hidden = ui_core::TextBlock {
             runs: vec![
-                ui_core::TextRun::new("**", style).hidden(),
+                ui_core::TextRun::new("**", style.clone()).hidden(),
                 body.clone(),
-                ui_core::TextRun::new("**", style).hidden(),
+                ui_core::TextRun::new("**", style.clone()).hidden(),
             ],
             ..Default::default()
         };
         let shown = ui_core::TextBlock {
             runs: vec![
-                ui_core::TextRun::new("**", style),
+                ui_core::TextRun::new("**", style.clone()),
                 body,
-                ui_core::TextRun::new("**", style),
+                ui_core::TextRun::new("**", style.clone()),
             ],
             ..Default::default()
         };
@@ -351,6 +413,22 @@ mod contracts {
                 .all(|line| line.width <= width + 0.5),
             "no line may draw wider than the block"
         );
+        let mut word = ui_core::TextBlock::plain("abcdefghijklmnopqrstuvwxyz", style);
+        let normal = pass.intrinsic(&word);
+        assert_eq!(pass.layout(&word, 70.0).lines.len(), 1);
+        word.overflow_wrap = ui_core::text::OverflowWrap::BreakWord;
+        let broken = pass.layout(&word, 70.0);
+        assert!(broken.lines.len() > 1);
+        assert!(broken.lines.iter().all(|line| line.width <= 70.01));
+        assert_eq!(
+            pass.intrinsic(&word),
+            normal,
+            "break-word preserves the min-content floor"
+        );
+        word.overflow_wrap = ui_core::text::OverflowWrap::Anywhere;
+        let anywhere = pass.intrinsic(&word);
+        assert!(anywhere.0.w < normal.0.w);
+        assert_eq!(anywhere.1, normal.1);
     }
 
     /// A line a hard break leaves empty still names where it sits, so the caret can land
@@ -375,8 +453,9 @@ mod contracts {
         list.push_text(
             NodeId::from_raw(1, 0),
             TextPrim {
+                decorations: Default::default(),
                 block: std::sync::Arc::new(block),
-                origin: ui_core::geom::Point::new(10.0, 0.0),
+                origin: ui_core::foundation::geom::Point::new(10.0, 0.0),
                 ink: Color::WHITE,
                 max_width: f32::INFINITY,
                 layout: Some(layout),
@@ -415,8 +494,8 @@ mod contracts {
         let style = ui_core::TextStyle::new(40.0);
         let with = |first: &str, second: &str| ui_core::TextBlock {
             runs: vec![
-                ui_core::TextRun::new(first, style),
-                ui_core::TextRun::new(second, style),
+                ui_core::TextRun::new(first, style.clone()),
+                ui_core::TextRun::new(second, style.clone()),
             ],
             ..Default::default()
         };
@@ -445,7 +524,7 @@ mod contracts {
             (inside_width - edge_width).abs() < 0.01,
             "the mark must shape with its base: {inside_width} vs {edge_width}"
         );
-        let plain = ui_core::TextBlock::plain("e\u{301}x", style);
+        let plain = ui_core::TextBlock::plain("e\u{301}x", style.clone());
         let shaped = |pass: &mut TextPass,
                       block: &ui_core::TextBlock,
                       selected: Option<std::ops::Range<usize>>| {
@@ -453,17 +532,18 @@ mod contracts {
             list.push_text(
                 NodeId::from_raw(1, 0),
                 TextPrim {
+                    decorations: Default::default(),
                     block: std::sync::Arc::new(block.clone()),
-                    origin: ui_core::geom::Point::new(10.0, 20.0),
+                    origin: ui_core::foundation::geom::Point::new(10.0, 20.0),
                     ink: Color::WHITE,
                     max_width: f32::INFINITY,
                     layout: None,
                     height: 0.0,
                     caret: None,
-                    selection: selected.map(|range| ui_core::selection::SelectionPrim {
+                    selection: selected.map(|range| ui_core::render::selection::SelectionPrim {
                         range,
                         fill: Color::rgba(0.0, 0.0, 1.0, 1.0),
-                        painter: Some(ui_core::selection::SelectionPainterRef(&INVERTS)),
+                        painter: Some(ui_core::render::selection::SelectionPainterRef(&INVERTS)),
                     }),
                     composing: None,
                     zoom: None,
@@ -510,8 +590,9 @@ mod contracts {
         list.push_text(
             NodeId::from_raw(1, 0),
             TextPrim {
+                decorations: Default::default(),
                 block: std::sync::Arc::new(block),
-                origin: ui_core::geom::Point::new(10.0, 20.0),
+                origin: ui_core::foundation::geom::Point::new(10.0, 20.0),
                 ink: Color::WHITE,
                 max_width: f32::INFINITY,
                 layout: None,
@@ -556,8 +637,9 @@ mod contracts {
             list.push_text(
                 NodeId::from_raw(1, 0),
                 TextPrim {
+                    decorations: Default::default(),
                     block: std::sync::Arc::new(block),
-                    origin: ui_core::geom::Point::new(10.0, 20.0),
+                    origin: ui_core::foundation::geom::Point::new(10.0, 20.0),
                     ink: Color::WHITE,
                     max_width: 600.0,
                     layout: None,
@@ -626,8 +708,9 @@ mod contracts {
         list.push_text(
             NodeId::from_raw(1, 0),
             TextPrim {
+                decorations: Default::default(),
                 block: std::sync::Arc::new(block),
-                origin: ui_core::geom::Point::new(10.0, 20.0),
+                origin: ui_core::foundation::geom::Point::new(10.0, 20.0),
                 ink: Color::WHITE,
                 max_width: f32::INFINITY,
                 layout: None,
@@ -674,8 +757,9 @@ mod contracts {
         list.push_text(
             NodeId::from_raw(1, 0),
             TextPrim {
+                decorations: Default::default(),
                 block: std::sync::Arc::new(block),
-                origin: ui_core::geom::Point::new(10.0, 20.0),
+                origin: ui_core::foundation::geom::Point::new(10.0, 20.0),
                 ink: Color::WHITE,
                 max_width: f32::INFINITY,
                 layout: None,
@@ -715,8 +799,339 @@ mod contracts {
         );
     }
 
-    /// An underline sits under the baseline and a strikeout above it, each over its own
-    /// run: a decoration placed from the line box instead would miss the face entirely.
+    #[test]
+    fn propagated_decorations_paint_each_origin_without_changing_glyph_layout() {
+        use ui_core::text::{DecorationLines, TextDecoration, TextDecorationStyle};
+        let mut pass = TextPass::new();
+        assert!(pass.has_face(), "run with the system-fonts feature");
+        let mut list = text_list("Decorated text", 24.0);
+        let original = pass.resolve(&list, 1.0);
+        let red = Color::rgb(1.0, 0.0, 0.0);
+        let blue = Color::rgb(0.0, 0.0, 1.0);
+        let block = std::sync::Arc::make_mut(&mut list.prims.texts[0].block);
+        let authored = TextDecoration {
+            lines: DecorationLines::UNDERLINE,
+            style: TextDecorationStyle::Wavy,
+            font: ui_core::TextStyle::new(24.0),
+            color: red,
+        };
+        block.decorations = std::sync::Arc::from([authored]);
+        list.prims.texts[0].decorations = std::sync::Arc::from([TextDecoration {
+            lines: DecorationLines::UNDERLINE,
+            style: TextDecorationStyle::Double,
+            font: ui_core::TextStyle::new(12.0),
+            color: blue,
+        }]);
+        let painted = pass.resolve(&list, 1.0);
+        assert_eq!(painted.prims.glyphs, original.prims.glyphs);
+        let red_rules: Vec<_> = painted
+            .prims
+            .rects
+            .iter()
+            .filter(|rule| rule.fill == red)
+            .collect();
+        let blue_rules: Vec<_> = painted
+            .prims
+            .rects
+            .iter()
+            .filter(|rule| rule.fill == blue)
+            .collect();
+        assert!(
+            red_rules.len() > 2,
+            "the parent's wave survives the child's underline"
+        );
+        assert_eq!(
+            blue_rules.len(),
+            2,
+            "the child contributes its own double rule"
+        );
+        let metrics = pass.line_metrics(&ui_core::TextStyle::new(12.0)).unwrap();
+        let prepared = pass.prepare(&list.prims.texts[0]);
+        let baseline = pass.line_baseline(&list.prims.texts[0], &prepared, 0);
+        assert_eq!(
+            blue_rules[0].rect.origin.y,
+            baseline - metrics.underline.position * 12.0
+        );
+        let block_identity = list.prims.texts[0].block.clone();
+        let measured = pass.layout(&block_identity, f32::INFINITY);
+        let green = Color::rgb(0.0, 1.0, 0.0);
+        list.prims.texts[0].decorations = std::sync::Arc::from([TextDecoration {
+            lines: DecorationLines::UNDERLINE,
+            style: TextDecorationStyle::Double,
+            font: ui_core::TextStyle::new(18.0),
+            color: green,
+        }]);
+        let sampled = pass.resolve(&list, 1.0);
+        assert_eq!(sampled.prims.glyphs, original.prims.glyphs);
+        assert!(sampled.prims.rects.iter().any(|rule| rule.fill == green));
+        assert!(!sampled.prims.rects.iter().any(|rule| rule.fill == blue));
+        assert!(std::sync::Arc::ptr_eq(
+            &block_identity,
+            &list.prims.texts[0].block
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &measured,
+            &pass.layout(&block_identity, f32::INFINITY)
+        ));
+        list.prims.texts[0].decorations = std::sync::Arc::from([TextDecoration {
+            lines: DecorationLines::UNDERLINE,
+            style: TextDecorationStyle::Double,
+            font: ui_core::TextStyle::new(12.0),
+            color: blue,
+        }]);
+        let block = std::sync::Arc::make_mut(&mut list.prims.texts[0].block);
+        block.runs = vec![
+            ui_core::TextRun::new("Decorated ", ui_core::TextStyle::new(24.0)),
+            ui_core::TextRun::new("text", ui_core::TextStyle::new(36.0)).underlined(),
+        ];
+        list.prims.texts[0].selection = Some(ui_core::render::selection::SelectionPrim {
+            range: 2..5,
+            fill: Color::BLACK,
+            painter: Some(ui_core::render::selection::SelectionPainterRef(&INVERTS)),
+        });
+        let split = pass.resolve(&list, 1.0);
+        let blue_rules: Vec<_> = split
+            .prims
+            .rects
+            .iter()
+            .filter(|rule| rule.fill == blue)
+            .collect();
+        let prepared = pass.prepare(&list.prims.texts[0]);
+        let expected_top = pass.line_baseline(&list.prims.texts[0], &prepared, 0)
+            - metrics.underline.position * 12.0;
+        assert_eq!(
+            blue_rules.len(),
+            6,
+            "two rules for each unselected piece and span"
+        );
+        assert!(
+            blue_rules
+                .iter()
+                .all(|rule| rule.rect.origin.y == expected_top
+                    || rule.rect.origin.y == expected_top + rule.rect.size.h * 2.0)
+        );
+        let selected_ink = Color::rgb(0.0, 1.0, 0.0);
+        assert!(
+            split
+                .prims
+                .rects
+                .iter()
+                .any(|rule| rule.fill == selected_ink)
+        );
+        let mut anchored = list.clone();
+        anchored.prims.texts[0].selection = None;
+        let unanchored_paint = pass.resolve(&anchored, 1.0);
+        let mut base = ui_core::TextStyle::new(48.0);
+        base.line_height = ui_core::LineHeight::Px(72.0);
+        std::sync::Arc::make_mut(&mut anchored.prims.texts[0].block).base_style =
+            Some(base.clone());
+        let anchored_layout = pass.layout(&anchored.prims.texts[0].block, f32::INFINITY);
+        let (ascent, descent, height) = pass.face_metrics(&base);
+        assert_eq!(anchored_layout.height, height.max(ascent + descent));
+        assert_eq!(anchored_layout.baseline, ascent);
+        let anchored_paint = pass.resolve(&anchored, 1.0);
+        let prepared = pass.prepare(&anchored.prims.texts[0]);
+        let metrics = pass.line_metrics(&base).unwrap();
+        let expected = pass.line_baseline(&anchored.prims.texts[0], &prepared, 0)
+            - metrics.underline.position * base.size;
+        assert!(
+            anchored_paint
+                .prims
+                .rects
+                .iter()
+                .filter(|rule| rule.fill == blue)
+                .all(|rule| rule.rect.origin.y == expected
+                    || rule.rect.origin.y == expected + rule.rect.size.h * 2.0)
+        );
+        let mut second_paragraph = anchored.clone();
+        second_paragraph.prims.texts[0].origin.y += 100.0;
+        let second_base = ui_core::TextStyle::new(60.0);
+        std::sync::Arc::make_mut(&mut second_paragraph.prims.texts[0].block).base_style =
+            Some(second_base.clone());
+        let second_layout = pass.layout(&second_paragraph.prims.texts[0].block, f32::INFINITY);
+        assert!(!std::sync::Arc::ptr_eq(&anchored_layout, &second_layout));
+        let second_paint = pass.resolve(&second_paragraph, 1.0);
+        let prepared = pass.prepare(&second_paragraph.prims.texts[0]);
+        let metrics = pass.line_metrics(&second_base).unwrap();
+        let second_expected = pass.line_baseline(&second_paragraph.prims.texts[0], &prepared, 0)
+            - metrics.underline.position * second_base.size;
+        assert_ne!(expected, second_expected);
+        assert!(
+            second_paint
+                .prims
+                .rects
+                .iter()
+                .any(|rule| rule.fill == blue)
+        );
+        assert!(
+            second_paint
+                .prims
+                .rects
+                .iter()
+                .filter(|rule| rule.fill == blue)
+                .all(|rule| rule.rect.origin.y == second_expected
+                    || rule.rect.origin.y == second_expected + rule.rect.size.h * 2.0)
+        );
+        anchored.prims.texts[0].decorations = std::sync::Arc::from([TextDecoration {
+            lines: DecorationLines::UNDERLINE,
+            style: TextDecorationStyle::Double,
+            font: ui_core::TextStyle::new(80.0),
+            color: green,
+        }]);
+        let recolored = pass.resolve(&anchored, 1.0);
+        assert_eq!(recolored.prims.glyphs, anchored_paint.prims.glyphs);
+        assert!(std::sync::Arc::ptr_eq(
+            &anchored_layout,
+            &pass.layout(&anchored.prims.texts[0].block, f32::INFINITY)
+        ));
+        let before: Vec<_> = anchored_paint
+            .prims
+            .rects
+            .iter()
+            .filter(|rule| rule.fill == blue)
+            .map(|rule| rule.rect)
+            .collect();
+        let after: Vec<_> = recolored
+            .prims
+            .rects
+            .iter()
+            .filter(|rule| rule.fill == green)
+            .map(|rule| rule.rect)
+            .collect();
+        assert!(!before.is_empty());
+        assert_eq!(
+            before, after,
+            "source font must not replace paragraph geometry"
+        );
+        let authored_before: Vec<_> = unanchored_paint
+            .prims
+            .rects
+            .iter()
+            .filter(|rule| rule.fill == red)
+            .map(|rule| rule.rect.size.h)
+            .collect();
+        let authored_after: Vec<_> = anchored_paint
+            .prims
+            .rects
+            .iter()
+            .filter(|rule| rule.fill == red)
+            .map(|rule| rule.rect.size.h)
+            .collect();
+        assert_eq!(
+            authored_before, authored_after,
+            "unbound fonts remain explicit"
+        );
+        std::sync::Arc::make_mut(&mut list.prims.texts[0].block).decorations =
+            std::sync::Arc::default();
+        list.prims.texts[0].decorations = Default::default();
+        let cleared = pass.resolve(&list, 1.0);
+        assert!(
+            !cleared
+                .prims
+                .rects
+                .iter()
+                .any(|rule| rule.fill == red || rule.fill == blue)
+        );
+        assert!(
+            !cleared.prims.rects.is_empty(),
+            "the run's own underline remains"
+        );
+        list.prims.texts[0].selection = None;
+        std::sync::Arc::make_mut(&mut list.prims.texts[0].block).runs =
+            vec![ui_core::TextRun::new(
+                "Decorated text",
+                ui_core::TextStyle::new(24.0),
+            )];
+        let cleared = pass.resolve(&list, 1.0);
+        assert_eq!(cleared.prims.rects, original.prims.rects);
+    }
+
+    #[test]
+    fn decoration_patterns_skip_atomic_boxes_without_restarting_phase() {
+        use ui_core::text::{AtomBox, DecorationLines, TextDecoration, TextDecorationStyle};
+        let mut pass = TextPass::new();
+        assert!(pass.has_face(), "run with the system-fonts feature");
+        let mut list = text_list("ab\u{fffc}cd\u{fffc}ef", 24.0);
+        let block = std::sync::Arc::make_mut(&mut list.prims.texts[0].block);
+        block.atoms = vec![
+            AtomBox::new(2, ui_core::Size::new(37.0, 20.0)).holder(ui_core::Id::str("first")),
+            AtomBox::new(7, ui_core::Size::new(29.0, 20.0)).holder(ui_core::Id::str("second")),
+        ];
+        block.runs[0].underline = ui_core::Decoration::Dashed;
+        block.decorations = std::sync::Arc::from([
+            TextDecoration {
+                lines: DecorationLines::UNDERLINE,
+                style: TextDecorationStyle::Wavy,
+                font: ui_core::TextStyle::new(12.0),
+                color: Color::rgb(1.0, 0.0, 0.0),
+            },
+            TextDecoration {
+                lines: DecorationLines::LINE_THROUGH,
+                style: TextDecorationStyle::Double,
+                font: ui_core::TextStyle::new(24.0),
+                color: Color::rgb(0.0, 0.0, 1.0),
+            },
+        ]);
+        list.prims.texts[0].selection = Some(ui_core::render::selection::SelectionPrim {
+            range: 1..10,
+            fill: Color::BLACK,
+            painter: Some(ui_core::render::selection::SelectionPainterRef(&INVERTS)),
+        });
+        let text = &list.prims.texts[0];
+        let prepared = pass.prepare(text);
+        let line = &prepared.layout.lines[0];
+        let bounds = pass.boundaries(text, &prepared, 0, 1.0);
+        let origin = pass.line_x(text, &prepared, 0);
+        let atom_edges: Vec<_> = line
+            .atoms
+            .iter()
+            .map(|atom| {
+                let left = TextPass::x_at(&bounds, atom.at, origin);
+                (left, left + atom.size.w)
+            })
+            .collect();
+        let selected_ink = Color::rgb(0.0, 1.0, 0.0);
+        let selection = Some((1..10, selected_ink));
+        let rules = pass.run_decorations(text, &prepared, 1.0, selection.as_ref());
+        assert!(!rules.is_empty());
+        assert!(
+            rules
+                .iter()
+                .all(|rule| atom_edges.iter().all(|(left, right)| {
+                    rule.rect.origin.x + rule.rect.size.w <= *left || rule.rect.origin.x >= *right
+                })),
+            "no propagated or run-local decoration may paint inside an atom"
+        );
+        let after = atom_edges[1].1;
+        assert!(rules.iter().any(|rule| rule.rect.origin.x >= after));
+        assert!(rules.iter().any(|rule| rule.fill == selected_ink));
+        let metrics = pass.line_metrics(&ui_core::TextStyle::new(12.0)).unwrap();
+        let top = pass.line_baseline(text, &prepared, 0) - metrics.underline.position * 12.0;
+        let thickness = (metrics.underline.thickness * 12.0).round().max(1.0);
+        let reference = ui_core::text::decoration_rects(
+            ui_core::Decoration::Wavy,
+            origin,
+            line.width,
+            top,
+            thickness,
+            origin,
+        );
+        let red = Color::rgb(1.0, 0.0, 0.0);
+        let tail: Vec<_> = rules
+            .iter()
+            .filter(|rule| rule.fill == red && rule.rect.origin.x >= after)
+            .collect();
+        assert!(!tail.is_empty());
+        assert!(
+            tail.iter().all(|rule| reference.iter().any(|sample| {
+                sample.origin.y == rule.rect.origin.y
+                    && sample.origin.x <= rule.rect.origin.x
+                    && sample.origin.x + sample.size.w >= rule.rect.origin.x + rule.rect.size.w
+            })),
+            "atom holes do not restart the wave's phase"
+        );
+    }
+
     #[test]
     fn decorations_follow_the_face_and_stay_inside_their_run() {
         let mut pass = TextPass::new();
@@ -741,8 +1156,9 @@ mod contracts {
         list.push_text(
             NodeId::from_raw(1, 0),
             TextPrim {
+                decorations: Default::default(),
                 block: std::sync::Arc::new(block),
-                origin: ui_core::geom::Point::new(10.0, 20.0),
+                origin: ui_core::foundation::geom::Point::new(10.0, 20.0),
                 ink: Color::WHITE,
                 max_width: f32::INFINITY,
                 layout: None,
@@ -799,11 +1215,11 @@ mod contracts {
     #[derive(Debug)]
     struct Inverts;
 
-    impl ui_core::selection::SelectionPainter for Inverts {
+    impl ui_core::render::selection::SelectionPainter for Inverts {
         fn paint(
             &self,
             geometry: &ui_core::SelectionGeometry<'_>,
-        ) -> ui_core::selection::SelectionPaint {
+        ) -> ui_core::render::selection::SelectionPaint {
             let mut paint = ui_core::flat_selection(geometry);
             paint.ink = Some(Color::rgba(0.0, 1.0, 0.0, 1.0));
             paint
@@ -835,17 +1251,18 @@ mod contracts {
         list.push_text(
             NodeId::from_raw(1, 0),
             TextPrim {
+                decorations: Default::default(),
                 block: std::sync::Arc::new(block),
-                origin: ui_core::geom::Point::new(10.0, 20.0),
+                origin: ui_core::foundation::geom::Point::new(10.0, 20.0),
                 ink: Color::WHITE,
                 max_width: f32::INFINITY,
                 layout: None,
                 height: 0.0,
                 caret: None,
-                selection: Some(ui_core::selection::SelectionPrim {
+                selection: Some(ui_core::render::selection::SelectionPrim {
                     range: 2..4,
                     fill: Color::rgba(0.0, 0.0, 1.0, 1.0),
-                    painter: Some(ui_core::selection::SelectionPainterRef(&INVERTS)),
+                    painter: Some(ui_core::render::selection::SelectionPainterRef(&INVERTS)),
                 }),
                 composing: None,
                 zoom: None,
@@ -894,12 +1311,13 @@ mod contracts {
         let style = ui_core::TextStyle::new(24.0);
         let width = 320.0;
         let prim = |text: &str, align| TextPrim {
+            decorations: Default::default(),
             block: std::sync::Arc::new(ui_core::TextBlock {
-                runs: vec![ui_core::TextRun::new(text, style)],
+                runs: vec![ui_core::TextRun::new(text, style.clone())],
                 align,
                 ..Default::default()
             }),
-            origin: ui_core::geom::Point::new(0.0, 0.0),
+            origin: ui_core::foundation::geom::Point::new(0.0, 0.0),
             ink: Color::WHITE,
             max_width: width,
             layout: None,
@@ -1007,7 +1425,8 @@ mod contracts {
                 format!("a{}b", ui_core::text::OBJECT),
                 ui_core::TextStyle::new(24.0),
             );
-            let mut atom = ui_core::text::AtomBox::new(1, ui_core::geom::Size::new(30.0, 20.0));
+            let mut atom =
+                ui_core::text::AtomBox::new(1, ui_core::foundation::geom::Size::new(30.0, 20.0));
             if let Some(id) = holder {
                 atom = atom.holder(id);
             }
@@ -1016,8 +1435,9 @@ mod contracts {
             list.push_text(
                 NodeId::from_raw(1, 0),
                 TextPrim {
+                    decorations: Default::default(),
                     block: std::sync::Arc::new(block),
-                    origin: ui_core::geom::Point::new(10.0, 20.0),
+                    origin: ui_core::foundation::geom::Point::new(10.0, 20.0),
                     ink: Color::WHITE,
                     max_width: f32::INFINITY,
                     layout: None,
@@ -1094,6 +1514,26 @@ mod contracts {
         );
         assert_eq!(pass.families().len(), 1);
         assert_eq!(pass.families()[0], "Runtime Icons");
+        pass.set_families(&["Runtime Icons", "Runtime Latin"]);
+        let style = ui_core::TextStyle::new(24.0);
+        let priority = pass.face_candidates(&style, Script::LATIN, false);
+        let shaped = pass.shape_run_parts(
+            "MMMM",
+            0..4,
+            &style,
+            Script::LATIN,
+            ui_text::Direction::LeftToRight,
+        );
+        assert!(!shaped.is_empty());
+        assert_ne!(
+            shaped[0].0, priority[0],
+            "this run must actually use fallback coverage"
+        );
+        assert_eq!(
+            pass.face_candidates(&style, Script::LATIN, false),
+            priority,
+            "a successful fallback may not reorder the declared family stack for another run"
+        );
     }
 
     /// A segment the breaker hands over may cross a style change; both styles must count.
@@ -1156,7 +1596,7 @@ mod contracts {
         }
         let style = ui_core::TextStyle::new(20.0);
         let blank = ui_core::TextBlock {
-            runs: vec![ui_core::TextRun::new("", style)],
+            runs: vec![ui_core::TextRun::new("", style.clone())],
             ..Default::default()
         };
         let blank = pass.layout(&blank, 200.0);
@@ -1165,11 +1605,34 @@ mod contracts {
             1,
             "the empty block still owns a caret line"
         );
-        let text = pass.layout(&ui_core::TextBlock::plain("x", style), 200.0);
+        let text = pass.layout(&ui_core::TextBlock::plain("x", style.clone()), 200.0);
         assert_eq!(
             blank.lines[0].height, text.lines[0].height,
             "an empty line takes the box its own style asks for"
         );
+        let mut base = ui_core::TextStyle::new(40.0);
+        base.line_height = ui_core::LineHeight::Px(64.0);
+        let (ascent, descent, height) = pass.face_metrics(&base);
+        let mut block = ui_core::TextBlock {
+            base_style: Some(base.clone()),
+            ..Default::default()
+        };
+        let empty = pass.layout(&block, 200.0);
+        assert_eq!(empty.height, height.max(ascent + descent));
+        assert_eq!(empty.baseline, ascent);
+        block.runs = vec![ui_core::TextRun::new("\n", style.clone())];
+        let breaks = pass.layout(&block, 200.0);
+        assert!(breaks.lines.len() >= 2);
+        assert!(breaks.lines.iter().all(|line| line.height == empty.height));
+        block.runs = vec![ui_core::TextRun::new("x", style)];
+        let small_run = pass.layout(&block, 200.0);
+        assert_eq!(small_run.height, empty.height);
+        let mut taller = block.clone();
+        taller.base_style.as_mut().unwrap().line_height = ui_core::LineHeight::Px(80.0);
+        let taller_layout = pass.layout(&taller, 200.0);
+        assert_eq!(taller_layout.height, 80.0);
+        assert_eq!(taller_layout.width, small_run.width);
+        assert_ne!(taller_layout.baseline, small_run.baseline);
     }
 
     /// An atom's box decides the wrap, so a changed box must not reuse the old measurement.
@@ -1178,12 +1641,12 @@ mod contracts {
         let mut small = ui_core::TextBlock::plain("abc\u{fffc}def", ui_core::TextStyle::new(20.0));
         small.atoms = vec![ui_core::AtomBox::new(
             3,
-            ui_core::geom::Size::new(4.0, 20.0),
+            ui_core::foundation::geom::Size::new(4.0, 20.0),
         )];
         let mut large = small.clone();
         large.atoms = vec![ui_core::AtomBox::new(
             3,
-            ui_core::geom::Size::new(180.0, 20.0),
+            ui_core::foundation::geom::Size::new(180.0, 20.0),
         )];
         assert_ne!(
             measure_key(&small, 200.0, 1),
@@ -1201,8 +1664,9 @@ mod contracts {
         list.push_text(
             NodeId::from_raw(1, 0),
             TextPrim {
+                decorations: Default::default(),
                 block: std::sync::Arc::new(ui_core::TextBlock::plain(text, style)),
-                origin: ui_core::geom::Point::new(10.0, 20.0),
+                origin: ui_core::foundation::geom::Point::new(10.0, 20.0),
                 ink: Color::WHITE,
                 max_width: f32::INFINITY,
                 layout: None,
@@ -1240,10 +1704,10 @@ mod contracts {
         let mut list = DrawList::new(Rect::new(0.0, 0.0, 400.0, 100.0));
         list.push_math(
             NodeId::from_raw(2, 0),
-            ui_core::draw::MathPrim {
+            ui_core::render::draw::MathPrim {
                 formula: std::sync::Arc::new(formula),
                 family: family.into(),
-                origin: ui_core::geom::Point::new(10.0, 20.0),
+                origin: ui_core::foundation::geom::Point::new(10.0, 20.0),
                 ink: Color::WHITE,
                 zoom: None,
                 shape_scale: 1.0,
@@ -1395,8 +1859,9 @@ mod contracts {
         }
         let len = block.flatten().0.len();
         let prim = TextPrim {
+            decorations: Default::default(),
             block: std::sync::Arc::new(block),
-            origin: ui_core::geom::Point::new(10.0, 20.0),
+            origin: ui_core::foundation::geom::Point::new(10.0, 20.0),
             ink: Color::WHITE,
             max_width: natural * 0.5,
             layout: None,
@@ -1445,11 +1910,12 @@ mod contracts {
         list.push_text(
             NodeId::from_raw(1, 0),
             TextPrim {
+                decorations: Default::default(),
                 block: std::sync::Arc::new(ui_core::TextBlock {
-                    runs: vec![ui_core::TextRun::new("", style)],
+                    runs: vec![ui_core::TextRun::new("", style.clone())],
                     ..Default::default()
                 }),
-                origin: ui_core::geom::Point::new(10.0, 20.0),
+                origin: ui_core::foundation::geom::Point::new(10.0, 20.0),
                 ink: Color::BLACK,
                 max_width: f32::INFINITY,
                 layout: None,
@@ -1490,8 +1956,9 @@ mod contracts {
         }
         let len = block.flatten().0.len();
         let prim = TextPrim {
+            decorations: Default::default(),
             block: std::sync::Arc::new(block),
-            origin: ui_core::geom::Point::new(0.0, 0.0),
+            origin: ui_core::foundation::geom::Point::new(0.0, 0.0),
             ink: Color::WHITE,
             max_width: f32::INFINITY,
             layout: None,
@@ -1546,7 +2013,7 @@ mod contracts {
             .prims
             .glyphs
             .iter()
-            .filter(|g| g.kind == ui_core::draw::GlyphKind::Color)
+            .filter(|g| g.kind == ui_core::render::draw::GlyphKind::Color)
             .count();
         if pass.color_atlas().is_empty() {
             eprintln!("skipped: no colour emoji face is installed");
@@ -1562,7 +2029,7 @@ mod contracts {
             out.prims
                 .glyphs
                 .iter()
-                .any(|g| g.kind == ui_core::draw::GlyphKind::Coverage),
+                .any(|g| g.kind == ui_core::render::draw::GlyphKind::Coverage),
             "Latin characters must not be redirected to the colour page"
         );
     }
@@ -1586,7 +2053,7 @@ mod contracts {
             .prims
             .glyphs
             .iter()
-            .filter(|g| g.kind == ui_core::draw::GlyphKind::Coverage)
+            .filter(|g| g.kind == ui_core::render::draw::GlyphKind::Coverage)
             .collect();
         assert!(
             !digits.is_empty(),
@@ -1620,10 +2087,10 @@ mod contracts {
         let mut list = DrawList::new(Rect::new(0.0, 0.0, 200.0, 100.0));
         list.push_math(
             NodeId::from_raw(1, 0),
-            ui_core::draw::MathPrim {
+            ui_core::render::draw::MathPrim {
                 formula: std::sync::Arc::new(formula.clone()),
                 family: family.clone().into(),
-                origin: ui_core::geom::Point::new(10.0, 20.0),
+                origin: ui_core::foundation::geom::Point::new(10.0, 20.0),
                 ink: Color::WHITE,
                 zoom: None,
                 shape_scale: 1.0,
@@ -1672,8 +2139,8 @@ mod contracts {
         let mut subscript = DrawList::new(Rect::new(0.0, 0.0, 200.0, 100.0));
         subscript.push_math(
             NodeId::from_raw(2, 0),
-            ui_core::draw::MathPrim {
-                origin: ui_core::geom::Point::new(10.0, 20.0),
+            ui_core::render::draw::MathPrim {
+                origin: ui_core::foundation::geom::Point::new(10.0, 20.0),
                 formula: std::sync::Arc::new(sub.clone()),
                 family: family.into(),
                 ink: Color::WHITE,
@@ -1682,7 +2149,7 @@ mod contracts {
             },
         );
         let resolved = pass.resolve(&subscript, 1.0);
-        let bottom = |g: &&ui_core::draw::GlyphPrim| g.rect.origin.y + g.rect.size.h;
+        let bottom = |g: &&ui_core::render::draw::GlyphPrim| g.rect.origin.y + g.rect.size.h;
         let left = resolved
             .prims
             .glyphs
@@ -1737,8 +2204,9 @@ mod contracts {
             list.push_text(
                 NodeId::from_raw(4, 0),
                 TextPrim {
+                    decorations: Default::default(),
                     block: std::sync::Arc::new(block),
-                    origin: ui_core::geom::Point::new(10.0, 20.0),
+                    origin: ui_core::foundation::geom::Point::new(10.0, 20.0),
                     ink: Color::WHITE,
                     max_width: f32::INFINITY,
                     layout: None,
@@ -1776,7 +2244,52 @@ mod contracts {
     /// paints: an empty line, and a window of spaces the breaker trims off the line range.
 
     #[test]
-    fn a_block_without_glyphs_still_draws_its_caret() {
+    fn caret_geometry_preserves_empty_lines_and_ambiguous_positions() {
+        let run = ShapedRun {
+            glyphs: vec![
+                ui_text_fontique::ShapedGlyph {
+                    glyph_id: 1,
+                    x: 0.0,
+                    y: 0.0,
+                    advance: 8.0,
+                    cluster: 0,
+                },
+                ui_text_fontique::ShapedGlyph {
+                    glyph_id: 2,
+                    x: 0.0,
+                    y: 0.0,
+                    advance: 4.0,
+                    cluster: 0,
+                },
+            ],
+            width: 12.0,
+        };
+        for (source, expected) in [
+            ("fi", vec![(10, 0.0), (11, 6.0), (11, 6.0), (12, 12.0)]),
+            ("e\u{301}", vec![(10, 0.0), (13, 12.0)]),
+        ] {
+            let mut bounds = Vec::new();
+            record_boundaries(&run, 10, source, false, 0.0, &mut bounds);
+            assert_eq!(
+                bounds
+                    .iter()
+                    .map(|boundary| (boundary.byte, boundary.x))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            let mut reversed = Vec::new();
+            record_boundaries(&run, 10, source, true, 0.0, &mut reversed);
+            assert_eq!(
+                reversed
+                    .iter()
+                    .map(|boundary| (boundary.byte, boundary.x))
+                    .collect::<Vec<_>>(),
+                bounds
+                    .iter()
+                    .map(|boundary| (boundary.byte, 12.0 - boundary.x))
+                    .collect::<Vec<_>>(),
+            );
+        }
         let mut pass = TextPass::new();
         if !pass.has_face() {
             eprintln!("skipped: no system fonts");
@@ -1788,14 +2301,16 @@ mod contracts {
         list.push_text(
             NodeId::from_raw(1, 0),
             TextPrim {
+                decorations: Default::default(),
                 block: std::sync::Arc::new(block),
-                origin: ui_core::geom::Point::new(10.0, 20.0),
+                origin: ui_core::foundation::geom::Point::new(10.0, 20.0),
                 ink: Color::WHITE,
                 max_width: f32::INFINITY,
                 height: layout.height,
                 layout: Some(layout),
-                caret: Some(ui_core::draw::Caret {
+                caret: Some(ui_core::render::draw::Caret {
                     offset: 0,
+                    affinity: ui_core::TextAffinity::Downstream,
                     color: Color::WHITE,
                 }),
                 selection: None,
@@ -1829,14 +2344,16 @@ mod contracts {
             list.push_text(
                 NodeId::from_raw(2 + offset as u32, 0),
                 TextPrim {
+                    decorations: Default::default(),
                     block: std::sync::Arc::new(blank.clone()),
-                    origin: ui_core::geom::Point::new(10.0, 20.0),
+                    origin: ui_core::foundation::geom::Point::new(10.0, 20.0),
                     ink: Color::WHITE,
                     max_width: f32::INFINITY,
                     height: blank_layout.height,
                     layout: Some(blank_layout.clone()),
-                    caret: Some(ui_core::draw::Caret {
+                    caret: Some(ui_core::render::draw::Caret {
                         offset,
+                        affinity: ui_core::TextAffinity::Downstream,
                         color: Color::WHITE,
                     }),
                     selection: None,
@@ -1865,6 +2382,235 @@ mod contracts {
             0,
             "spaces are resolved, not a missing face"
         );
+
+        let block =
+            ui_core::TextBlock::plain("一二三四五六七八九十", ui_core::TextStyle::new(20.0));
+        let layout = pass.layout(&block, 50.0);
+        assert!(layout.lines.len() > 2);
+        let boundary = layout.lines[1].range().start;
+        assert_eq!(layout.lines[0].range().end, boundary);
+        let mut primitive = text_list("", 20.0).prims.texts[0].clone();
+        primitive.block = std::sync::Arc::new(block);
+        primitive.max_width = 50.0;
+        primitive.height = layout.height;
+        primitive.layout = Some(layout);
+        let upstream = ui_core::TextPosition::new(boundary, ui_core::TextAffinity::Upstream);
+        let downstream = ui_core::TextPosition::from(boundary);
+        let before = pass.caret_rect(&primitive, upstream, 1.0).unwrap();
+        let after = pass.caret_rect(&primitive, downstream, 1.0).unwrap();
+        assert!(
+            before.min_y() < after.min_y(),
+            "one byte position has two visual lines: {before:?} {after:?}"
+        );
+        assert_eq!(pass.position_at(&primitive, before.center(), 1.0), upstream);
+        assert_eq!(
+            pass.position_at(&primitive, after.center(), 1.0),
+            downstream
+        );
+        assert_eq!(pass.line_edge(&primitive, upstream, true), Some(upstream));
+        assert_eq!(
+            pass.line_edge(&primitive, downstream, false),
+            Some(downstream)
+        );
+        let moved = pass
+            .position_step(&primitive, downstream, -1, before.center().x + 100.0, 1.0)
+            .unwrap();
+        assert_eq!(moved, upstream);
+        assert_eq!(
+            pass.position_adjacent(&primitive, upstream, true, 1.0),
+            Some(downstream)
+        );
+        assert_eq!(
+            pass.position_adjacent(&primitive, downstream, false, 1.0),
+            Some(upstream)
+        );
+        primitive.caret = Some(ui_core::Caret {
+            offset: boundary,
+            affinity: upstream.affinity,
+            color: Color::WHITE,
+        });
+        let mut list = DrawList::new(Rect::new(0.0, 0.0, 400.0, 400.0));
+        list.push_text(NodeId::from_raw(50, 0), primitive.clone());
+        let painted = pass.resolve(&list, 1.0);
+        assert!(painted.prims.rects.iter().any(|rect| rect.rect == before));
+
+        primitive.block = std::sync::Arc::new(ui_core::TextBlock::plain(
+            "helloאבגד",
+            ui_core::TextStyle::new(20.0),
+        ));
+        primitive.max_width = 400.0;
+        primitive.layout = Some(pass.layout(&primitive.block, 400.0));
+        let upstream = ui_core::TextPosition::new(5, ui_core::TextAffinity::Upstream);
+        let downstream = ui_core::TextPosition::from(5);
+        let before = pass.caret_rect(&primitive, upstream, 1.0).unwrap();
+        let after = pass.caret_rect(&primitive, downstream, 1.0).unwrap();
+        assert!((before.center().x - after.center().x).abs() > 10.0);
+        for position in [upstream, downstream] {
+            let rect = pass.caret_rect(&primitive, position, 1.0).unwrap();
+            let hit = pass.position_at(&primitive, rect.center(), 1.0);
+            let mapped = pass.caret_rect(&primitive, hit, 1.0).unwrap();
+            assert!((mapped.center().x - rect.center().x).abs() < 0.01);
+        }
+
+        for (source, width) in [
+            ("fi e\u{301} 👨‍👩‍👧 🇨🇳", 400.0),
+            ("helloאבגד", 400.0),
+            ("אבגדhello", 400.0),
+            ("אבגדהוזחטיכלמנסעפצקרשת", 50.0),
+            ("一二三四五六七八九十", 50.0),
+            ("a\r\n\nb\n", 400.0),
+            ("", 400.0),
+        ] {
+            primitive.block = std::sync::Arc::new(ui_core::TextBlock::plain(
+                source,
+                ui_core::TextStyle::new(20.0),
+            ));
+            primitive.max_width = width;
+            primitive.layout = Some(pass.layout(&primitive.block, width));
+            let prep = pass.prepare(&primitive);
+            let legal: Vec<usize> = ui_core::text::grapheme::clusters(source)
+                .map(|(offset, _)| offset)
+                .chain(std::iter::once(source.len()))
+                .collect();
+            let mut stops = Vec::new();
+            for line in 0..prep.layout.lines.len() {
+                let bounds = pass.boundaries(&primitive, &prep, line, 1.0);
+                for boundary in &bounds {
+                    assert!(legal.contains(&boundary.byte), "{source:?}: {boundary:?}");
+                    assert_eq!(
+                        TextPass::position_line(
+                            &prep.layout.lines,
+                            ui_core::TextPosition::new(boundary.byte, boundary.affinity)
+                        ),
+                        Some(line),
+                    );
+                }
+                let mut previous = None;
+                for boundary in bounds {
+                    if previous == Some(boundary.x) {
+                        continue;
+                    }
+                    stops.push((line, boundary.x));
+                    previous = Some(boundary.x);
+                }
+            }
+            for forward in [true, false] {
+                let expected: Vec<_> = if forward {
+                    stops.clone()
+                } else {
+                    stops.iter().rev().copied().collect()
+                };
+                let (line, horizontal) = expected[0];
+                let mut position = pass.position_on_line(&primitive, &prep, line, horizontal, 1.0);
+                for &(line, horizontal) in expected.iter().skip(1) {
+                    position = pass
+                        .position_adjacent(&primitive, position, forward, 1.0)
+                        .unwrap();
+                    assert!(legal.contains(&position.offset), "{source:?}: {position:?}");
+                    let rect = pass.caret_rect(&primitive, position, 1.0).unwrap();
+                    assert_eq!(
+                        TextPass::position_line(&prep.layout.lines, position),
+                        Some(line)
+                    );
+                    assert!(
+                        (rect.center().x - horizontal).abs() < 0.01,
+                        "{source:?}: {position:?} {rect:?} != {horizontal}"
+                    );
+                }
+                assert_eq!(
+                    pass.position_adjacent(&primitive, position, forward, 1.0),
+                    None
+                );
+            }
+            if source == "helloאבגד" {
+                assert_eq!(
+                    pass.position_adjacent(&primitive, ui_core::TextPosition::from(11), true, 1.0)
+                        .unwrap()
+                        .offset,
+                    9
+                );
+                let selected = ui_core::TextSelection::new(9, 11);
+                assert_eq!(
+                    pass.selection_edge(&primitive, selected, true, 1.0),
+                    Some(selected.anchor)
+                );
+                assert_eq!(
+                    pass.selection_edge(&primitive, selected, false, 1.0),
+                    Some(selected.caret)
+                );
+            }
+            if source == "a\r\n\nb\n" {
+                let mut position = ui_core::TextPosition::from(0);
+                for offset in [1, 3, 4, 5, 6] {
+                    position = pass
+                        .position_adjacent(&primitive, position, true, 1.0)
+                        .unwrap();
+                    assert_eq!(position.offset, offset, "hard breaks are crossed once");
+                }
+            }
+        }
+
+        for (source, width, start, forward, expected) in [
+            ("hello   world", 400.0, 0, true, 5),
+            ("hello   world", 400.0, 5, true, 13),
+            ("hello   world", 400.0, 13, false, 8),
+            ("can't 32.3", 400.0, 0, true, 5),
+            ("abcdefghijklmnop", 50.0, 0, true, 16),
+            ("abcdefghijklmnop", 50.0, 16, false, 0),
+            ("abc אבגד", 400.0, 10, true, 4),
+            ("abc אבגד", 400.0, 6, false, 12),
+            ("a\r\nb", 400.0, 1, true, 3),
+            ("👨‍👩‍👧 next", 400.0, 0, true, 18),
+        ] {
+            primitive.block = std::sync::Arc::new(ui_core::TextBlock::plain(
+                source,
+                ui_core::TextStyle::new(20.0),
+            ));
+            primitive.max_width = width;
+            primitive.layout = Some(pass.layout(&primitive.block, width));
+            let target = pass
+                .position_word(&primitive, start.into(), forward, 1.0)
+                .unwrap();
+            assert_eq!(
+                target.offset, expected,
+                "visual word {source:?} from {start}, forward={forward}"
+            );
+        }
+
+        primitive.block = std::sync::Arc::new(ui_core::TextBlock {
+            runs: vec![
+                ui_core::TextRun::new("abcdefghij\n", ui_core::TextStyle::new(20.0)),
+                ui_core::TextRun::new("x\n", ui_core::TextStyle::new(40.0)),
+                ui_core::TextRun::new("abcdefghij\n", ui_core::TextStyle::new(20.0)),
+            ],
+            ..Default::default()
+        });
+        primitive.max_width = 400.0;
+        primitive.layout = Some(pass.layout(&primitive.block, 400.0));
+        let lines = &primitive.layout.as_ref().unwrap().lines;
+        assert!(lines[1].height > lines[0].height + 10.0);
+        let distance = lines[2].y + lines[2].height * 0.5 - lines[0].y - lines[0].height * 0.5;
+        for scale in [1.0, 1.5] {
+            let start = pass.caret_rect(&primitive, 8, scale).unwrap();
+            let target = pass
+                .position_offset(&primitive, 8.into(), distance, start.center().x, scale)
+                .unwrap();
+            assert_eq!(target.offset, 21);
+            assert_eq!(
+                pass.position_offset(&primitive, target, -distance, start.center().x, scale)
+                    .unwrap()
+                    .offset,
+                8
+            );
+            assert_eq!(
+                pass.position_offset(&primitive, target, 10000.0, start.center().x, scale),
+                None
+            );
+            assert_eq!(
+                pass.position_offset(&primitive, 8.into(), -10000.0, start.center().x, scale),
+                None
+            );
+        }
     }
 
     /// A gutter numbers source lines, not the lines a wrap opened: one source line broken
@@ -1879,10 +2625,13 @@ mod contracts {
         let style = ui_core::TextStyle::new(16.0)
             .family(ui_core::Family::Generic(ui_core::GenericFamily::Monospace));
         let advance = pass
-            .layout(&ui_core::TextBlock::plain("a", style), f32::INFINITY)
+            .layout(
+                &ui_core::TextBlock::plain("a", style.clone()),
+                f32::INFINITY,
+            )
             .width;
         let gutter = advance * 3.0;
-        let mut block = ui_core::TextBlock::plain("aaaa aaaa aaaa\nbb", style);
+        let mut block = ui_core::TextBlock::plain("aaaa aaaa aaaa\nbb", style.clone());
         block.indent = gutter;
         block.hanging = gutter;
         block.line_numbers = Some(ui_core::text::LineNumbers {
@@ -1902,8 +2651,9 @@ mod contracts {
         list.push_text(
             NodeId::from_raw(9, 0),
             TextPrim {
+                decorations: Default::default(),
                 block: std::sync::Arc::new(block),
-                origin: ui_core::geom::Point::new(10.0, 20.0),
+                origin: ui_core::foundation::geom::Point::new(10.0, 20.0),
                 ink: Color::WHITE,
                 max_width,
                 height: layout.height,

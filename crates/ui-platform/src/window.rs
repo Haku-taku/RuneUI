@@ -12,7 +12,7 @@
 //! `margin` and `size` into a rectangle on the output itself; `exclusive` and `keyboard` have
 //! no counterpart and are ignored, or approximated with "does not activate" window styles.
 
-use ui_core::geom::{Insets, Point, Rect};
+use ui_core::foundation::geom::{Insets, Point, Rect};
 use ui_core::layout::{OverlayAlign, Side};
 
 /// What a surface's colour follows when its output can show more than SDR.
@@ -92,8 +92,8 @@ impl SurfaceSpec {
     ///
     /// It is opened through [`SurfaceHandle::open_dialog`](crate::host::SurfaceHandle::open_dialog)
     /// on the surface it belongs to, never as a top-level surface of its own. The platform
-    /// stacks it above that surface and keeps it there; `modal` asks the platform to hold
-    /// the parent's input until the dialog is answered.
+    /// stacks it above that surface and keeps it there; `modal` asks the platform to treat
+    /// it as modal. The host filters parent input that the platform still delivers.
     pub fn dialog(app_id: impl Into<String>, title: impl Into<String>, size: (u32, u32)) -> Self {
         Self {
             app_id: app_id.into(),
@@ -104,7 +104,8 @@ impl SurfaceSpec {
         }
     }
 
-    /// Whether this dialog blocks its parent's input. Meaningful only for a dialog.
+    /// Whether this dialog asks the platform for modal treatment. Meaningful only for a
+    /// dialog; the platform decides whether and how the request is enforced.
     pub fn with_modal(mut self, modal: bool) -> Self {
         if let SurfaceRole::Dialog { modal: current, .. } = &mut self.role {
             *current = modal;
@@ -138,8 +139,9 @@ pub enum SurfaceRole {
     /// A secondary window of another surface, opened through the surface it belongs to.
     ///
     /// The platform stacks it above that surface and closes it with it; `modal` asks for
-    /// the parent's input to be held until the dialog is answered. A platform that cannot
-    /// express the relation is what [`SurfaceHandle::open_dialog`] refuses.
+    /// modal treatment. The platform owns enforcement, and the host filters parent input
+    /// that is still delivered. A platform that cannot express the relation is what
+    /// [`SurfaceHandle::open_dialog`] refuses.
     ///
     /// [`SurfaceHandle::open_dialog`]: crate::host::SurfaceHandle::open_dialog
     Dialog { size: (u32, u32), modal: bool },
@@ -272,9 +274,9 @@ pub enum KeyboardMode {
 ///
 /// Every coordinate is in the parent presentation's space. The engine lays the panel out in
 /// the parent tree before the surface exists, so `rect` is that subtree's rect grown out to the
-/// grid the panel is rasterized on, and no second layout follows. Its size is never changed by a
-/// constraint adjustment, and its origin is where the panel's own coordinates start: a platform
-/// that routes the popup's input back into the tree shifts each position by it.
+/// grid the panel is rasterized on. Resize-enabled retained popups reflow after compositor
+/// configuration; fixed-size panels keep this layout result. Input is shifted by the same
+/// configured origin the engine uses to paint.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PopupSpec {
     /// The laid-out panel cut on the grid it is rasterized on: the surface's size, and the
@@ -289,6 +291,10 @@ pub struct PopupSpec {
     /// Gap between the anchor and the panel.
     pub offset: f32,
     pub constraint: Constraint,
+    /// Permit compositor resizing only when the engine can reflow this subtree.
+    pub resize: bool,
+    /// Request input capture for an interactive popup, never for a tooltip.
+    pub interactive: bool,
 }
 
 /// What a platform may do when a popup's preferred position does not fit.
@@ -315,8 +321,8 @@ impl Constraint {
         slide_y: false,
     };
 
-    /// Flip first, then slide. `resize` is absent on purpose: the size is the engine's
-    /// layout result, and a platform that shrank it would cut content.
+    /// Flip first, then slide. Resizing is a separate opt-in on [`PopupSpec`]
+    /// because its content must support reflow.
     pub const FLIP_AND_SLIDE: Self = Self {
         flip_x: true,
         flip_y: true,
@@ -395,7 +401,7 @@ pub fn place_popup(spec: &PopupSpec, bounds: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ui_core::geom::{Point, Size};
+    use ui_core::foundation::geom::{Point, Size};
 
     fn spec(anchor: Rect, size: (u32, u32), constraint: Constraint) -> PopupSpec {
         PopupSpec {
@@ -405,6 +411,8 @@ mod tests {
             align: OverlayAlign::Start,
             offset: 0.0,
             constraint,
+            resize: false,
+            interactive: true,
         }
     }
 

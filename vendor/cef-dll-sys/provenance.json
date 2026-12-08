@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "package": "cef-dll-sys",
+  "version": "158.1.0+158.0.7",
+  "license": "Apache-2.0 OR MIT",
+  "repository": "https://github.com/tauri-apps/cef-rs",
+  "upstream_commit": "da1a10e485f12e3dd8af978bdfdfe1af0f850057",
+  "path_in_vcs": "sys",
+  "archive": {
+    "url": "https://crates.io/api/v1/crates/cef-dll-sys/158.1.0%2B158.0.7/download",
+    "directory": "cef-dll-sys-158.1.0+158.0.7",
+    "sha256": "e96183c69b273e0ac70c5db529f1933ff97d79cfffea71248859f0dab8f46662"
+  },
+  "original_files": {
+    ".cargo_vcs_info.json": "e70fe3c3d37721686eb3a6cbd06dfcce5e0a6ea651ee1f026467e8a5d108c969",
+    "CHANGELOG.md": "c7ccc50b1ba019f6f66ced322c5f39faefc5971e33fc8e9f0b03bc9163353840",
+    "Cargo.lock": "c9a1cd9e1924badae8988a282b631238460754487f9da093a8f4cd64b7166ff4",
+    "Cargo.toml": "b2e4c478aacb19825f9d1be37af1b07d19e30493d08dd9e2e9713af5fd17197f",
+    "Cargo.toml.orig": "b1ada16de40469a3de6c0eef74c7fff93c8fda0076f6d3a38c7f48343c80ab8e",
+    "README.md": "89c68e6e87fc9bd6842e24cbdaa29070ad2f7321fc8a9d7a582a2778f9b0f418",
+    "build.rs": "59d50a68ab660eac78ac9ea2f763eeb93c04bb1acfe1a2b54727aaad104e1a0c",
+    "src/bindings/aarch64_apple_darwin.rs": "9427e9b51e65f8dae60145ad17f526323f5edcff21586a57796db390ecc5081a",
+    "src/bindings/aarch64_pc_windows_msvc.rs": "362e54534c77ba26fd13224ccd8d45b430471e313327dc564bc05a2344f572c9",
+    "src/bindings/aarch64_unknown_linux_gnu.rs": "977b007cbcfbf1b96d6556c42e30b7bea144f8dd05e5b6f45798d725c1bfe460",
+    "src/bindings/arm_unknown_linux_gnueabi.rs": "ac0bc5e7d75be3ca5d554e64f789fe0aed3ec1d2b4e575925873f230f1a2594a",
+    "src/bindings/i686_pc_windows_msvc.rs": "2c02493955f5ab8245eee962d5299ebc66818705ceecb5204a78e018efb21273",
+    "src/bindings/mod.rs": "2c98a0e564d531969b9e8c7288a7ab6ed5b210b5338f6480a78bb96848ff98d9",
+    "src/bindings/x86_64_apple_darwin.rs": "9427e9b51e65f8dae60145ad17f526323f5edcff21586a57796db390ecc5081a",
+    "src/bindings/x86_64_pc_windows_msvc.rs": "362e54534c77ba26fd13224ccd8d45b430471e313327dc564bc05a2344f572c9",
+    "src/bindings/x86_64_unknown_linux_gnu.rs": "851961b6f623be782ba8b4f4ec34621f65d1ec00cfcb5bbe8c513fd85b62410a",
+    "src/lib.rs": "7ae2098cb64aa4d7d206c27f994e40f4eea95dcdde2f7af1366047d12bfcf0cb",
+    "wrapper.h": "72feb0ff95f0dcc6e852df20bd0e0a285c3937a3219bf61f4b176ef16faf092e"
+  },
+  "supplemental_sources": [
+    {
+      "file": "LICENSE-APACHE",
+      "url": "https://raw.githubusercontent.com/tauri-apps/cef-rs/da1a10e485f12e3dd8af978bdfdfe1af0f850057/LICENSE-APACHE",
+      "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+      "git_blob_sha1": "16fe87b06e802f094b3fbb0894b137bca2b16ef1",
+      "license": "Apache-2.0"
+    },
+    {
+      "file": "LICENSE-MIT",
+      "url": "https://raw.githubusercontent.com/tauri-apps/cef-rs/da1a10e485f12e3dd8af978bdfdfe1af0f850057/LICENSE-MIT",
+      "sha256": "968a067d2458015543add393bbde51ef3f330ea122cf7b3380ea62e5a8945aee",
+      "git_blob_sha1": "d4a9deea68b1799c51ecc2fcaea77eedd825eda8",
+      "license": "MIT"
+    },
+    {
+      "file": "upstream/CEF-LICENSE.txt",
+      "url": "https://cef-builds.spotifycdn.com/cef_binary_158.0.7%2Bg8900448%2Bchromium-158.0.8127.108_linux64_minimal.tar.bz2",
+      "archive_sha1": "8254a68ce46a6eff19c76ad964dcab5f5d50b02d",
+      "member_suffix": "/LICENSE.txt",
+      "sha256": "058c3827ffb827ff3edda471ae7e1bb1d1aa5931985f0126043ccd33409e792f",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "file": "upstream/cef_version.h",
+      "url": "https://cef-builds.spotifycdn.com/cef_binary_158.0.7%2Bg8900448%2Bchromium-158.0.8127.108_linux64_minimal.tar.bz2",
+      "archive_sha1": "8254a68ce46a6eff19c76ad964dcab5f5d50b02d",
+      "member_suffix": "/include/cef_version.h",
+      "sha256": "85f366527cd63cd9eb5618ffbe7718c49d967cbc9f64df6f18fb6c2c398522e2",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "file": "upstream/cef_api_versions.h",
+      "url": "https://cef-builds.spotifycdn.com/cef_binary_158.0.7%2Bg8900448%2Bchromium-158.0.8127.108_linux64_minimal.tar.bz2",
+      "archive_sha1": "8254a68ce46a6eff19c76ad964dcab5f5d50b02d",
+      "member_suffix": "/include/cef_api_versions.h",
+      "sha256": "38940a6e2d6a03b2ac397a967ce5a84ca9cd010f63899b6590214912482490f3",
+      "license": "BSD-3-Clause"
+    }
+  ],
+  "patches": [
+    {
+      "file": "0001-retain-licenses-and-abi-reference.patch",
+      "sha256": "46bd101064eae7cc13abd968bd9e5cd2f84e219cf4fbda418dbd76a0b86a52a6"
+    },
+    {
+      "file": "0002-linux-runtime-loading.patch",
+      "sha256": "4afed2f7a7ce9ec1845a784884123fe014f913a47000f35114f2f4c18b83f143"
+    }
+  ],
+  "upstream_notice": "No NOTICE in the published crate or upstream repository root at the recorded commit."
+}

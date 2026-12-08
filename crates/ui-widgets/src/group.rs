@@ -3,7 +3,7 @@
 //! The parent pushes this down, the child decides what it means: the same model Flutter and
 //! GPUI use, and the reason the engine needs no "sibling style" machinery.
 
-use ui_core::geom::Corners;
+use ui_core::foundation::geom::Corners;
 
 /// A control's slot in a connected group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

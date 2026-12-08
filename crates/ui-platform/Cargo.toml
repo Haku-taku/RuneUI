@@ -30,5 +30,7 @@ system-fonts = ["ui-text-fontique/system"]
 profile = ["dep:hotpath", "hotpath/hotpath"]
 
 [dev-dependencies]
+syn = { version = "2", features = ["full", "visit"] }
 # Temporary directories for the file-operation tests, removed when the guard drops.
 tempfile = "3"
+ui-css-macro = { path = "../ui-css-macro" }

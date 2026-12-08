@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use ui_platform::{
-    FileIconProvider, FileIconRequest, FileKind, FileIcon, FileBadge, BadgeCorner, ThumbnailPicture,
+    BadgeCorner, FileBadge, FileIcon, FileIconProvider, FileIconRequest, FileKind, ThumbnailPicture,
 };
 
 /// The theme chain this process draws from: the selected theme, then its `Inherits` order,
@@ -50,7 +50,7 @@ impl FileIconProvider for IconTheme {
         let badge = if request.link {
             self.picture(
                 &["emblem-symbolic-link", "emblem-symlink"],
-                request.size,
+                badge_size(request.size),
             )
             .map(|(path, picture)| {
                 (
@@ -90,6 +90,10 @@ impl IconTheme {
         }
         None
     }
+}
+
+fn badge_size(base: u32) -> u32 {
+    base.div_ceil(2).clamp(8, 64)
 }
 
 /// The names the item asks for. An executable is a permission bit rather than a name, so
@@ -356,7 +360,10 @@ fn parse_index(text: &str) -> Index {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some(name) = line.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        if let Some(name) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
             sections.push((name.to_string(), Vec::new()));
         } else if let Some((key, value)) = line.split_once('=')
             && let Some((_, entries)) = sections.last_mut()
@@ -405,8 +412,11 @@ fn names_of(value: &str) -> Vec<String> {
 /// that does not need GSettings or D-Bus; a user who sets one in both GTK and KDE gets GTK's
 /// answer, which is what a GTK-styled app is expected to show.
 fn selected_theme() -> String {
-    let kde_desktop = env::var("XDG_CURRENT_DESKTOP")
-        .is_ok_and(|desktop| desktop.split(':').any(|part| part.eq_ignore_ascii_case("kde")));
+    let kde_desktop = env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| {
+        desktop
+            .split(':')
+            .any(|part| part.eq_ignore_ascii_case("kde"))
+    });
     if kde_desktop && let Some(theme) = kde_theme() {
         return theme;
     }
@@ -447,7 +457,10 @@ fn ini_value(text: &str, wanted: Option<&str>, key: &str) -> Option<String> {
     let mut section = None::<String>;
     for line in text.lines() {
         let line = line.trim();
-        if let Some(name) = line.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        if let Some(name) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
             section = Some(name.to_string());
             continue;
         }
@@ -549,5 +562,13 @@ mod tests {
         let pixels = straight(vec![128, 0, 0, 128, 10, 10, 10, 255]);
         assert_eq!(&pixels[..4], [255, 0, 0, 128]);
         assert_eq!(&pixels[4..], [10, 10, 10, 255]);
+    }
+
+    /// The emblem is a badge over the base, so its provider-side render cannot inherit
+    /// the base icon's whole requested extent.
+    #[test]
+    fn a_link_badge_is_meaningfully_smaller_than_its_base() {
+        assert_eq!(badge_size(20), 10);
+        assert_eq!(badge_size(80), 40);
     }
 }

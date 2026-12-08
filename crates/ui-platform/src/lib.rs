@@ -12,6 +12,7 @@ use std::time::Duration;
 pub(crate) const IDLE_WINDOW: Duration = Duration::from_secs(60);
 
 pub mod app;
+pub mod application;
 pub mod canvases;
 pub mod chooser;
 pub mod clipboard;
@@ -22,7 +23,9 @@ pub mod exit_probe;
 pub mod file_icons;
 pub mod file_operation;
 pub mod files;
+mod frame_clock;
 pub mod host;
+mod host_output;
 pub mod hotkeys;
 pub mod ipc;
 pub mod jobs;
@@ -35,7 +38,10 @@ pub mod output;
 mod pictures;
 pub mod places;
 pub mod present;
+mod retained_root;
+mod retained_runtime;
 pub mod runner;
+mod scroll;
 pub mod search;
 pub mod session;
 pub mod shell_menu;
@@ -81,8 +87,8 @@ pub use file_operation::{
 };
 pub use files::{FileKind, mime_type};
 pub use host::{
-    Backend, Effect, Engine, Host, LoopCtx, MessageCtx, OpenOptions, PresentationOptions, RunStats,
-    SurfaceHandle, SurfaceId, SurfaceStep,
+    Backend, Effect, Engine, Host, HostExtension, HostExtensionEntry, HostExtensions, LoopCtx,
+    MessageCtx, OpenOptions, PresentationOptions, RunStats, SurfaceHandle, SurfaceId, SurfaceStep,
 };
 pub use keep_alive::KeepAlive;
 pub use listing::{DirectoryLister, Entry, ListingRequest, ListingState, Listings};
@@ -93,7 +99,7 @@ pub use present::{OffscreenTarget, PresentTarget, SurfaceKind};
 pub use session::{HostSession, SessionOptions, Tick};
 pub use shell_menu::{ShellMenuHost, ShellMenuRead, ShellMenuRow};
 pub use state::WidgetState;
-pub use style_pass::{CssStyleResolver, root_style_env};
+pub use style_pass::{CssStyleResolver, CssViewExt, root_style_env};
 pub use text_pass::TextPass;
 pub use theme::{FixedTheme, ThemeHandle, ThemePreference, ThemeWatcher};
 pub use thumbnails::{

@@ -284,21 +284,24 @@ const RECT_VARYINGS: &[(&str, u32)] = &[
     ("v_extent", 2),
     ("v_notch", 2),
     ("v_flip", 2),
+    ("v_scale", 1),
 ];
 const SECTOR_VARYINGS: &[(&str, u32)] = &[
     ("v_device", 2),
-    ("v_centre", 2),
+    ("v_local", 2),
     ("v_geom", 4),
     ("v_fill", 4),
     ("v_caps", 1),
+    ("v_scale", 1),
 ];
 const ELLIPSE_VARYINGS: &[(&str, u32)] = &[
     ("v_device", 2),
-    ("v_centre", 2),
+    ("v_local", 2),
     ("v_radii", 2),
     ("v_width", 1),
     ("v_fill", 4),
     ("v_stroke", 4),
+    ("v_scale", 1),
 ];
 const LINE_VARYINGS: &[(&str, u32)] = &[
     ("v_device", 2),
@@ -314,13 +317,15 @@ const SHADOW_VARYINGS: &[(&str, u32)] = &[
     ("v_half", 2),
     ("v_radius", 4),
     ("v_colour", 4),
-    ("v_soft", 2),
+    ("v_blur", 1),
     ("v_shape", 1),
     ("v_ring", 1),
     ("v_cut_local", 2),
     ("v_cut_half", 2),
+    ("v_cut_radius", 4),
     ("v_inset", 1),
     ("v_device", 2),
+    ("v_scale", 1),
 ];
 const IMAGE_VARYINGS: &[(&str, u32)] = &[
     ("v_local", 2),
@@ -329,6 +334,7 @@ const IMAGE_VARYINGS: &[(&str, u32)] = &[
     ("v_shape", 1),
     ("v_uv", 2),
     ("v_device", 2),
+    ("v_scale", 1),
 ];
 
 fn varyings(key: ProgramKey) -> &'static [(&'static str, u32)] {

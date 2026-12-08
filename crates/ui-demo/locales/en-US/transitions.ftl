@@ -1,0 +1,15 @@
+transition-eyebrow = Retained lifecycle
+transition-title = Enter, leave, and a slower descendant
+transition-body = The lifecycle classes are ordinary CSS. The outer panel leaves in 240 ms; the inner card keeps its own 900 ms leg.
+transition-hide-inner = Hide inner card
+transition-hide-outer = Hide outer panel
+transition-reset = Reset
+transition-outer-eyebrow = Outer panel
+transition-outer-title = 240 ms leave
+transition-outer-body = Once this leg lands, the panel stops painting its own surface but keeps clip, transform and group opacity for the slower child below.
+transition-inner-eyebrow = Inner card
+transition-inner-title = 900 ms leave
+transition-inner-body = This fragment owns the longer transition, so the ancestor remains as a paint-only shell until it finishes.
+transition-note-title = What to watch
+transition-note-body = Hide the inner card first, then hide the outer panel. The outer surface disappears at 240 ms; the inner card continues moving and fading until 900 ms.
+transition-note-order = Reset plays both enter legs again. Motion preference still short-circuits the stages.

@@ -15,10 +15,10 @@ fn main() {
 #[cfg(windows)]
 fn windows_main() {
     use ui_core::NodeId;
-    use ui_core::colour::{Destination, Domain, OutputEncoding, ToneMapping};
-    use ui_core::damage::Damage;
-    use ui_core::draw::{BackdropEntry, BackdropMaterial, DrawList, RectPrim, Scrim};
-    use ui_core::geom::{Color, Corners, Rect};
+    use ui_core::foundation::colour::{Destination, Domain, OutputEncoding, ToneMapping};
+    use ui_core::foundation::geom::{Color, Corners, Rect};
+    use ui_core::render::damage::Damage;
+    use ui_core::render::draw::{BackdropEntry, BackdropMaterial, DrawList, RectPrim, Scrim};
     use ui_gpu_d3d11::D3d11Device;
     use ui_gpu_scene::{Device, GpuRenderer, RenderTarget, TargetFormat, TargetId};
 
@@ -64,7 +64,10 @@ fn windows_main() {
         let mut list = DrawList::new(full);
         list.push_rect(
             owner,
-            quad(Rect::new(0.0, 0.0, W as f32 / 2.0, H as f32), Color::rgba(0.5, 0.5, 0.5, 1.0)),
+            quad(
+                Rect::new(0.0, 0.0, W as f32 / 2.0, H as f32),
+                Color::rgba(0.5, 0.5, 0.5, 1.0),
+            ),
         );
         list.push_rect(
             owner,
@@ -122,7 +125,10 @@ fn windows_main() {
     let dimmed = read(&scene(Some((110.0 / 255.0, Rect::ZERO))));
     // A hole over the grey half: it stays lit, the highlight beside it is dimmed once, and
     // the edge between them is never darker than the dimmed side.
-    let holed = read(&scene(Some((110.0 / 255.0, Rect::new(0.0, 0.0, W as f32 / 2.0, H as f32)))));
+    let holed = read(&scene(Some((
+        110.0 / 255.0,
+        Rect::new(0.0, 0.0, W as f32 / 2.0, H as f32),
+    ))));
     let (grey, highlight) = (16, W - 16);
     println!(
         "plain   grey {} highlight {}",
@@ -156,8 +162,14 @@ fn windows_main() {
         }
     };
     verdict(plain_grey.abs_diff(113) <= 2, "the grey pictured at PQ 113");
-    verdict(plain_highlight.abs_diff(219) <= 2, "the highlight reaches the output, PQ 219");
-    verdict(dimmed_grey.abs_diff(86) <= 2, "the scrim dims the grey by the code step, PQ 86");
+    verdict(
+        plain_highlight.abs_diff(219) <= 2,
+        "the highlight reaches the output, PQ 219",
+    );
+    verdict(
+        dimmed_grey.abs_diff(86) <= 2,
+        "the scrim dims the grey by the code step, PQ 86",
+    );
     verdict(
         dimmed_highlight.abs_diff(136) <= 2,
         "and the highlight to the peak's share, PQ 136, not PQ 182",

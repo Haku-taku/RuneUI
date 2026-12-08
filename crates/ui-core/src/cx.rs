@@ -4,11 +4,11 @@
 //! direction (`ui-core` → `ui-platform` → `ui-widgets`) intact. Anything style-shaped is
 //! added by a wrapper one layer up.
 
-use crate::collections::FastMap;
-use crate::geom::Point;
-use crate::id::{Id, NodeId};
-use crate::memo::{CachedKey, DeclCache, Dep, Entry, Recorder};
-use crate::signal::{SharedSignals, Signal};
+use crate::foundation::collections::FastMap;
+use crate::foundation::geom::Point;
+use crate::foundation::id::{Id, NodeId};
+use crate::reactive::memo::{CachedKey, DeclCache, Dep, Entry, Recorder};
+use crate::reactive::signal::{SharedSignals, Signal};
 use crate::tree::Tree;
 use crate::{AnimSpec, AnimStore};
 
@@ -16,6 +16,13 @@ use std::cell::{Cell, RefCell};
 use std::hash::Hash;
 use std::ops::Range;
 use std::rc::Rc;
+
+#[doc(hidden)]
+pub enum HostRequest {
+    Copy(crate::input::clipboard::ClipboardContent),
+    NudgePointer { dx: f32, dy: f32 },
+    Close,
+}
 
 /// One `SCROLL_OWNED` container's geometry for the build to read, both axes: content
 /// extent, viewport size, offset, and whether a wheel moved it since the previous frame.
@@ -46,32 +53,24 @@ pub trait MathLayout {
     /// A source with errors comes back laid out, with one [`MathErrorMark`] per refused
     /// run; the error is reserved for a missing face or a chain failure.
     ///
-    /// [`MathErrorMark`]: crate::math::MathErrorMark
+    /// [`MathErrorMark`]: crate::text::formula::MathErrorMark
     fn layout(
         &mut self,
         family: &str,
         source: &str,
         size: f32,
         display: bool,
-        style: Option<crate::math::MathErrorStyle>,
-    ) -> Result<crate::math::Formula, crate::math::MathError>;
+        style: Option<crate::text::formula::MathErrorStyle>,
+    ) -> Result<crate::text::formula::Formula, crate::text::formula::MathError>;
 }
 
-/// One engine-owned scroller's stored offset, the source of truth across frames.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ScrollOffset {
-    pub x: f32,
-    pub y: f32,
-}
+pub use crate::input::scroll::ScrollOffset;
 
 /// An app's request to move an engine-owned scroller, merged after the view returns.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScrollRequest {
     pub id: Id,
-    pub x: f32,
-    pub y: f32,
-    /// Ease to the offset instead of landing on it at once.
-    pub animate: bool,
+    pub options: crate::input::scroll::ScrollToOptions,
 }
 
 /// A replacement a build asks an engine-owned text input to make, merged after the view
@@ -83,6 +82,8 @@ pub struct ScrollRequest {
 /// indent — has no other way to keep all three.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputEdit {
+    /// The mounted generation and revision observed before this build.
+    pub expected: Option<crate::input::edit::EditStamp>,
     /// The text input whose buffer changes.
     pub owner: Id,
     /// The bytes replaced; empty for an insertion.
@@ -105,7 +106,7 @@ pub struct InputEdit {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MenuRequest {
     pub owner: Id,
-    pub at: crate::geom::Point,
+    pub at: crate::foundation::geom::Point,
     pub items: Vec<crate::menu::MenuItem>,
 }
 
@@ -161,7 +162,7 @@ pub struct Routing {
     /// The popup a press outside it dismissed this frame: the light-dismiss every flyout has.
     pub dismissed: Option<Id>,
     /// The chord that fired this frame and the node that declared it.
-    pub shortcut: Option<(Id, crate::shortcut::ShortcutId)>,
+    pub shortcut: Option<(Id, crate::input::shortcut::ShortcutId)>,
     /// The buffer of the input holding the caret, on a frame that fired a shortcut. An
     /// edit is computed against this, because the app's parsed copy of the source is a
     /// frame behind the bytes the engine will apply it to.
@@ -169,16 +170,16 @@ pub struct Routing {
     /// The focused input's selection at the moment the chord fired. A burst can carry later
     /// keys before the frame answers, and their caret or selection is not what the chord asked
     /// about — an edit replacing the selection would otherwise delete whatever they selected.
-    pub shortcut_selection: Option<(Id, crate::selection::TextSelection)>,
+    pub shortcut_selection: Option<(Id, crate::render::selection::TextSelection)>,
     /// The text input holding the caret and the caret's byte offset, when one is focused.
     pub caret: Option<(Id, usize)>,
     /// The caret's x inside the text node that draws a buffer, in that node's layout space.
     pub caret_in_text: Option<(Id, f32)>,
     /// Every text node a selection covers, each with the bytes selected in it. One entry for
     /// a selection inside a single block; several when a drag reached across blocks.
-    pub selection: std::rc::Rc<[(Id, crate::selection::TextSelection)]>,
+    pub selection: std::rc::Rc<[(Id, crate::render::selection::TextSelection)]>,
     /// The text input an input method is composing into, and the preedit string.
-    pub preedit: Option<(Id, crate::ime::Preedit)>,
+    pub preedit: Option<(Id, crate::input::ime::Preedit)>,
     pub hovered_path: Vec<Id>,
     /// Declaration paths of the components containing the hovered node, innermost first.
     pub hovered_scopes: Vec<Id>,
@@ -203,14 +204,52 @@ pub struct Routing {
 /// What a build compares before keeping a retained component.
 #[derive(Clone)]
 pub(crate) struct Reuse {
+    pub parent: Id,
+    pub popup: Option<crate::view::PopupAnchor>,
+    pub lazy: Option<crate::view::LazyBoundary>,
+    pub region: crate::tree::output::RegionId,
+    pub elements: Vec<ReusedElement>,
+    pub spans: Vec<std::rc::Rc<crate::tree::element::Span>>,
     pub props: Option<u64>,
     pub deps: Vec<Dep>,
     /// The retained component instance that can answer its own view.
-    pub instance: Option<crate::template::NodeInstance>,
+    pub instance: Option<crate::tree::template::NodeInstance>,
     pub env: Option<std::sync::Arc<crate::env::Env>>,
+    pub provided: Option<std::rc::Rc<crate::view::ProvidedEnvironment>>,
+    pub output: Option<NodeId>,
+    pub overlay: crate::view::ViewOverlay,
+}
+
+#[derive(Clone)]
+pub(crate) struct ReusedElement {
+    pub output: NodeId,
+    pub template: crate::tree::template::TemplateId,
+    pub key: Option<Id>,
+    pub owner: Id,
+    pub placement: Id,
+}
+
+pub(crate) struct BuildCheckpoint {
+    pending_build_scopes: crate::foundation::collections::FastSet<Id>,
+    observing_signals: bool,
+    scroll: usize,
+    bring: usize,
+    edit: usize,
+    focus: usize,
+    menu: usize,
+    menu_update: Option<MenuUpdate>,
+    shell_menu: Option<ShellMenuRequest>,
+    paste: bool,
+    host: usize,
+    images: usize,
+    canvases: usize,
+    resource_scopes: crate::foundation::collections::FastSet<Id>,
+    tasks: Option<crate::tasks::TaskCheckpoint>,
+    events: usize,
 }
 
 pub struct Cx<'a> {
+    component_executions: Rc<Cell<usize>>,
     /// Frame serial; every node in this build sees the same value.
     frame: u64,
     width: u32,
@@ -222,7 +261,7 @@ pub struct Cx<'a> {
     scale: f32,
     pointer: Option<Point>,
     /// Held modifiers at build time; a shortcut editor shows them, an Alt-drag reads them.
-    modifiers: crate::event::Modifiers,
+    modifiers: crate::input::event::Modifiers,
     /// The clicked node's ancestor chain, root first; empty when nothing was clicked.
     clicked_path: Vec<Id>,
     /// The burst length of this frame's click: one for a single, two for a double.
@@ -253,16 +292,16 @@ pub struct Cx<'a> {
     focused: Option<Id>,
     focus_visible: bool,
     dismissed: Option<Id>,
-    shortcut: Option<(Id, crate::shortcut::ShortcutId)>,
+    shortcut: Option<(Id, crate::input::shortcut::ShortcutId)>,
     input: Option<(Id, String)>,
-    shortcut_selection: Option<(Id, crate::selection::TextSelection)>,
+    shortcut_selection: Option<(Id, crate::render::selection::TextSelection)>,
     caret: Option<(Id, usize)>,
     caret_in_text: Option<(Id, f32)>,
-    selection: Rc<[(Id, crate::selection::TextSelection)]>,
+    selection: Rc<[(Id, crate::render::selection::TextSelection)]>,
     /// The selection a live composition began with; reveal is cut from it, not the
     /// live one, so the bytes under the composition do not change look.
-    reveal: Option<(Id, crate::selection::TextSelection)>,
-    preedit: Option<(Id, crate::ime::Preedit)>,
+    reveal: Option<(Id, crate::render::selection::TextSelection)>,
+    preedit: Option<(Id, crate::input::ime::Preedit)>,
     /// Scroll geometry per `SCROLL_OWNED` container, both axes.
     scrolls: Vec<ScrollGeom>,
     /// Offsets the app asked to write this frame, shared across reborrows.
@@ -271,6 +310,8 @@ pub struct Cx<'a> {
     bring_req: Rc<RefCell<Vec<Id>>>,
     /// Edits the build asked an engine-owned input to make, shared across reborrows.
     edit_req: Rc<RefCell<Vec<InputEdit>>>,
+    editors: Rc<[(Id, crate::input::edit::EditStamp)]>,
+    edit_results: Rc<[crate::input::edit::InputEditResult]>,
     /// Focus the build asked for, applied once the declaration names the node.
     focus_req: Rc<RefCell<Vec<Id>>>,
     /// Menus the build asked the engine to show, applied after this declaration is laid out.
@@ -281,25 +322,18 @@ pub struct Cx<'a> {
     shell_menu_req: Rc<RefCell<Option<ShellMenuRequest>>>,
     /// Whether the build asked the clipboard for a paste; the answer arrives as an event.
     paste_req: Rc<Cell<bool>>,
-    /// Payloads the build asked to put on the clipboard; the engine hands them to the
-    /// platform.
-    copy_req: Rc<RefCell<Vec<crate::clipboard::ClipboardContent>>>,
-    /// A build asked for its surface to close; the host owns the surface, not the app.
-    close_req: Rc<Cell<bool>>,
-    /// Pointer steps the build asked for, in logical points; only the platform can move
-    /// the real pointer, so these are requests like a copy.
-    nudge_req: Rc<RefCell<Vec<(f32, f32)>>>,
+    host_requests: Rc<RefCell<Vec<HostRequest>>>,
     /// Pictures the build produced, keyed by their stable texture id.
     ///
     /// A content that rasterizes at the drawn size mints a new one when the pin zooms, and
     /// only a build knows the zoom; the engine drains these after the view returns.
-    image_req: Rc<RefCell<Vec<(Id, crate::draw::ImageEntry)>>>,
+    image_req: Rc<RefCell<Vec<(Id, crate::render::draw::ImageEntry)>>>,
     /// Canvases the build wants painted: content at its own resolution, kept on the GPU
     /// between frames. Drained with the pictures, after the view returns.
-    canvas_req: Rc<RefCell<Vec<(Id, crate::draw::Canvas)>>>,
-    resource_scopes: Rc<RefCell<crate::collections::FastSet<Id>>>,
-    retained_images: Rc<RefCell<Option<Vec<crate::draw::ImageEntry>>>>,
-    retained_canvases: Rc<RefCell<Option<Vec<crate::draw::Canvas>>>>,
+    canvas_req: Rc<RefCell<Vec<(Id, crate::render::draw::Canvas)>>>,
+    resource_scopes: Rc<RefCell<crate::foundation::collections::FastSet<Id>>>,
+    retained_images: Rc<RefCell<Option<Vec<crate::render::draw::ImageEntry>>>>,
+    retained_canvases: Rc<RefCell<Option<Vec<crate::render::draw::Canvas>>>>,
     hovered_path: Vec<Id>,
     /// Declaration paths of the components containing the hovered node, innermost first.
     ///
@@ -333,16 +367,23 @@ pub struct Cx<'a> {
     cache: Option<&'a mut DeclCache>,
     /// The signal store this build keeps component state in, when the host attached one.
     signals: Option<SharedSignals>,
+    signal_tree: Option<crate::reactive::signal::ReactiveTreeId>,
+    signal_observation: Option<crate::reactive::signal::SignalObservation>,
     /// Retained components a build may keep instead of declaring, keyed by declaration
     /// path; installed by the reconciler for the duration of one build.
     reuse: Option<FastMap<Id, Reuse>>,
 
-    /// Declaration paths whose signal subscribers were marked dirty since the last build.
-    dirty_scopes: crate::collections::FastSet<Id>,
+    /// Declaration paths whose component recipes are waiting to rebuild.
+    pending_build_scopes: crate::foundation::collections::FastSet<Id>,
     /// The declaration path of the component being built; signal keys derive from it.
     scope: Id,
+    task_mounts: Option<Rc<crate::tasks::MountedTasks>>,
+    event_runtime: Option<Rc<crate::view::EventRuntime>>,
+    task_override: Option<crate::TaskScope>,
+    component_inputs: crate::view::ComponentInputs,
+    identity_parent: Option<Id>,
     /// Entries on the validation stack; a key met twice means the graph has a loop.
-    visiting: crate::collections::FastSet<Id>,
+    visiting: crate::foundation::collections::FastSet<Id>,
     /// The engine's text measurer, when the host has one: a build may size a label
     /// before layout runs, which is how an outline cuts its notch.
     measure: Option<Rc<RefCell<dyn crate::TextMeasure>>>,
@@ -376,6 +417,7 @@ impl<'a> Cx<'a> {
         pointer: Option<Point>,
     ) -> Self {
         Self {
+            component_executions: Rc::new(Cell::new(0)),
             frame,
             width,
             height,
@@ -383,7 +425,7 @@ impl<'a> Cx<'a> {
             dt,
             scale,
             pointer,
-            modifiers: crate::event::Modifiers::default(),
+            modifiers: crate::input::event::Modifiers::default(),
             hovered: None,
             pressed: None,
             clicked_path: Vec::new(),
@@ -409,17 +451,19 @@ impl<'a> Cx<'a> {
             scroll_req: Rc::new(RefCell::new(Vec::new())),
             bring_req: Rc::new(RefCell::new(Vec::new())),
             edit_req: Rc::new(RefCell::new(Vec::new())),
+            editors: Rc::from([]),
+            edit_results: Rc::from([]),
             focus_req: Rc::new(RefCell::new(Vec::new())),
             menu_req: Rc::new(RefCell::new(Vec::new())),
             menu_update_req: Rc::new(RefCell::new(None)),
             shell_menu_req: Rc::new(RefCell::new(None)),
             paste_req: Rc::new(Cell::new(false)),
-            copy_req: Rc::new(RefCell::new(Vec::new())),
-            close_req: Rc::new(Cell::new(false)),
-            nudge_req: Rc::new(RefCell::new(Vec::new())),
+            host_requests: Rc::new(RefCell::new(Vec::new())),
             image_req: Rc::new(RefCell::new(Vec::new())),
             canvas_req: Rc::new(RefCell::new(Vec::new())),
-            resource_scopes: Rc::new(RefCell::new(crate::collections::FastSet::default())),
+            resource_scopes: Rc::new(RefCell::new(
+                crate::foundation::collections::FastSet::default(),
+            )),
             retained_images: Rc::new(RefCell::new(None)),
             retained_canvases: Rc::new(RefCell::new(None)),
             hovered_path: Vec::new(),
@@ -439,10 +483,17 @@ impl<'a> Cx<'a> {
             rec: Rc::new(RefCell::new(Recorder::default())),
             cache: None,
             signals: None,
+            signal_tree: None,
+            signal_observation: None,
             reuse: None,
-            dirty_scopes: crate::collections::FastSet::default(),
-            scope: crate::template::ROOT_SCOPE,
-            visiting: crate::collections::FastSet::default(),
+            pending_build_scopes: crate::foundation::collections::FastSet::default(),
+            scope: crate::tree::template::ROOT_SCOPE,
+            task_mounts: None,
+            event_runtime: None,
+            task_override: None,
+            component_inputs: crate::view::ComponentInputs::default(),
+            identity_parent: None,
+            visiting: crate::foundation::collections::FastSet::default(),
             measure: None,
             math: None,
             math_edit: None,
@@ -466,7 +517,7 @@ impl<'a> Cx<'a> {
         &self,
         block: &crate::text::TextBlock,
         max_width: f32,
-    ) -> Option<crate::geom::Size> {
+    ) -> Option<crate::foundation::geom::Size> {
         let measure = self.measure.as_ref()?;
         // A held borrow means paint is mid-flight; measuring is an optimisation, not a need.
         let mut measure = measure.try_borrow_mut().ok()?;
@@ -523,14 +574,14 @@ impl<'a> Cx<'a> {
         source: &str,
         size: f32,
         display: bool,
-        style: Option<crate::math::MathErrorStyle>,
-    ) -> Result<crate::math::Formula, crate::math::MathError> {
+        style: Option<crate::text::formula::MathErrorStyle>,
+    ) -> Result<crate::text::formula::Formula, crate::text::formula::MathError> {
         let Some(math) = self.math.as_ref() else {
-            return Err(crate::math::MathError::NoFace);
+            return Err(crate::text::formula::MathError::NoFace);
         };
         // A held borrow means paint is mid-flight; the control falls back to its source text.
         let Ok(mut math) = math.try_borrow_mut() else {
-            return Err(crate::math::MathError::NoFace);
+            return Err(crate::text::formula::MathError::NoFace);
         };
         math.layout(family, source, size, display, style)
     }
@@ -545,27 +596,64 @@ impl<'a> Cx<'a> {
     /// Without one, `use_signal` panics: a component that asks for instance state must be
     /// built by a host that has a store to keep it in.
     pub fn attach_signals(&mut self, store: SharedSignals) {
-        store.borrow_mut().set_observer(Rc::clone(&self.rec));
+        if self
+            .signals
+            .as_ref()
+            .is_some_and(|current| Rc::ptr_eq(current, &store))
+        {
+            return;
+        }
+        self.signal_observation = None;
+        if self.signal_tree.is_some() {
+            self.rec = Rc::new(RefCell::new(Recorder::default()));
+        }
+        self.signal_tree = None;
         self.signals = Some(store);
     }
 
-    /// Whether a signal write has queued this component scope for rebuild.
-    pub fn scope_is_dirty(&self, path: Id) -> bool {
-        self.dirty_scopes.contains(&path)
+    pub(crate) fn bind_signal_tree(&mut self, tree: crate::reactive::signal::ReactiveTreeId) {
+        if self.signal_tree != Some(tree) {
+            self.signal_observation = None;
+            if self.signal_tree.is_some() {
+                self.rec = Rc::new(RefCell::new(Recorder::default()));
+            }
+            self.signal_tree = Some(tree);
+        }
+        self.begin_signals_build();
     }
 
-    /// Close signal attribution for this build; writes between builds then have no subscriber.
+    /// Whether a signal write has queued this component scope for rebuild.
+    #[deprecated(note = "use has_pending_build_scope")]
+    pub fn scope_is_dirty(&self, path: Id) -> bool {
+        self.has_pending_build_scope(path)
+    }
+
+    pub fn has_pending_build_scope(&self, path: Id) -> bool {
+        self.pending_build_scopes.contains(&path)
+    }
+
+    /// Close active observation without removing the retained tree's subscribers.
     pub(crate) fn finish_signals_build(&mut self) {
-        if let Some(store) = self.signals.as_ref() {
-            store.borrow_mut().end_observer(&self.rec);
-        }
+        self.signal_observation = None;
+    }
+
+    pub(crate) fn take_signal_observation(
+        &mut self,
+    ) -> Option<crate::reactive::signal::SignalObservation> {
+        self.signal_observation.take()
     }
 
     /// Attribute this build's signal reads to its recorder, even when the same
     /// context built an earlier frame.
     pub(crate) fn begin_signals_build(&mut self) {
-        if let Some(store) = self.signals.as_ref() {
-            store.borrow_mut().set_observer(Rc::clone(&self.rec));
+        if self.signal_observation.is_none()
+            && let (Some(store), Some(tree)) = (&self.signals, self.signal_tree)
+        {
+            self.signal_observation = Some(crate::reactive::signal::SignalObservation::new(
+                store.clone(),
+                tree,
+                &self.rec,
+            ));
         }
     }
 
@@ -603,6 +691,22 @@ impl<'a> Cx<'a> {
         result
     }
 
+    pub(crate) fn set_env(&mut self, env: Option<std::sync::Arc<crate::env::Env>>) {
+        self.env = env;
+    }
+
+    pub(crate) fn set_scope(&mut self, scope: Id) {
+        self.scope = scope;
+    }
+
+    pub(crate) fn set_identity_parent(&mut self, parent: Option<Id>) {
+        self.identity_parent = parent;
+    }
+
+    pub(crate) fn restore_env(&mut self, env: Option<std::sync::Arc<crate::env::Env>>) {
+        self.env = env;
+    }
+
     /// The host's translation source, when one is installed.
     pub fn translations(&self) -> Option<&dyn crate::TranslationSource> {
         self.env
@@ -623,7 +727,7 @@ impl<'a> Cx<'a> {
     /// when it is written, while a scope that only resolved roles does not.
     pub fn preference<T: Clone + 'static>(&self) -> Option<T> {
         let env = self.env.as_deref()?;
-        if let Some(signal) = env.property::<crate::signal::Signal<T>>() {
+        if let Some(signal) = env.property::<crate::reactive::signal::Signal<T>>() {
             return Some(signal.get());
         }
         env.property::<T>().cloned()
@@ -644,14 +748,27 @@ impl<'a> Cx<'a> {
         self.preference()
     }
 
-    /// Open a component's dependency scope; `Template::build_at` brackets `declare` with it.
+    pub(crate) fn record_component_execution(&mut self) {
+        self.component_executions
+            .set(self.component_executions.get() + 1);
+    }
+
+    #[doc(hidden)]
+    pub fn component_executions(&self) -> usize {
+        self.component_executions.get()
+    }
+
+    /// Open a component's dependency scope during view construction.
     pub(crate) fn begin_component(&mut self) {
         self.resource_scopes.borrow_mut().insert(self.scope);
         self.rec.borrow_mut().begin_component_at(self.scope);
     }
 
     /// Close the innermost component scope and return what it and its subtree read.
-    pub(crate) fn end_component(&mut self, omit_signals: bool) -> crate::memo::ScopeReads {
+    pub(crate) fn end_component(
+        &mut self,
+        omit_signals: bool,
+    ) -> crate::reactive::memo::ScopeReads {
         self.rec.borrow_mut().end_component(omit_signals)
     }
 
@@ -664,6 +781,11 @@ impl<'a> Cx<'a> {
             .into_iter()
             .map(|(id, version)| Dep::Signal(id, version))
             .collect()
+    }
+
+    #[doc(hidden)]
+    pub fn has_root_external_dependencies(&self) -> bool {
+        self.rec.borrow().has_root_external_dependencies()
     }
 
     /// The other facts the root function read before any component scope opened.
@@ -687,8 +809,11 @@ impl<'a> Cx<'a> {
     }
 
     /// Install the dirty declaration paths for this build.
-    pub(crate) fn install_dirty_scopes(&mut self, dirty: crate::collections::FastSet<Id>) {
-        self.dirty_scopes = dirty;
+    pub(crate) fn install_pending_build_scopes(
+        &mut self,
+        pending: crate::foundation::collections::FastSet<Id>,
+    ) {
+        self.pending_build_scopes = pending;
     }
 
     /// Access the build's signal store, for the reconciler's dirty queue.
@@ -696,23 +821,121 @@ impl<'a> Cx<'a> {
         self.signals.as_ref()
     }
 
-    /// Mark a cell whose writes only re-resolve styles below the provider that installs it.
-    pub(crate) fn register_style_source<T: 'static>(&self, signal: &Signal<T>) {
-        if let Some(store) = self.signals.as_ref() {
-            store.borrow_mut().register_style_source(signal.id());
-        }
-    }
-
     /// The retained component instance at `path`, for a template that can answer its own view.
-    pub(crate) fn reuse_instance(&self, path: Id) -> Option<crate::template::NodeInstance> {
+    pub(crate) fn reuse_instance(&self, path: Id) -> Option<crate::tree::template::NodeInstance> {
         self.reuse
             .as_ref()?
             .get(&path)
             .and_then(|facts| facts.instance.clone())
     }
 
+    pub(crate) fn reuse_facts(&self, path: Id) -> Option<Reuse> {
+        self.reuse.as_ref()?.get(&path).cloned()
+    }
+
+    pub(crate) fn rebuild_shared_output(&mut self, path: Id) {
+        let Some(output) = self.reuse_facts(path).and_then(|facts| facts.output) else {
+            return;
+        };
+        if let Some(reuse) = &self.reuse {
+            self.pending_build_scopes.extend(
+                reuse
+                    .iter()
+                    .filter(|(_, facts)| facts.output == Some(output))
+                    .map(|(path, _)| *path),
+            );
+        }
+    }
+
     pub(crate) fn clear_reuse(&mut self) {
         self.reuse = None;
+    }
+
+    pub(crate) fn renew_subtree_tasks(&mut self, ancestor: Id) {
+        let (Some(reuse), Some(mounts)) = (&self.reuse, &self.task_mounts) else {
+            return;
+        };
+        for path in reuse.keys().copied() {
+            let mut current = path;
+            loop {
+                if current == ancestor {
+                    mounts.renew(path);
+                    self.pending_build_scopes.insert(path);
+                    break;
+                }
+                let Some(scope) = reuse.get(&current) else {
+                    break;
+                };
+                current = scope.parent;
+            }
+        }
+    }
+
+    pub(crate) fn checkpoint_build(&self) -> BuildCheckpoint {
+        BuildCheckpoint {
+            pending_build_scopes: self.pending_build_scopes.clone(),
+            observing_signals: self.signal_observation.is_some(),
+            scroll: self.scroll_req.borrow().len(),
+            bring: self.bring_req.borrow().len(),
+            edit: self.edit_req.borrow().len(),
+            focus: self.focus_req.borrow().len(),
+            menu: self.menu_req.borrow().len(),
+            menu_update: self.menu_update_req.borrow().clone(),
+            shell_menu: self.shell_menu_req.borrow().clone(),
+            paste: self.paste_req.get(),
+            host: self.host_requests.borrow().len(),
+            images: self.image_req.borrow().len(),
+            canvases: self.canvas_req.borrow().len(),
+            resource_scopes: self.resource_scopes.borrow().clone(),
+            tasks: self.task_mounts.as_ref().map(|mounts| mounts.checkpoint()),
+            events: self
+                .event_runtime
+                .as_ref()
+                .map_or(0, |events| events.checkpoint()),
+        }
+    }
+
+    pub(crate) fn rollback_build(&mut self, checkpoint: BuildCheckpoint) {
+        if let Some(events) = &self.event_runtime {
+            events.rollback(checkpoint.events);
+        }
+        self.scroll_req.borrow_mut().truncate(checkpoint.scroll);
+        self.bring_req.borrow_mut().truncate(checkpoint.bring);
+        self.edit_req.borrow_mut().truncate(checkpoint.edit);
+        self.focus_req.borrow_mut().truncate(checkpoint.focus);
+        self.menu_req.borrow_mut().truncate(checkpoint.menu);
+        *self.menu_update_req.borrow_mut() = checkpoint.menu_update;
+        *self.shell_menu_req.borrow_mut() = checkpoint.shell_menu;
+        self.paste_req.set(checkpoint.paste);
+        self.host_requests.borrow_mut().truncate(checkpoint.host);
+        self.image_req.borrow_mut().truncate(checkpoint.images);
+        self.canvas_req.borrow_mut().truncate(checkpoint.canvases);
+        *self.resource_scopes.borrow_mut() = checkpoint.resource_scopes;
+        if let (Some(mounts), Some(tasks)) = (&self.task_mounts, checkpoint.tasks) {
+            mounts.rollback(tasks);
+        }
+        self.clear_reuse();
+        self.pending_build_scopes.clear();
+        self.finish_signals_build();
+    }
+
+    pub(crate) fn rollback_build_region(&mut self, mut checkpoint: BuildCheckpoint) {
+        let pending = std::mem::take(&mut checkpoint.pending_build_scopes);
+        let observing_signals = checkpoint.observing_signals;
+        self.rollback_build(checkpoint);
+        self.pending_build_scopes = pending;
+        if observing_signals {
+            self.begin_signals_build();
+        }
+    }
+
+    pub(crate) fn commit_build(&self, _checkpoint: BuildCheckpoint) {
+        if let Some(events) = &self.event_runtime {
+            events.commit();
+        }
+        if let Some(mounts) = &self.task_mounts {
+            mounts.commit();
+        }
     }
 
     /// Whether the component at `path` may keep its retained subtree.
@@ -739,7 +962,7 @@ impl<'a> Cx<'a> {
             _ => false,
         };
         if !same_env
-            || self.scope_is_dirty(path)
+            || self.has_pending_build_scope(path)
             || facts.props != props
             || !self.deps_hold(&facts.deps)
         {
@@ -748,7 +971,7 @@ impl<'a> Cx<'a> {
         let omit_signals = facts
             .instance
             .as_ref()
-            .is_some_and(crate::template::NodeInstance::can_rebuild);
+            .is_some_and(crate::tree::template::NodeInstance::can_rebuild);
         self.rec.borrow_mut().absorb(&facts.deps, omit_signals);
         true
     }
@@ -763,6 +986,37 @@ impl<'a> Cx<'a> {
         self.scope
     }
 
+    /// Tasks owned by this logical mount, retained across rebuilds and cancelled
+    /// on removal. Start persistent work in on_mount rather than every view.
+    pub fn tasks(&self) -> crate::TaskScope {
+        self.task_override.clone().unwrap_or_else(|| {
+            self.task_mounts
+                .as_ref()
+                .map_or_else(crate::TaskScope::default, |mounts| mounts.scope(self.scope))
+        })
+    }
+
+    pub(crate) fn attach_events(&mut self, events: Rc<crate::view::EventRuntime>) {
+        self.event_runtime = Some(events);
+    }
+
+    pub(crate) fn prepare_events(&self, path: Id) -> Option<crate::view::EventBindings> {
+        self.event_runtime
+            .as_ref()
+            .map(|events| events.prepare(path))
+    }
+
+    pub(crate) fn stage_events(&self, bindings: crate::view::EventBindings) {
+        match &self.event_runtime {
+            Some(events) => events.stage(bindings),
+            None => log::error!("event candidate has no attached runtime"),
+        }
+    }
+
+    pub(crate) fn attach_task_mounts(&mut self, mounts: Rc<crate::tasks::MountedTasks>) {
+        self.task_mounts = Some(mounts);
+    }
+
     /// A local state cell keyed by the current declaration scope and `key`.
     ///
     /// The returned handle is typed and compares by identity. Repeating the key
@@ -772,11 +1026,11 @@ impl<'a> Cx<'a> {
         &mut self,
         key: impl Hash + 'static,
         init: impl FnOnce() -> T,
-    ) -> crate::signal::State<T> {
+    ) -> crate::reactive::signal::State<T> {
         let Some(store) = self.signals.clone() else {
             panic!("state needs a signal store: call Cx::attach_signals before building");
         };
-        crate::signal::State::new(&store, self.scope, key, init)
+        crate::reactive::signal::State::new(&store, self.signal_scope(), key, init)
     }
 
     /// A memo cell keyed by the current declaration scope and `key`.
@@ -787,20 +1041,26 @@ impl<'a> Cx<'a> {
         &mut self,
         key: impl Hash + 'static,
         compute: impl Fn() -> T + 'static,
-    ) -> crate::signal::Memo<T> {
+    ) -> crate::reactive::signal::Memo<T> {
         let Some(store) = self.signals.clone() else {
             panic!("memo needs a signal store: call Cx::attach_signals before building");
         };
-        crate::signal::Memo::new(&store, self.scope, key, compute)
+        crate::reactive::signal::Memo::new(&store, self.signal_scope(), key, compute)
     }
 
-    /// Mark the current declaration scope stale so the next frame rebuilds it.
-    pub fn invalidate(&mut self) {
-        self.signals
-            .as_ref()
-            .expect("invalidate needs a signal store")
-            .borrow_mut()
-            .invalidate();
+    /// Request a full build of the current retained tree.
+    pub fn invalidate_build(&mut self) {
+        if let Some(cache) = self.cache.as_deref_mut() {
+            cache.clear();
+        }
+        if let (Some(store), Some(tree)) = (&self.signals, self.signal_tree) {
+            store.borrow_mut().invalidate_build(tree);
+        }
+    }
+
+    fn signal_scope(&self) -> Id {
+        self.signal_tree
+            .map_or(self.scope, |tree| tree.scope(self.scope))
     }
 
     /// Build `f` as the component at `path`, restoring the outer scope afterwards.
@@ -811,6 +1071,76 @@ impl<'a> Cx<'a> {
         result
     }
 
+    pub(crate) fn with_retired_scope(&mut self, path: Id, unmount: impl FnOnce(&mut Self)) {
+        let _observation = self.observe_signals();
+        let _pause = self.pause_recording();
+        let images = self.image_req.borrow().len();
+        let canvases = self.canvas_req.borrow().len();
+        let tasks = self.task_override.replace(crate::TaskScope::closed());
+        self.with_scope(path, unmount);
+        self.task_override = tasks;
+        self.image_req.borrow_mut().truncate(images);
+        self.canvas_req.borrow_mut().truncate(canvases);
+    }
+
+    pub(crate) fn with_mounted_scope(&mut self, path: Id, mount: impl FnOnce(&mut Self)) {
+        let _pause = self.pause_recording();
+        self.with_scope(path, mount);
+    }
+
+    pub(crate) fn pause_recording(&self) -> crate::reactive::memo::RecordingPause {
+        crate::reactive::memo::RecordingPause::new(self.rec.clone())
+    }
+
+    pub(crate) fn observe_signals(&self) -> Option<crate::reactive::signal::SignalObservation> {
+        Some(crate::reactive::signal::SignalObservation::new(
+            self.signals.as_ref()?.clone(),
+            self.signal_tree?,
+            &self.rec,
+        ))
+    }
+
+    pub fn children(&self) -> crate::view::Children {
+        self.component_inputs.children.clone()
+    }
+
+    pub(crate) fn component_inputs(&self) -> crate::view::ComponentInputs {
+        self.component_inputs.clone()
+    }
+
+    pub(crate) fn identity_parent(&self) -> Id {
+        self.identity_parent.unwrap_or(self.scope)
+    }
+
+    pub(crate) fn with_identity_parent<R>(
+        &mut self,
+        parent: Option<Id>,
+        build: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let previous = std::mem::replace(&mut self.identity_parent, parent);
+        let result = build(self);
+        self.identity_parent = previous;
+        result
+    }
+
+    pub fn slot(
+        &self,
+        name: impl Into<crate::tree::slot::SlotName>,
+    ) -> Option<crate::view::Children> {
+        self.component_inputs.slot(name.into())
+    }
+
+    pub(crate) fn with_component_inputs<R>(
+        &mut self,
+        inputs: crate::view::ComponentInputs,
+        build: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let previous = std::mem::replace(&mut self.component_inputs, inputs);
+        let output = build(self);
+        self.component_inputs = previous;
+        output
+    }
+
     /// The cell for `part` in the component being built.
     ///
     /// The key is the component's declaration path plus `part`, so state survives a
@@ -819,15 +1149,8 @@ impl<'a> Cx<'a> {
         let Some(store) = self.signals.clone() else {
             panic!("use_signal needs a signal store: call Cx::attach_signals before building");
         };
-        let id = self.scope.with(("signal", part));
+        let id = self.signal_scope().with(("signal", part));
         Signal::new(&store, id, init)
-    }
-
-    /// Throw away every cached declaration; an app that mutated state must call this.
-    pub fn invalidate_decls(&mut self) {
-        if let Some(cache) = self.cache.as_deref_mut() {
-            cache.clear();
-        }
     }
 
     /// Stop recording while an engine pass reads routing after the declarations are built.
@@ -846,6 +1169,11 @@ impl<'a> Cx<'a> {
         if let Ok(mut rec) = self.rec.try_borrow_mut() {
             rec.push(dep);
         }
+    }
+
+    /// Attribute an external value read to the current declaration scope.
+    pub fn track_dependency(&self, stamp: &crate::reactive::memo::DependencyStamp) {
+        self.record(Dep::External(stamp.clone()));
     }
 
     /// A handle on the recorder, for a narrower context that must record on its own.
@@ -876,8 +1204,8 @@ impl<'a> Cx<'a> {
         let Some(store) = self.signals.as_ref() else {
             return;
         };
-        let language = crate::signal::translation_signal_id();
-        let signal = crate::signal::Signal::<()>::from_cell(store, language);
+        let language = crate::reactive::signal::translation_signal_id();
+        let signal = crate::reactive::signal::Signal::<()>::from_cell(store, language);
         let version = signal.version();
         // A translated scope depends on the language cell exactly as it would on any
         // signal it read, so the write reaches the scopes that translated and no others.
@@ -1041,6 +1369,7 @@ impl<'a> Cx<'a> {
 
     fn dep_holds(&mut self, dep: &Dep, now: f64) -> bool {
         match dep {
+            Dep::External(stamp) => !stamp.has_changed(),
             Dep::Signal(id, version) => self.signals.as_ref().is_some_and(|store| {
                 store
                     .try_borrow()
@@ -1056,6 +1385,7 @@ impl<'a> Cx<'a> {
             Dep::CaretInText(v) => self.caret_in_text == *v,
             Dep::Selection(v) => self.selection == *v,
             Dep::Preedit(v) => self.preedit == *v,
+            Dep::InputEditResults(results) => self.edit_results == *results,
             Dep::Scroll {
                 id,
                 extent_w,
@@ -1110,7 +1440,7 @@ impl<'a> Cx<'a> {
             | Dep::AnimStops { .. }
             | Dep::Value { .. }
             | Dep::Status { .. }
-            | Dep::Age { .. } => crate::memo::anim_still_matches(self.anim, dep, now),
+            | Dep::Age { .. } => crate::reactive::memo::anim_still_matches(self.anim, dep, now),
             Dep::Now(bits) => self.now.to_bits() == *bits,
             Dep::Size(w, h) => (self.width, self.height) == (*w, *h),
             Dep::Scale(bits) => self.scale.to_bits() == *bits,
@@ -1211,7 +1541,7 @@ impl<'a> Cx<'a> {
     /// The chord that fired this frame, and the node that declared it.
     ///
     /// A burst may fire several; the engine answers them one per frame, in order.
-    pub fn shortcut(&self) -> Option<(Id, crate::shortcut::ShortcutId)> {
+    pub fn shortcut(&self) -> Option<(Id, crate::input::shortcut::ShortcutId)> {
         self.record(Dep::Shortcut(self.shortcut));
         self.shortcut
     }
@@ -1233,7 +1563,7 @@ impl<'a> Cx<'a> {
     /// The frame answers a burst of keys, so the live selection may already belong to a later
     /// one: an edit computed from it would replace text the user selected after the chord.
     /// Only valid on a shortcut frame, like [`Cx::input_value`].
-    pub fn shortcut_selection(&self, id: Id) -> Option<crate::selection::TextSelection> {
+    pub fn shortcut_selection(&self, id: Id) -> Option<crate::render::selection::TextSelection> {
         self.shortcut_selection
             .filter(|(owner, _)| *owner == id)
             .map(|(_, selection)| selection)
@@ -1361,7 +1691,7 @@ impl<'a> Cx<'a> {
 
     /// The selection inside the text node `id`, when the node is one of the blocks a
     /// selection covers.
-    pub fn selection_for(&self, id: Id) -> Option<crate::selection::TextSelection> {
+    pub fn selection_for(&self, id: Id) -> Option<crate::render::selection::TextSelection> {
         self.record(Dep::Selection(std::rc::Rc::clone(&self.selection)));
         self.selection
             .iter()
@@ -1385,12 +1715,12 @@ impl<'a> Cx<'a> {
     }
 
     /// The engine hands the selection a composition began with, once a preedit lives.
-    pub fn set_reveal(&mut self, reveal: Option<(Id, crate::selection::TextSelection)>) {
+    pub fn set_reveal(&mut self, reveal: Option<(Id, crate::render::selection::TextSelection)>) {
         self.reveal = reveal;
     }
 
     /// The preedit string an input method is composing into `id`, if any.
-    pub fn preedit_for(&self, id: Id) -> Option<crate::ime::Preedit> {
+    pub fn preedit_for(&self, id: Id) -> Option<crate::input::ime::Preedit> {
         self.record(Dep::Preedit(self.preedit.clone()));
         self.preedit
             .as_ref()
@@ -1410,14 +1740,16 @@ impl<'a> Cx<'a> {
         let mut got = self.scrolls.iter().find(|g| g.id == id).copied();
         if let Some(geom) = got.as_mut() {
             // Only a jump: an animated scroll still paints this frame where it started.
-            for request in self
-                .scroll_req
-                .borrow()
-                .iter()
-                .filter(|request| request.id == id && !request.animate)
-            {
-                geom.offset_x = request.x;
-                geom.offset_y = request.y;
+            for request in self.scroll_req.borrow().iter().filter(|request| {
+                request.id == id
+                    && request.options.behavior == crate::input::scroll::ScrollBehavior::Instant
+            }) {
+                let offset = request.options.position(ScrollOffset {
+                    x: geom.offset_x,
+                    y: geom.offset_y,
+                });
+                geom.offset_x = offset.x;
+                geom.offset_y = offset.y;
             }
         }
         self.record(Dep::Scroll {
@@ -1442,20 +1774,24 @@ impl<'a> Cx<'a> {
     pub fn set_scroll(&self, id: Id, x: f32, y: f32) {
         self.scroll_req.borrow_mut().push(ScrollRequest {
             id,
-            x,
-            y,
-            animate: false,
+            options: crate::input::scroll::ScrollToOptions {
+                x: Some(x),
+                y: Some(y),
+                behavior: crate::input::scroll::ScrollBehavior::Instant,
+            },
         });
     }
 
-    /// Ask an engine-owned scroller to travel to this offset under its spring, so a
-    /// programmatic move eases the way a hand would instead of jumping.
+    /// Ask an engine-owned scroller to travel to this offset under its own short ease-out,
+    /// so a programmatic move eases the way a hand would instead of jumping.
     pub fn scroll_to(&self, id: Id, x: f32, y: f32) {
         self.scroll_req.borrow_mut().push(ScrollRequest {
             id,
-            x,
-            y,
-            animate: true,
+            options: crate::input::scroll::ScrollToOptions {
+                x: Some(x),
+                y: Some(y),
+                behavior: crate::input::scroll::ScrollBehavior::Smooth,
+            },
         });
     }
 
@@ -1488,6 +1824,11 @@ impl<'a> Cx<'a> {
         caret: usize,
     ) {
         self.edit_req.borrow_mut().push(InputEdit {
+            expected: self
+                .editors
+                .iter()
+                .find(|(id, _)| *id == owner)
+                .map(|(_, stamp)| stamp.clone()),
             owner,
             range,
             text: text.into(),
@@ -1503,6 +1844,11 @@ impl<'a> Cx<'a> {
     pub fn edit_input_detached(&self, owner: Id, range: Range<usize>, text: impl Into<String>) {
         let caret = range.start;
         self.edit_req.borrow_mut().push(InputEdit {
+            expected: self
+                .editors
+                .iter()
+                .find(|(id, _)| *id == owner)
+                .map(|(_, stamp)| stamp.clone()),
             owner,
             range,
             text: text.into(),
@@ -1523,6 +1869,11 @@ impl<'a> Cx<'a> {
         selection: (usize, usize),
     ) {
         self.edit_req.borrow_mut().push(InputEdit {
+            expected: self
+                .editors
+                .iter()
+                .find(|(id, _)| *id == owner)
+                .map(|(_, stamp)| stamp.clone()),
             owner,
             range,
             text: text.into(),
@@ -1535,6 +1886,22 @@ impl<'a> Cx<'a> {
     /// Take the edits the build asked for; the engine calls this once the view returns.
     pub fn take_input_edits(&self) -> Vec<InputEdit> {
         std::mem::take(&mut self.edit_req.borrow_mut())
+    }
+
+    #[doc(hidden)]
+    pub fn set_editors(
+        &mut self,
+        editors: Vec<(Id, crate::input::edit::EditStamp)>,
+        results: Vec<crate::input::edit::InputEditResult>,
+    ) {
+        self.editors = Rc::from(editors);
+        self.edit_results = Rc::from(results);
+    }
+
+    /// Outcomes of programmatic edits from the preceding build, in submission order.
+    pub fn input_edit_results(&self) -> &[crate::input::edit::InputEditResult] {
+        self.record(Dep::InputEditResults(Rc::clone(&self.edit_results)));
+        &self.edit_results
     }
 
     /// Ask for the keyboard focus on `id`.
@@ -1558,7 +1925,12 @@ impl<'a> Cx<'a> {
     /// The request is drained after this build, once the declaration is laid out; a pick
     /// then arrives as `Change::MenuItem` on `owner`. A later request in the same build
     /// replaces an earlier one, so a frame shows at most one menu.
-    pub fn open_menu(&self, owner: Id, at: crate::geom::Point, items: Vec<crate::menu::MenuItem>) {
+    pub fn open_menu(
+        &self,
+        owner: Id,
+        at: crate::foundation::geom::Point,
+        items: Vec<crate::menu::MenuItem>,
+    ) {
         self.menu_req
             .borrow_mut()
             .push(MenuRequest { owner, at, items });
@@ -1614,9 +1986,9 @@ impl<'a> Cx<'a> {
     /// A request, not a write: the platform owns the clipboard, and the engine drains this
     /// after the build the same way it drains edits.
     pub fn copy_text(&self, text: impl Into<String>) {
-        self.copy_req
-            .borrow_mut()
-            .push(crate::clipboard::ClipboardContent::Text(text.into()));
+        self.host_requests.borrow_mut().push(HostRequest::Copy(
+            crate::input::clipboard::ClipboardContent::Text(text.into()),
+        ));
     }
 
     /// Put opaque bytes on the clipboard under one MIME type, such as a PNG image.
@@ -1624,30 +1996,42 @@ impl<'a> Cx<'a> {
     /// Same contract as [`copy_text`](Self::copy_text): a request the engine drains after
     /// the build.
     pub fn copy_bytes(&self, mime: impl Into<String>, data: impl Into<std::sync::Arc<Vec<u8>>>) {
-        self.copy_req
-            .borrow_mut()
-            .push(crate::clipboard::ClipboardContent::Bytes {
+        self.host_requests.borrow_mut().push(HostRequest::Copy(
+            crate::input::clipboard::ClipboardContent::Bytes {
                 mime: mime.into(),
                 data: data.into(),
-            });
+            },
+        ));
     }
 
     /// Put a path list on the clipboard, copied or cut.
     ///
     /// The backend writes the platform's own file-list form (`CF_HDROP` on Windows,
     /// `text/uri-list` on Wayland) and the cut marker, when it has one.
-    pub fn copy_files(&self, paths: &[std::path::PathBuf], effect: crate::dnd::DropEffect) {
-        self.copy_req
-            .borrow_mut()
-            .push(crate::clipboard::ClipboardContent::Files {
+    pub fn copy_files(&self, paths: &[std::path::PathBuf], effect: crate::input::dnd::DropEffect) {
+        self.host_requests.borrow_mut().push(HostRequest::Copy(
+            crate::input::clipboard::ClipboardContent::Files {
                 paths: paths.to_vec(),
                 effect,
-            });
+            },
+        ));
     }
 
     /// Take the copies the build asked for; the engine calls this once the view returns.
-    pub fn take_copies(&self) -> Vec<crate::clipboard::ClipboardContent> {
-        std::mem::take(&mut self.copy_req.borrow_mut())
+    pub fn take_copies(&self) -> Vec<crate::input::clipboard::ClipboardContent> {
+        self.host_requests
+            .borrow_mut()
+            .extract_if(.., |request| matches!(request, HostRequest::Copy(_)))
+            .filter_map(|request| match request {
+                HostRequest::Copy(content) => Some(content),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[doc(hidden)]
+    pub fn take_host_requests(&self) -> Vec<HostRequest> {
+        std::mem::take(&mut self.host_requests.borrow_mut())
     }
 
     /// Hand the engine a picture this build produced, under its stable texture id.
@@ -1656,12 +2040,12 @@ impl<'a> Cx<'a> {
     /// after the view returns, so the frame that produced the pixels paints them. The picture
     /// is dropped once that frame is painted; one that must outlive it is registered on the
     /// loop instead.
-    pub fn register_image(&self, entry: crate::draw::ImageEntry) {
+    pub fn register_image(&self, entry: crate::render::draw::ImageEntry) {
         self.image_req.borrow_mut().push((self.scope, entry));
     }
 
     /// Take the pictures the build registered; the engine calls this once the view returns.
-    pub fn take_image_requests(&self) -> Vec<crate::draw::ImageEntry> {
+    pub fn take_image_requests(&self) -> Vec<crate::render::draw::ImageEntry> {
         if let Some(entries) = self.retained_images.borrow_mut().take() {
             return entries;
         }
@@ -1675,12 +2059,12 @@ impl<'a> Cx<'a> {
     ///
     /// The list is in the canvas's own pixels. The engine repaints the target only when
     /// `version` or `size` changes, so a build may hand the same list every frame.
-    pub fn canvas(&self, canvas: crate::draw::Canvas) {
+    pub fn canvas(&self, canvas: crate::render::draw::Canvas) {
         self.canvas_req.borrow_mut().push((self.scope, canvas));
     }
 
     /// Take the canvases the build declared; the engine calls this once the view returns.
-    pub fn take_canvas_requests(&self) -> Vec<crate::draw::Canvas> {
+    pub fn take_canvas_requests(&self) -> Vec<crate::render::draw::Canvas> {
         if let Some(canvases) = self.retained_canvases.borrow_mut().take() {
             return canvases;
         }
@@ -1692,37 +2076,57 @@ impl<'a> Cx<'a> {
 
     pub(crate) fn retain_resources(
         &self,
-        live: &crate::collections::FastSet<Id>,
+        live: &crate::foundation::collections::FastSet<Id>,
         full: bool,
-        images: &mut FastMap<Id, Vec<crate::draw::ImageEntry>>,
-        canvases: &mut FastMap<Id, Vec<crate::draw::Canvas>>,
+        images: &mut FastMap<Id, Rc<Vec<crate::render::draw::ImageEntry>>>,
+        canvases: &mut FastMap<Id, Rc<Vec<crate::render::draw::Canvas>>>,
     ) {
         let mut declared = std::mem::take(&mut *self.resource_scopes.borrow_mut());
         if full {
-            declared.insert(crate::template::ROOT_SCOPE);
+            declared.insert(crate::tree::template::ROOT_SCOPE);
         }
         images.retain(|scope, _| live.contains(scope) && !declared.contains(scope));
         canvases.retain(|scope, _| live.contains(scope) && !declared.contains(scope));
         for (scope, entry) in std::mem::take(&mut *self.image_req.borrow_mut()) {
-            images.entry(scope).or_default().push(entry);
+            if live.contains(&scope) {
+                Rc::make_mut(images.entry(scope).or_default()).push(entry);
+            }
         }
         for (scope, canvas) in std::mem::take(&mut *self.canvas_req.borrow_mut()) {
-            canvases.entry(scope).or_default().push(canvas);
+            if live.contains(&scope) {
+                Rc::make_mut(canvases.entry(scope).or_default()).push(canvas);
+            }
         }
-        *self.retained_images.borrow_mut() = Some(images.values().flatten().cloned().collect());
-        *self.retained_canvases.borrow_mut() = Some(canvases.values().flatten().cloned().collect());
+        *self.retained_images.borrow_mut() = Some(
+            images
+                .values()
+                .flat_map(|entries| entries.iter())
+                .cloned()
+                .collect(),
+        );
+        *self.retained_canvases.borrow_mut() = Some(
+            canvases
+                .values()
+                .flat_map(|entries| entries.iter())
+                .cloned()
+                .collect(),
+        );
     }
 
     /// Ask the host to close this surface after the frame, as a document window does when
     /// its own state says it is finished. The app does not own the surface, so this is a
     /// request like a copy, not an action.
     pub fn close_window(&self) {
-        self.close_req.set(true);
+        self.host_requests.borrow_mut().push(HostRequest::Close);
     }
 
     /// Whether the build asked for a close; the engine takes it once per frame.
     pub fn take_close_request(&self) -> bool {
-        self.close_req.replace(false)
+        self.host_requests
+            .borrow_mut()
+            .extract_if(.., |request| matches!(request, HostRequest::Close))
+            .count()
+            != 0
     }
 
     /// Move the pointer by `(dx, dy)` logical points, as a keyboard-driven cursor does.
@@ -1731,12 +2135,23 @@ impl<'a> Cx<'a> {
     /// engine knows where it is and how far the surface reaches. The platform may refuse
     /// (no protocol for it, or no pointer focus), and then nothing moves.
     pub fn nudge_pointer(&self, dx: f32, dy: f32) {
-        self.nudge_req.borrow_mut().push((dx, dy));
+        self.host_requests
+            .borrow_mut()
+            .push(HostRequest::NudgePointer { dx, dy });
     }
 
     /// Take the steps the build asked for; the engine calls this once the view returns.
     pub fn take_pointer_nudges(&self) -> Vec<(f32, f32)> {
-        std::mem::take(&mut self.nudge_req.borrow_mut())
+        self.host_requests
+            .borrow_mut()
+            .extract_if(.., |request| {
+                matches!(request, HostRequest::NudgePointer { .. })
+            })
+            .filter_map(|request| match request {
+                HostRequest::NudgePointer { dx, dy } => Some((dx, dy)),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Hand the build the frame's scroll geometry; the engine calls this before the view.
@@ -1840,9 +2255,9 @@ impl<'a> Cx<'a> {
     pub fn animate_colour(
         &mut self,
         id: Id,
-        target: crate::geom::Color,
+        target: crate::foundation::geom::Color,
         spec: AnimSpec,
-    ) -> crate::geom::Color {
+    ) -> crate::foundation::geom::Color {
         let v = self.anim.animate_colour(id, target, spec, self.now);
         self.record(Dep::AnimColour {
             id,
@@ -1860,6 +2275,52 @@ impl<'a> Cx<'a> {
         v
     }
 
+    /// Drive one spring instance in engine seconds and read its state this frame.
+    ///
+    /// Velocity is in the target's units per second. A spring keeps the loop awake
+    /// until it rests, so a control that stops calling it stops asking for frames.
+    pub fn spring(
+        &mut self,
+        id: Id,
+        target: f32,
+        stiffness: f32,
+        damping: f32,
+    ) -> crate::reactive::anim::SpringState {
+        let state = self.anim.spring(id, target, stiffness, damping, self.now);
+        self.record(Dep::Value { id, value: state.x });
+        state
+    }
+
+    /// [`spring`](Self::spring) that starts at `hint` units/s when the target changes.
+    pub fn spring_hinted(
+        &mut self,
+        id: Id,
+        target: f32,
+        stiffness: f32,
+        damping: f32,
+        hint: f32,
+    ) -> crate::reactive::anim::SpringState {
+        let state = self
+            .anim
+            .spring_hinted(id, target, stiffness, damping, hint, self.now);
+        self.record(Dep::Value { id, value: state.x });
+        state
+    }
+
+    /// The spring's current state without advancing it.
+    ///
+    /// Unlike [`spring`](Self::spring) this does not retarget; it is for choosing
+    /// which spring to hand an id to.
+    pub fn spring_value(&self, id: Id) -> Option<crate::reactive::anim::SpringState> {
+        self.anim.spring_value(id)
+    }
+
+    /// Drop a spring so its next drive starts at the target instead of the old
+    /// trajectory.
+    pub fn forget_spring(&mut self, id: Id) {
+        self.anim.forget_spring(id);
+    }
+
     /// Seconds since this id first asked: a loop's own clock, zero on the first frame.
     ///
     /// Reading it asks for every frame; a control that stops reading stops asking.
@@ -1869,9 +2330,19 @@ impl<'a> Cx<'a> {
         age
     }
 
+    /// Reset an age clock so its next read starts from zero.
+    ///
+    /// A control that restarts a hold or a repeating gesture calls this at the edge; the
+    /// next [`age`](Self::age) read begins a fresh interval instead of continuing the old
+    /// one.
+    pub fn forget_age(&mut self, id: Id) {
+        self.anim.forget_age(id);
+    }
+
     /// Borrow the same facts and store again, so a wrapper can hold it for one build.
     pub fn reborrow(&mut self) -> Cx<'_> {
         Cx {
+            component_executions: Rc::clone(&self.component_executions),
             frame: self.frame,
             width: self.width,
             height: self.height,
@@ -1905,14 +2376,14 @@ impl<'a> Cx<'a> {
             scroll_req: Rc::clone(&self.scroll_req),
             bring_req: Rc::clone(&self.bring_req),
             edit_req: Rc::clone(&self.edit_req),
+            editors: Rc::clone(&self.editors),
+            edit_results: Rc::clone(&self.edit_results),
             focus_req: Rc::clone(&self.focus_req),
             menu_req: Rc::clone(&self.menu_req),
             menu_update_req: Rc::clone(&self.menu_update_req),
             shell_menu_req: Rc::clone(&self.shell_menu_req),
             paste_req: Rc::clone(&self.paste_req),
-            copy_req: Rc::clone(&self.copy_req),
-            close_req: Rc::clone(&self.close_req),
-            nudge_req: Rc::clone(&self.nudge_req),
+            host_requests: Rc::clone(&self.host_requests),
             image_req: Rc::clone(&self.image_req),
             canvas_req: Rc::clone(&self.canvas_req),
             resource_scopes: Rc::clone(&self.resource_scopes),
@@ -1936,10 +2407,17 @@ impl<'a> Cx<'a> {
             tree: self.tree,
             cache: self.cache.as_deref_mut(),
             signals: self.signals.clone(),
+            signal_tree: self.signal_tree,
+            signal_observation: None,
             reuse: None,
-            dirty_scopes: crate::collections::FastSet::default(),
+            pending_build_scopes: crate::foundation::collections::FastSet::default(),
             scope: self.scope,
-            visiting: crate::collections::FastSet::default(),
+            task_mounts: self.task_mounts.clone(),
+            event_runtime: self.event_runtime.clone(),
+            task_override: self.task_override.clone(),
+            component_inputs: self.component_inputs.clone(),
+            identity_parent: self.identity_parent,
+            visiting: crate::foundation::collections::FastSet::default(),
             measure: self.measure.clone(),
             math: self.math.clone(),
             math_edit: self.math_edit.clone(),
@@ -1955,7 +2433,7 @@ impl<'a> Cx<'a> {
     }
 
     /// One instance's state; read it *after* retargeting so it describes this frame.
-    pub fn status(&self, id: Id) -> Option<crate::anim::Status> {
+    pub fn status(&self, id: Id) -> Option<crate::reactive::anim::Status> {
         let status = self.anim.status(id, self.now);
         self.record(Dep::Status { id, status });
         status
@@ -1972,7 +2450,7 @@ impl<'a> Cx<'a> {
     /// The rect `id` occupied in the last layout, if it exists and a tree is attached.
     ///
     /// Volatile: the engine cannot replay a layout, so no cached declaration survives it.
-    pub fn rect_of(&self, id: Id) -> Option<crate::geom::Rect> {
+    pub fn rect_of(&self, id: Id) -> Option<crate::foundation::geom::Rect> {
         let tree = self.tree?;
         self.record(Dep::Volatile);
         let nid: NodeId = tree.find_by_id(id)?;
@@ -2029,12 +2507,12 @@ impl<'a> Cx<'a> {
     }
 
     /// Set the held modifiers for this build; the engine does it once per frame.
-    pub fn set_modifiers(&mut self, modifiers: crate::event::Modifiers) {
+    pub fn set_modifiers(&mut self, modifiers: crate::input::event::Modifiers) {
         self.modifiers = modifiers;
     }
 
     /// Held modifiers, as of the last input event.
-    pub fn modifiers(&self) -> crate::event::Modifiers {
+    pub fn modifiers(&self) -> crate::input::event::Modifiers {
         let m = self.modifiers;
         self.record(Dep::Modifiers(
             m.shift as u8 | (m.ctrl as u8) << 1 | (m.alt as u8) << 2 | (m.logo as u8) << 3,
@@ -2070,5 +2548,48 @@ mod tests {
         let key = Id::str("k");
         cx.animate(key, 1.0, AnimSpec::new(0.1, Easing::Linear));
         assert_eq!(cx.value(key), 1.0, "first call settles at the target");
+    }
+
+    #[test]
+    fn a_spring_written_here_travels_and_can_be_forgotten() {
+        let mut anim = AnimStore::new();
+        let key = Id::str("spring");
+        {
+            let mut first = Cx::new(&mut anim, 1, 200, 100, 0.0, 0.016, 1.0, None);
+            // The first drive settles at its target, so retargeting is what moves it.
+            assert_eq!(first.spring(key, 0.0, 400.0, 40.0).x, 0.0);
+        }
+        let mut second = Cx::new(&mut anim, 2, 200, 100, 0.016, 0.016, 1.0, None);
+        let stepped = second.spring(key, 1.0, 400.0, 40.0);
+        assert!(
+            stepped.x > 0.0 && stepped.x < 1.0,
+            "the spring travels toward the new target in one frame: {stepped:?}"
+        );
+        assert_eq!(
+            second.spring_value(key).map(|state| state.x),
+            Some(stepped.x)
+        );
+        second.forget_spring(key);
+        assert!(second.spring_value(key).is_none());
+    }
+
+    #[test]
+    fn an_age_clock_can_be_restarted() {
+        let mut anim = AnimStore::new();
+        let key = Id::str("age");
+        {
+            let mut first = Cx::new(&mut anim, 1, 200, 100, 1.0, 0.016, 1.0, None);
+            assert_eq!(first.age(key), 0.0, "the first read is the clock's birth");
+        }
+        {
+            let mut second = Cx::new(&mut anim, 2, 200, 100, 1.5, 0.016, 1.0, None);
+            assert_eq!(second.age(key), 0.5);
+            second.forget_age(key);
+        }
+        let mut third = Cx::new(&mut anim, 3, 200, 100, 1.516, 0.016, 1.0, None);
+        assert!(
+            third.age(key) < 0.02,
+            "the next read starts a fresh interval"
+        );
     }
 }

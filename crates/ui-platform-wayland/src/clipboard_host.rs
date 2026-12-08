@@ -16,7 +16,7 @@ use std::io::Read;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::time::{Duration, Instant};
 
-use ui_core::clipboard::ClipboardContent;
+use ui_core::input::clipboard::ClipboardContent;
 use ui_platform::transfer::{Selection, SelectionReader};
 use wayland_client::protocol::{
     wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_seat,
@@ -51,7 +51,6 @@ enum Writer {
     Control {
         manager: ext_data_control_manager_v1::ExtDataControlManagerV1,
         device: ext_data_control_device_v1::ExtDataControlDeviceV1,
-        source: Option<ext_data_control_source_v1::ExtDataControlSourceV1>,
     },
     Seat {
         manager: wl_data_device_manager::WlDataDeviceManager,
@@ -65,6 +64,7 @@ pub struct HostState {
     seat: SelectionSource,
     /// The data-control payload, served the same way as the seat source's.
     control: Payload,
+    control_source: Option<ext_data_control_source_v1::ExtDataControlSourceV1>,
     /// The selection the compositor offered this device. The host never pastes, so the offer
     /// is only kept alive, replaced, and destroyed; dropping it without handling `data_offer`
     /// is a panic, because that event creates an object.
@@ -211,15 +211,17 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for HostState {
 impl Dispatch<wl_data_source::WlDataSource, ()> for HostState {
     fn event(
         state: &mut Self,
-        _: &wl_data_source::WlDataSource,
+        source: &wl_data_source::WlDataSource,
         event: wl_data_source::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         match event {
-            wl_data_source::Event::Send { mime_type, fd } => state.seat.serve(&mime_type, fd),
-            wl_data_source::Event::Cancelled => state.seat.cancelled(),
+            wl_data_source::Event::Send { mime_type, fd } => {
+                state.seat.serve(source, &mime_type, fd)
+            }
+            wl_data_source::Event::Cancelled => state.seat.cancelled(source),
             _ => {}
         }
     }
@@ -310,17 +312,25 @@ impl Dispatch<ext_data_control_offer_v1::ExtDataControlOfferV1, ()> for HostStat
 impl Dispatch<ext_data_control_source_v1::ExtDataControlSourceV1, ()> for HostState {
     fn event(
         state: &mut Self,
-        _: &ext_data_control_source_v1::ExtDataControlSourceV1,
+        source: &ext_data_control_source_v1::ExtDataControlSourceV1,
         event: ext_data_control_source_v1::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if state.control_source.as_ref() != Some(source) {
+            return;
+        }
         match event {
             ext_data_control_source_v1::Event::Send { mime_type, fd } => {
                 state.control.serve(&mime_type, fd)
             }
-            ext_data_control_source_v1::Event::Cancelled => state.control.clear(),
+            ext_data_control_source_v1::Event::Cancelled => {
+                state.control.clear();
+                if let Some(source) = state.control_source.take() {
+                    source.destroy();
+                }
+            }
             _ => {}
         }
     }
@@ -354,11 +364,7 @@ impl ClipboardHost {
             ) {
             Ok(manager) => {
                 let device = manager.get_data_device(&seat, &qh, ());
-                Writer::Control {
-                    manager,
-                    device,
-                    source: None,
-                }
+                Writer::Control { manager, device }
             }
             Err(_) => {
                 let Ok(manager) = globals
@@ -382,6 +388,7 @@ impl ClipboardHost {
             state: HostState {
                 seat: SelectionSource::new(),
                 control: Payload::new(),
+                control_source: None,
                 offer: None,
                 control_offer: None,
                 control_mimes: Vec::new(),
@@ -404,12 +411,8 @@ impl ClipboardHost {
         let mimes = contents.mimes();
         let qh = self.queue.handle();
         match &mut self.writer {
-            Writer::Control {
-                manager,
-                device,
-                source,
-            } => {
-                if let Some(old) = source.take() {
+            Writer::Control { manager, device } => {
+                if let Some(old) = self.state.control_source.take() {
                     old.destroy();
                 }
                 let created = manager.create_data_source(&qh, ());
@@ -418,7 +421,7 @@ impl ClipboardHost {
                 }
                 device.set_selection(Some(&created));
                 self.state.control.set(contents);
-                *source = Some(created);
+                self.state.control_source = Some(created);
                 let _ = self.conn.flush();
                 true
             }
@@ -477,5 +480,50 @@ impl SelectionReader for ClipboardHost {
 
     fn poll(&mut self) -> Option<Selection> {
         self.state.poll_read()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    wayland_client::delegate_noop!(HostState: ignore wayland_client::protocol::wl_registry::WlRegistry);
+
+    #[test]
+    fn a_retired_clipboard_source_cannot_clear_its_replacement() {
+        use std::os::unix::net::UnixStream;
+
+        let (client, _server) = UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let queue = connection.new_event_queue::<HostState>();
+        let handle = queue.handle();
+        let registry = connection.display().get_registry(&handle, ());
+        let manager = registry.bind::<ext_data_control_manager_v1::ExtDataControlManagerV1, _, _>(
+            1,
+            1,
+            &handle,
+            (),
+        );
+        let retired = manager.create_data_source(&handle, ());
+        let current = manager.create_data_source(&handle, ());
+        let mut state = HostState {
+            seat: SelectionSource::new(),
+            control: Payload::new(),
+            control_source: Some(current.clone()),
+            offer: None,
+            control_offer: None,
+            control_mimes: Vec::new(),
+            read: None,
+        };
+        state.control.set(Contents::Text("replacement".into()));
+        <HostState as Dispatch<ext_data_control_source_v1::ExtDataControlSourceV1, ()>>::event(
+            &mut state,
+            &retired,
+            ext_data_control_source_v1::Event::Cancelled,
+            &(),
+            &connection,
+            &handle,
+        );
+        assert_eq!(state.control_source.as_ref(), Some(&current));
     }
 }

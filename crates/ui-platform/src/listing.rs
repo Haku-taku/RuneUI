@@ -204,8 +204,9 @@ struct Shared {
     queue: Mutex<Queue>,
     sender: Sender<ListingRequest>,
     waker: Arc<dyn Waker>,
-    /// Completions so far; the loop compares it to know an answer is waiting.
+    /// Worker completion statistic; publications have a separate revision.
     completed: AtomicU64,
+    publication_revision: AtomicU64,
     /// How long the cache survives after the last ask.
     idle: Duration,
     /// Claims that a live consumer is still drawing from the cache; the idle sweep waits.
@@ -217,6 +218,12 @@ struct Queue {
     /// Requests handed to the worker and not yet taken; the worker takes the newest first.
     waiting: Vec<ListingRequest>,
     pending: std::collections::HashSet<ListingRequest>,
+    sources:
+        std::collections::HashMap<ListingRequest, ui_core::reactive::memo::WeakDependencySource>,
+    generations: std::collections::HashMap<ListingRequest, u64>,
+    running: std::collections::HashSet<ListingRequest>,
+    deferred: std::collections::VecDeque<ListingRequest>,
+    next_generation: u64,
     tick: u64,
     /// When the cache was last asked for; the worker drops it once this is older than `idle`.
     asked_at: Instant,
@@ -228,6 +235,11 @@ impl Default for Queue {
             entries: std::collections::HashMap::new(),
             waiting: Vec::new(),
             pending: std::collections::HashSet::new(),
+            sources: Default::default(),
+            generations: Default::default(),
+            running: Default::default(),
+            deferred: Default::default(),
+            next_generation: 0,
             tick: 0,
             asked_at: Instant::now(),
         }
@@ -262,6 +274,7 @@ impl Listings {
             sender,
             waker,
             completed: AtomicU64::new(0),
+            publication_revision: AtomicU64::new(0),
             idle,
             held: Arc::new(AtomicUsize::new(0)),
         });
@@ -277,8 +290,38 @@ impl Listings {
 
     /// The answer for this directory: from memory, or a queued request that answers
     /// `Loading`.
-    pub fn get(&self, request: &ListingRequest) -> ListingState {
+    pub fn read_untracked(&self, request: &ListingRequest) -> ListingState {
+        self.answer(&mut lock(&self.shared.queue), request)
+    }
+
+    pub fn read_with_stamp(
+        &self,
+        request: &ListingRequest,
+    ) -> (ListingState, ui_core::DependencyStamp) {
         let mut queue = lock(&self.shared.queue);
+        queue.sources.retain(|_, source| source.upgrade().is_some());
+        let source = queue
+            .sources
+            .get(request)
+            .and_then(|source| source.upgrade())
+            .unwrap_or_default();
+        queue.sources.insert(request.clone(), source.downgrade());
+        let answer = self.answer(&mut queue, request);
+        (answer, source.stamp())
+    }
+
+    pub fn read(&self, cx: &ui_core::Cx<'_>, request: &ListingRequest) -> ListingState {
+        let (answer, stamp) = self.read_with_stamp(request);
+        cx.track_dependency(&stamp);
+        answer
+    }
+
+    #[deprecated(note = "use read(cx, request) or read_untracked(request)")]
+    pub fn get(&self, request: &ListingRequest) -> ListingState {
+        self.read_untracked(request)
+    }
+
+    fn answer(&self, queue: &mut Queue, request: &ListingRequest) -> ListingState {
         queue.tick += 1;
         queue.asked_at = Instant::now();
         let tick = queue.tick;
@@ -289,13 +332,22 @@ impl Listings {
                 Err(reason) => ListingState::Failed(Arc::clone(reason)),
             };
         }
-        if queue.pending.contains(request) {
+        if queue.pending.contains(request) || queue.running.contains(request) {
             return ListingState::Loading;
         }
         if queue.waiting.len() >= MAX_QUEUED && !queue.waiting.is_empty() {
             // The queue keeps the newest requests, so the oldest one is the one dropped.
             let dropped = queue.waiting.remove(0);
             queue.pending.remove(&dropped);
+            queue.generations.remove(&dropped);
+            if queue
+                .sources
+                .get(&dropped)
+                .and_then(|source| source.upgrade())
+                .is_some()
+            {
+                queue.deferred.push_back(dropped);
+            }
         }
         if self.shared.sender.send(request.clone()).is_err() {
             let reason: Arc<str> = Arc::from("no directory worker");
@@ -308,6 +360,10 @@ impl Listings {
             );
             return ListingState::Failed(reason);
         }
+        queue.deferred.retain(|deferred| deferred != request);
+        queue.next_generation += 1;
+        let generation = queue.next_generation;
+        queue.generations.insert(request.clone(), generation);
         queue.pending.insert(request.clone());
         queue.waiting.push(request.clone());
         ListingState::Loading
@@ -318,7 +374,22 @@ impl Listings {
     pub fn invalidate(&self, path: &Path) {
         let mut queue = lock(&self.shared.queue);
         queue.asked_at = Instant::now();
+        for (request, source) in &queue.sources {
+            if request.path == path
+                && let Some(source) = source.upgrade()
+            {
+                source.notify_changed();
+            }
+        }
+        queue.generations.retain(|request, _| request.path != path);
+        queue.waiting.retain(|request| request.path != path);
+        queue.pending.retain(|request| request.path != path);
+        queue.deferred.retain(|request| request.path != path);
         queue.entries.retain(|request, _| request.path != path);
+        self.shared
+            .publication_revision
+            .fetch_add(1, Ordering::Release);
+        self.shared.waker.wake();
     }
 
     /// Keep this worker's cache through the idle window while the returned claim lives.
@@ -326,7 +397,11 @@ impl Listings {
         KeepAlive::new(&self.shared.held)
     }
 
-    /// How many listings have finished. The loop forces one frame when this moves.
+    /// Revision of observable answers and explicit cache invalidation.
+    pub fn publication_revision(&self) -> u64 {
+        self.shared.publication_revision.load(Ordering::Acquire)
+    }
+
     pub fn completed(&self) -> u64 {
         self.shared.completed.load(Ordering::Acquire)
     }
@@ -346,6 +421,7 @@ struct Finish<'a>(&'a Shared);
 impl Drop for Finish<'_> {
     fn drop(&mut self) {
         self.0.completed.fetch_add(1, Ordering::Release);
+        self.0.publication_revision.fetch_add(1, Ordering::Release);
         self.0.waker.wake();
     }
 }
@@ -382,30 +458,77 @@ fn run(
         let mut batch = vec![first];
         batch.extend(receiver.try_iter());
         for request in batch.into_iter().rev() {
-            let wanted = {
+            let generation = {
                 let mut queue = lock(&shared.queue);
-                let kept = queue.pending.remove(&request);
-                if kept {
-                    queue.waiting.retain(|queued| queued != &request);
+                if !queue.pending.remove(&request) {
+                    continue;
                 }
-                kept
+                queue.waiting.retain(|queued| queued != &request);
+                queue.running.insert(request.clone());
+                queue.generations.get(&request).copied()
             };
-            if !wanted {
-                // Superseded while it waited: the user has navigated elsewhere.
+            let Some(generation) = generation else {
                 continue;
-            }
+            };
             let _finish = Finish(&shared);
-            let result = provider
-                .entries(&request)
-                .map(Arc::new)
-                .map_err(Arc::<str>::from);
-            settle(&shared, &request, result);
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                provider.entries(&request)
+            })) {
+                Ok(result) => result.map(Arc::new).map_err(Arc::<str>::from),
+                Err(_) => {
+                    log::error!("ui-platform: directory provider panicked");
+                    Err(Arc::from("directory provider panicked"))
+                }
+            };
+            settle(&shared, &request, generation, result);
         }
     }
 }
 
-fn settle(shared: &Shared, request: &ListingRequest, result: Result<Arc<Vec<Entry>>, Arc<str>>) {
+fn settle(
+    shared: &Shared,
+    request: &ListingRequest,
+    generation: u64,
+    result: Result<Arc<Vec<Entry>>, Arc<str>>,
+) {
     let mut queue = lock(&shared.queue);
+    queue.running.remove(request);
+    let current = queue.generations.get(request).copied() == Some(generation);
+    if current {
+        queue.generations.remove(request);
+    }
+    while queue.waiting.len() < MAX_QUEUED {
+        let Some(deferred) = queue.deferred.pop_front() else {
+            break;
+        };
+        if queue
+            .sources
+            .get(&deferred)
+            .and_then(|source| source.upgrade())
+            .is_none()
+        {
+            continue;
+        }
+        if shared.sender.send(deferred.clone()).is_err() {
+            log::error!("ui-platform: directory retry lost its worker");
+            break;
+        }
+        queue.next_generation += 1;
+        let next_generation = queue.next_generation;
+        queue.generations.insert(deferred.clone(), next_generation);
+        queue.pending.insert(deferred.clone());
+        queue.waiting.push(deferred);
+    }
+    if let Some(source) = queue
+        .sources
+        .get(request)
+        .and_then(|source| source.upgrade())
+    {
+        source.notify_changed();
+    }
+    if !current {
+        return;
+    }
     queue.tick += 1;
     let tick = queue.tick;
     queue.entries.insert(request.clone(), Slot { result, tick });
@@ -426,6 +549,55 @@ fn settle(shared: &Shared, request: &ListingRequest, result: Result<Arc<Vec<Entr
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn tracked_listing_invalidation_rejects_old_work_and_requeues_live_readers() {
+        let (sender, receiver) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(Queue::default()),
+            sender,
+            waker: Arc::new(NoWaker),
+            completed: AtomicU64::new(0),
+            publication_revision: AtomicU64::new(0),
+            idle: Duration::from_secs(60),
+            held: Arc::new(AtomicUsize::new(0)),
+        });
+        let listings = Listings {
+            shared: shared.clone(),
+        };
+        let request = ListingRequest::new("tracked");
+        let (_, first) = listings.read_with_stamp(&request);
+        let generation = {
+            let mut queue = lock(&shared.queue);
+            queue.pending.remove(&request);
+            queue.waiting.clear();
+            queue.running.insert(request.clone());
+            queue.generations[&request]
+        };
+        listings.invalidate(&request.path);
+        assert!(first.has_changed());
+        let (_, waiting) = listings.read_with_stamp(&request);
+        settle(&shared, &request, generation, Ok(Arc::new(Vec::new())));
+        assert!(waiting.has_changed());
+        assert!(!lock(&shared.queue).entries.contains_key(&request));
+        let (_, live) = listings.read_with_stamp(&request);
+        for index in 0..MAX_QUEUED {
+            listings.read_untracked(&ListingRequest::new(format!("other-{index}")));
+        }
+        assert!(lock(&shared.queue).deferred.contains(&request));
+        let (other, generation) = {
+            let mut queue = lock(&shared.queue);
+            let other = queue.waiting.pop().unwrap();
+            queue.pending.remove(&other);
+            let generation = queue.generations[&other];
+            (other, generation)
+        };
+        settle(&shared, &other, generation, Ok(Arc::new(Vec::new())));
+        assert!(lock(&shared.queue).pending.contains(&request));
+        assert!(!lock(&shared.queue).deferred.contains(&request));
+        assert!(!live.has_changed(), "retry must await the new answer");
+        assert!(receiver.try_iter().any(|queued| queued == request));
+    }
 
     struct CountingLister(Arc<AtomicUsize>);
 
@@ -471,9 +643,15 @@ mod tests {
             idle,
         );
         let request = ListingRequest::new("somewhere");
-        assert!(matches!(listings.get(&request), ListingState::Loading));
+        assert!(matches!(
+            listings.read_untracked(&request),
+            ListingState::Loading
+        ));
         wait_until(|| listings.completed() == 1);
-        assert!(matches!(listings.get(&request), ListingState::Ready(_)));
+        assert!(matches!(
+            listings.read_untracked(&request),
+            ListingState::Ready(_)
+        ));
         // Every look counts, so the cache must be left alone for the whole window before it
         // goes; the first look after that is a request, not a hit.
         let deadline = Instant::now() + idle * 10;
@@ -481,7 +659,7 @@ mod tests {
             thread::yield_now();
         }
         assert!(
-            matches!(listings.get(&request), ListingState::Loading),
+            matches!(listings.read_untracked(&request), ListingState::Loading),
             "the idle cache was kept"
         );
         wait_until(|| listings.completed() == 2);
@@ -501,7 +679,10 @@ mod tests {
         );
         let claim = listings.keep_alive();
         let request = ListingRequest::new("somewhere");
-        assert!(matches!(listings.get(&request), ListingState::Loading));
+        assert!(matches!(
+            listings.read_untracked(&request),
+            ListingState::Loading
+        ));
         wait_until(|| listings.completed() == 1);
 
         let deadline = Instant::now() + idle * 10;
@@ -509,7 +690,7 @@ mod tests {
             thread::yield_now();
         }
         assert!(
-            matches!(listings.get(&request), ListingState::Ready(_)),
+            matches!(listings.read_untracked(&request), ListingState::Ready(_)),
             "the claimed cache was dropped"
         );
         assert_eq!(
@@ -524,6 +705,9 @@ mod tests {
         while Instant::now() < deadline {
             thread::yield_now();
         }
-        assert!(matches!(listings.get(&request), ListingState::Loading));
+        assert!(matches!(
+            listings.read_untracked(&request),
+            ListingState::Loading
+        ));
     }
 }

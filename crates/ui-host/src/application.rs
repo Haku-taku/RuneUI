@@ -4,34 +4,51 @@
 //! application API it exposes; platform backends stay behind the target tables in
 //! `Cargo.toml`.
 
-pub use ui_core::geom::{Color, Corners, Insets, Point, Rect, Size};
-pub use ui_core::id::Id;
-pub use ui_core::layout::{Align, AxisSize, Grow, Overflow, SizeClass};
+pub use ui_core::foundation::geom::{Color, Corners, Insets, Point, Rect, Size};
+pub use ui_core::foundation::id::Id;
+pub use ui_core::layout::{Align, AxisSize, Grow, Overflow, OverlayAlign, SizeClass};
+pub use ui_core::tree::slot::SlotName;
 pub use ui_core::view::{
-    Application, ButtonView, Callback, Class, Component, Decl, DivView, LanguagePreference,
-    MotionPreference, Provider, ProviderView, Role, StyleEnv, StyleFacts, TextFieldView,
-    TextStyleDecl, TextView, ThemePreference, View, ViewBuilder, WidgetState, view_template,
+    Callback, Child, Children, Class, ComponentDefinition, ComponentInputs, ControlState,
+    EventBindings, EventError, EventHandler, EventProps, FocusScope, Focusability, InitialFocus,
+    LanguagePreference, MotionPreference, Popup, PopupAnchor, PopupDismissReason, Provided,
+    Provider, Reactive, RestoreFocus, Role, StageClasses, StateSet, StyleFacts, TextStyleDecl,
+    ThemePreference, TransitionClasses, View, WidgetState,
 };
 pub use ui_core::{
-    Cx, TranslationArg, args,
-    signal::{Memo, Signal, State},
+    Component, Cx, Div, Identity, InteractionAttributes, Interactive, Keyed, NodeAttributes,
+    NodeElement, ParentElement, RootAttributes, Slotted, SpawnError, StyleAttributes, Styled,
+    TaskHandle, TaskScope, Text, TextInput, TranslationArg, args,
+    reactive::signal::{Memo, Signal, State},
     text::{Family, FontStyle, TextAlign, Weight},
 };
-pub use ui_platform::{CssStyleResolver, root_style_env};
+pub use ui_css::{CompiledSheet, InlineStyle, StyleEnv, StyleSheet};
+pub use ui_css_macro::{css, css_file};
+pub use ui_platform::app::CloseReason;
+pub use ui_platform::application::{
+    AppCx, Application, CloseDecision, CloseRequest, Error, WindowCx, WindowHandle, WindowInfo,
+    WindowOpen, WindowOpenError,
+};
+pub use ui_platform::{CssStyleResolver, CssViewExt, root_style_env};
 
 pub mod prelude {
     pub use super::{
-        Application, ButtonView, Callback, Component, Cx, DivView, Provider, Signal, StyleEnv,
-        TextFieldView, TextView, TranslationArg, View, ViewBuilder, args,
+        AppCx, Application, Callback, CloseDecision, CloseReason, CloseRequest, Component,
+        ComponentDefinition, ComponentInputs, CssViewExt, Cx, Div, EventBindings, EventError,
+        EventHandler, EventProps, FocusScope, Focusability, Identity, InitialFocus, InlineStyle,
+        InteractionAttributes, Interactive, Keyed, NodeAttributes, NodeElement, ParentElement,
+        Popup, PopupAnchor, PopupDismissReason, Provided, Provider, Reactive, RestoreFocus,
+        RootAttributes, Signal, Slotted, StyleAttributes, StyleEnv, Styled, Text, TextInput,
+        TranslationArg, View, WindowCx, WindowOpen, args,
     };
+    pub use crate::WebViewHostExt;
 }
 
-use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::{App, AppCtx};
-use ui_core::{AnimStore, SharedSignals};
+use ui_platform::app::{AppOptions, LanguagePolicy, MotionPolicy, ThemePolicy, WindowOptions};
+use ui_platform::host::FontFace;
 
 /// What an application asks for before any window exists.
 pub struct Options {
@@ -46,6 +63,8 @@ pub struct Options {
     pub stylesheet: Option<StyleEnv>,
     /// The family stack text resolves through, best first.
     pub fonts: Vec<String>,
+    /// Faces the application ships, registered before the first frame.
+    pub faces: Vec<FontFace>,
     /// The application's own FTL sources, layered over the control package's.
     pub locales: Option<Locales>,
 }
@@ -69,6 +88,7 @@ impl Options {
             language: LanguagePreference::System,
             stylesheet: None,
             fonts: Vec::new(),
+            faces: Vec::new(),
             locales: None,
         }
     }
@@ -110,6 +130,15 @@ impl Options {
         self
     }
 
+    /// Register a font face by the family name text will ask for.
+    pub fn face(mut self, name: impl Into<String>, data: impl AsRef<[u8]>) -> Self {
+        self.faces.push(FontFace {
+            name: name.into(),
+            data: Arc::from(data.as_ref()),
+        });
+        self
+    }
+
     /// Ship the application's own Fluent sources; `fallback` is the tag they are
     /// complete in.
     pub fn locales(mut self, fallback: impl Into<String>, sources: &[(&str, &str)]) -> Self {
@@ -124,118 +153,24 @@ impl Options {
     }
 }
 
-struct ResolvedPreferences {
-    theme: ThemePreference,
-    motion: MotionPreference,
-    language: LanguagePreference,
+/// Install a live stylesheet signal for a subtree.
+pub fn styles(signal: Signal<StyleEnv>) -> Provider {
+    let id = signal.id();
+    let mut props = ui_core::Props::new();
+    props.set(signal);
+    Provider::new(ui_core::Env::with_props(None, (), props)).with_invalidates([id])
 }
 
-/// The boot context passed to the launch closure.
-pub struct LaunchCx {
-    signals: SharedSignals,
-    prefs: Rc<RefCell<ResolvedPreferences>>,
-    ctx: AppCtx,
-    window: Option<crate::WindowId>,
-}
-
-impl LaunchCx {
-    fn new(
-        signals: SharedSignals,
-        options: &Options,
-        launcher: AppCtx,
-        window: Option<crate::WindowId>,
-    ) -> Self {
-        Self {
-            signals,
-            prefs: Rc::new(RefCell::new(ResolvedPreferences {
-                theme: options.theme,
-                motion: options.motion,
-                language: options.language.clone(),
-            })),
-            ctx: launcher,
-            window,
-        }
-    }
-
-    pub fn signal<T: 'static>(&self, init: T) -> Signal<T> {
-        let id = ui_core::Id::of((
-            "launch-signal",
-            self.signals.borrow().len() as u64,
-            std::any::TypeId::of::<T>(),
-        ));
-        Signal::new(&self.signals, id, move || init)
-    }
-
-    /// Run `future` on the UI executor.
-    pub fn spawn<F: Future<Output = ()> + 'static>(&mut self, future: F) {
-        let _ = (self, future);
-    }
-
-    /// A launch-scope memo. Dependencies are tracked like component-local memos.
-    pub fn memo<T: Clone + PartialEq + 'static>(
-        &self,
-        compute: impl Fn() -> T + 'static,
-    ) -> Memo<T> {
-        let key = ui_core::Id::of((
-            "launch-memo",
-            self.signals.borrow().len() as u64,
-            std::any::TypeId::of::<T>(),
-        ));
-        let mut anim = AnimStore::new();
-        let mut cx = Cx::new(&mut anim, 0, 0, 0, 0.0, 0.0, 1.0, None);
-        cx.attach_signals(Rc::clone(&self.signals));
-        cx.memo(key, compute)
-    }
-
-    pub fn theme(&self) -> ThemePreference {
-        self.prefs.borrow().theme
-    }
-
-    pub fn motion(&self) -> MotionPreference {
-        self.prefs.borrow().motion
-    }
-
-    pub fn language(&self) -> LanguagePreference {
-        self.prefs.borrow().language.clone()
-    }
-
-    /// The window created for this launch, while it is open.
-    pub fn window(&self) -> Option<WindowInfo> {
-        self.window.map(|_| WindowInfo {
-            size: (0, 0),
-            scale: 1.0,
-        })
-    }
-
-    /// Quit after launch finishes.
-    pub fn exit(&mut self) {
-        self.ctx.quit();
-    }
-}
-
-pub struct WindowInfo {
-    pub size: (u32, u32),
-    pub scale: f32,
-}
-
-/// Run an application until its window closes.
-pub fn launch<A: Application>(
-    options: Options,
-    boot: impl FnOnce(&mut LaunchCx) -> A,
-) -> Result<(), String> {
-    use crate::{AppCtx, AppOptions, LanguagePolicy, MotionPolicy, ThemePolicy, WindowOptions};
-
-    let title = options.title.clone();
-    let mut window = WindowOptions::window(
-        "crabsnap",
-        title,
-        (options.width as u32, options.height as u32),
-    );
-    if let (Some(width), Some(height)) = (options.min_width, options.min_height) {
-        window = window.with_min_size((width as u32, height as u32));
-    }
-    let mut app_options = AppOptions::new(window.template());
-    app_options.stack = options.fonts.clone();
+pub(crate) fn app_options(
+    options: &Options,
+    window: Option<WindowOptions>,
+) -> Result<AppOptions, String> {
+    let mut app_options = AppOptions {
+        window,
+        stack: options.fonts.clone(),
+        fonts: options.faces.clone(),
+        ..AppOptions::default()
+    };
     app_options.theme = match options.theme {
         ThemePreference::System => ThemePolicy::FollowSystem,
         ThemePreference::Dark => ThemePolicy::Dark,
@@ -271,51 +206,52 @@ pub fn launch<A: Application>(
         None => ui_i18n::Language::builtin(language_choice, &[]),
     }
     .map_err(|error| format!("the application's catalogs did not load: {error}"))?;
+    let language_source = ui_i18n::LanguageSource(Arc::clone(&language));
     let mut style_props = ui_core::Props::new();
     style_props.set(options.theme);
     style_props.set(options.motion);
     style_props.set(options.language.clone());
-    style_props
-        .set(Arc::new(ui_i18n::CatalogSource(language.catalog()))
-            as Arc<dyn ui_core::TranslationSource>);
-    let style_env = ui_core::Env::with_props(Some(style_root), (), style_props);
+    style_props.set(Arc::new(language_source) as Arc<dyn ui_core::TranslationSource>);
     app_options.style_resolver = Some(Rc::new(CssStyleResolver::new()));
-    app_options.style_env = Some(style_env);
-
-    crate::run(app_options, move |ctx: &mut AppCtx| {
-        // The runtime's own store: a signal created for the app and one created for a
-        // window must share a dirty queue, or a write would never reach the reconciler.
-        let signals = ctx.signals();
-        // The cell every translation read depends on; a catalog switch advances it.
-        Signal::new(&signals, ui_core::signal::translation_signal_id(), || ());
-        let window = ctx.windows().into_iter().next();
-        let mut launch = LaunchCx::new(signals, &options, ctx.clone(), window);
-        if matches!(options.theme, ThemePreference::System) {
-            let theme = match launch.ctx.theme() {
-                crate::HostThemePreference::PreferDark => ui_core::view::ThemePreference::Dark,
-                crate::HostThemePreference::PreferLight => ui_core::view::ThemePreference::Light,
-                crate::HostThemePreference::NoPreference => ui_core::view::ThemePreference::System,
-            };
-            launch.prefs.borrow_mut().theme = theme;
-        }
-        if matches!(options.motion, MotionPreference::System) && launch.ctx.reduced_motion() {
-            launch.prefs.borrow_mut().motion = MotionPreference::Reduced;
-        }
-        let root = boot(&mut launch);
-        Ok(LaunchedApplication { root })
-    })
+    app_options.style_env = Some(ui_core::Env::with_props(Some(style_root), (), style_props));
+    Ok(app_options)
 }
 
-struct LaunchedApplication<A> {
-    root: A,
-}
-
-impl<A: Application + 'static> App for LaunchedApplication<A> {
-    fn view(&mut self, window: &mut crate::WindowCtx, cx: &mut Cx<'_>) -> crate::Root {
-        cx.attach_signals(window.signals());
-        // The app sheet and the initial preferences live in the root style env the
-        // lane already resolves against; the view does not re-install them each frame.
-        let root: View = self.root.view(cx).into();
-        crate::Root::Template(view_template(root))
+/// Run one independently initialized window until it closes.
+pub fn launch<Root: Into<View> + 'static>(
+    options: Options,
+    build: impl FnOnce(&mut WindowCx<'_>) -> Root + 'static,
+) -> Result<(), Error> {
+    let title = options.title.clone();
+    let mut window =
+        WindowOptions::window("ui", title, (options.width as u32, options.height as u32));
+    if let (Some(width), Some(height)) = (options.min_width, options.min_height) {
+        window = window.with_min_size((width as u32, height as u32));
     }
+    let app_options = app_options(&options, None).map_err(Error::Host)?;
+    let opening = Rc::new(std::cell::RefCell::new(None));
+    let submitted = Rc::clone(&opening);
+    let result = run(app_options, move |cx| {
+        *submitted.borrow_mut() = Some(cx.open_window(window, build));
+        Ok(SingleWindow)
+    });
+    result?;
+    match opening.borrow().as_ref().map(WindowOpen::try_result) {
+        Some(Some(Ok(_))) => Ok(()),
+        Some(Some(Err(error))) => Err(Error::Window(error)),
+        _ => Err(Error::Window(WindowOpenError::RuntimeClosed)),
+    }
+}
+
+struct SingleWindow;
+
+impl Application for SingleWindow {}
+
+/// Run a process-level coordinator on this target's backend.
+pub fn run<Process: Application>(
+    options: AppOptions,
+    boot: impl FnOnce(&mut AppCx<'_>) -> Result<Process, Error> + 'static,
+) -> Result<(), Error> {
+    let backend = crate::connect().map_err(Error::Host)?;
+    ui_platform::application::run(Box::new(backend), options, boot)
 }

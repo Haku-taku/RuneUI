@@ -1,23 +1,45 @@
 //! The public view model.
 //!
-//! A `View` is one erased description. Concrete builders keep their modifiers
-//! type-checked and lower into `Element` templates that the retained reconciler
-//! consumes. A component is a retained props value; its `view` runs only when its
-//! scope is dirty.
+//! Concrete declarations describe elements; `View` composes elements, components and
+//! reactive boundaries. The runtime consumes views directly. A component keeps
+//! props and lifecycle hooks; its view runs when its scope is dirty.
 
-use std::any::TypeId;
+use std::any::{Any, TypeId};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
+pub(crate) mod build;
+mod event;
+mod focus;
+pub use event::{EventBindings, EventError, EventHandler, EventProps};
+pub(crate) use event::{EventBuildGuard, EventRuntime};
+pub(crate) mod lazy;
+pub use lazy::{
+    CollectionGeneration, CollectionPosition, LazyViewport, ViewportBuildError, ViewportContent,
+    ViewportExtentState, ViewportSlot, ViewportSnapshot, VirtualConstraints, VirtualGeometry,
+    VirtualViewport,
+};
+pub(crate) use lazy::{LazyBoundary, LazyContent, LazyDeclaration};
+mod popup;
+mod transition;
+pub use crate::input::Focusability;
+pub(crate) use focus::FocusScopePolicy;
+pub use focus::{FocusScope, InitialFocus, RestoreFocus};
+pub(crate) use popup::PopupDeclaration;
+pub use popup::{MenuNavigation, Popup, PopupAnchor, PopupDismissReason};
+pub use transition::{StageClasses, TransitionClasses};
+
 use crate::cx::Cx;
-use crate::element::{Div, box_shape};
-use crate::geom::{Color, Corners, Insets};
-use crate::id::Id;
-use crate::layout::{Align, AxisSize, Clip, Grow, Overflow, SizeClass};
-use crate::signal::Signal;
-use crate::template::{DynTemplate, ElementId, ElementTree, Template};
+use crate::foundation::id::Id;
+use crate::layout::{Clip, Overflow};
+use crate::reactive::signal::Signal;
 use crate::text::Weight;
+use crate::tree::attributes::{
+    Identity, Keyed, NodeElement, ParentElement, RootAttributes, Slotted, Styled,
+};
+use crate::tree::element::{Div, ElementData, ElementDeclaration, Text, TextInput};
+use crate::tree::template::{ElementId, ElementTree, NodeInstance, ScopeKind, TemplateId};
 
 /// An element type in the styling tree, analogous to an HTML element name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -33,17 +55,25 @@ impl Role {
     pub const LABEL: Self = Self("label");
     pub const LINK: Self = Self("link");
     pub const LIST: Self = Self("list");
+    pub const LIST_BOX: Self = Self("list-box");
+    pub const OPTION: Self = Self("option");
+    pub const COMBOBOX: Self = Self("combobox");
     pub const LIST_ITEM: Self = Self("list-item");
     pub const MENU: Self = Self("menu");
     pub const MENU_ITEM: Self = Self("menu-item");
+    pub const MENU_ITEM_CHECKBOX: Self = Self("menu-item-checkbox");
+    pub const MENU_ITEM_RADIO: Self = Self("menu-item-radio");
+    pub const NAVIGATION: Self = Self("navigation");
     pub const PROGRESS: Self = Self("progress");
     pub const RADIO: Self = Self("radio");
+    pub const RADIO_GROUP: Self = Self("radio-group");
     pub const SCROLL_REGION: Self = Self("scroll-region");
     pub const SEPARATOR: Self = Self("separator");
     pub const SLIDER: Self = Self("slider");
     pub const STATUS: Self = Self("status");
     pub const SWITCH: Self = Self("switch");
     pub const TAB: Self = Self("tab");
+    pub const TAB_LIST: Self = Self("tab-list");
     pub const TEXTBOX: Self = Self("textbox");
     pub const TOOLBAR: Self = Self("toolbar");
     pub const TOOLTIP: Self = Self("tooltip");
@@ -58,12 +88,21 @@ impl Role {
 pub struct Class(u64);
 
 impl Class {
+    pub const fn from_u64(value: u64) -> Self {
+        Self(value)
+    }
+
     pub const fn str(name: &'static str) -> Self {
         Self(Id::str(name).as_u64())
     }
 
     pub fn of(name: &str) -> Self {
-        Self(Id::of(name).as_u64())
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for byte in name.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x1000_0000_01b3);
+        }
+        Self(hash)
     }
 
     pub const fn as_u64(self) -> u64 {
@@ -83,12 +122,254 @@ pub struct StyleFacts {
     pub role: Option<Role>,
     pub node_id: Option<Id>,
     pub classes: Vec<Class>,
+    /// States the control owns; routing and sibling position add theirs separately.
+    pub states: ControlState,
+}
+
+impl StyleFacts {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.role.is_none()
+            && self.node_id.is_none()
+            && self.classes.is_empty()
+            && self.states.is_empty()
+    }
+
+    pub(crate) fn set_class(&mut self, class: Class, enabled: bool) {
+        if enabled {
+            if !self.classes.contains(&class) {
+                self.classes.push(class);
+            }
+        } else {
+            self.classes.retain(|current| *current != class);
+        }
+    }
+
+    pub(crate) fn set_state(&mut self, state: ControlState, enabled: bool) {
+        self.states = if enabled {
+            self.states.union(state)
+        } else {
+            self.states.without(state)
+        };
+    }
+}
+
+/// States a control may declare, excluding routing and sibling-position states.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ControlState(StateSet);
+
+impl ControlState {
+    pub const NONE: Self = Self(StateSet::NONE);
+    pub const CHECKED: Self = Self(StateSet::CHECKED);
+    pub const SELECTED: Self = Self(StateSet::SELECTED);
+    pub const INDETERMINATE: Self = Self(StateSet::INDETERMINATE);
+    pub const PLACEHOLDER_SHOWN: Self = Self(StateSet::PLACEHOLDER_SHOWN);
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0.union(other.0))
+    }
+
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0.without(other.0))
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0.contains(other.0)
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<ControlState> for StateSet {
+    fn from(state: ControlState) -> Self {
+        state.0
+    }
 }
 
 fn hash<T: Hash>(value: &T) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     value.hash(&mut hasher);
     hasher.finish()
+}
+
+/// One reusable child declaration: a view, an inline span or projected children.
+#[derive(Clone)]
+pub struct Child(Rc<ChildValue>);
+
+enum ChildValue {
+    View(View),
+    Span(crate::tree::element::Span),
+    Sequence(Children),
+}
+
+impl<T: Into<View>> From<T> for Child {
+    fn from(value: T) -> Self {
+        Self(Rc::new(ChildValue::View(value.into())))
+    }
+}
+
+impl From<crate::tree::element::Span> for Child {
+    fn from(value: crate::tree::element::Span) -> Self {
+        Self(Rc::new(ChildValue::Span(value)))
+    }
+}
+
+impl From<Children> for Child {
+    fn from(value: Children) -> Self {
+        Self(Rc::new(ChildValue::Sequence(value)))
+    }
+}
+
+impl Child {
+    pub(crate) fn prepare(
+        &self,
+        items: &mut Vec<PreparedChild>,
+        projections: &mut Vec<PreparedProjection>,
+        scope: Id,
+        namespace: Option<Id>,
+        position: u32,
+    ) {
+        match self.0.as_ref() {
+            ChildValue::View(view) => {
+                items.push(PreparedChild::View(view.clone(), namespace, position));
+            }
+            ChildValue::Span(span) => items.push(PreparedChild::Inline(Rc::new(span.clone()))),
+            ChildValue::Sequence(children) => {
+                let start = items.len();
+                let placement = namespace.unwrap_or(scope).with(("sequence", position));
+                for (position, child) in children.items.iter().enumerate() {
+                    child.prepare(items, projections, scope, Some(placement), position as u32);
+                }
+                if let Some(projection) = &children.projection {
+                    projections.push(PreparedProjection {
+                        source: projection.clone(),
+                        placement,
+                        owner: scope,
+                        outputs: start..items.len(),
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl PartialEq for Child {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Shared immutable child declarations, independent of their mounted instances.
+#[derive(Clone, Default, PartialEq)]
+pub struct Children {
+    items: Rc<Vec<Child>>,
+    projection: Option<ProjectionSource>,
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct ProjectionSource {
+    pub origin: Option<Id>,
+    pub receiver: Id,
+    pub channel: Option<crate::tree::slot::SlotName>,
+}
+
+#[derive(Clone)]
+pub(crate) struct PreparedProjection {
+    pub source: ProjectionSource,
+    pub placement: Id,
+    pub owner: Id,
+    pub outputs: std::ops::Range<usize>,
+}
+
+pub(crate) enum PreparedChild {
+    View(View, Option<Id>, u32),
+    Inline(Rc<crate::tree::element::Span>),
+}
+
+impl Children {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub(crate) fn push(&mut self, child: impl Into<Child>) {
+        Rc::make_mut(&mut self.items).push(child.into());
+    }
+
+    pub(crate) fn prepare(&self, scope: Id) -> (Vec<PreparedChild>, Vec<PreparedProjection>) {
+        let mut items = Vec::new();
+        let mut projections = Vec::new();
+        for (position, child) in self.items.iter().enumerate() {
+            child.prepare(&mut items, &mut projections, scope, None, position as u32);
+        }
+        (items, projections)
+    }
+}
+
+/// Reusable default and named component inputs, with placement assigned when mounted.
+#[derive(Clone, Default)]
+pub struct ComponentInputs {
+    pub(crate) children: Children,
+    slots: Vec<(crate::tree::slot::SlotName, Children)>,
+}
+
+impl PartialEq for ComponentInputs {
+    fn eq(&self, other: &Self) -> bool {
+        self.children == other.children
+            && self.slots.len() == other.slots.len()
+            && self.slots.iter().all(|(name, children)| {
+                other.slots.iter().any(|(other_name, other_children)| {
+                    name == other_name && children == other_children
+                })
+            })
+    }
+}
+
+impl ComponentInputs {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn slot(&self, name: crate::tree::slot::SlotName) -> Option<Children> {
+        self.slots
+            .iter()
+            .find(|(current, _)| *current == name)
+            .map(|(_, children)| children.clone())
+    }
+
+    fn push(&mut self, name: crate::tree::slot::SlotName, child: impl Into<Child>) {
+        if let Some((_, children)) = self.slots.iter_mut().find(|(current, _)| *current == name) {
+            children.push(child);
+        } else {
+            let mut children = Children::default();
+            children.push(child);
+            self.slots.push((name, children));
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.children.is_empty() && self.slots.is_empty()
+    }
+
+    fn supplied(mut self, origin: Id, receiver: Id) -> Self {
+        self.children.projection = Some(ProjectionSource {
+            origin: Some(origin),
+            receiver,
+            channel: None,
+        });
+        for (name, children) in &mut self.slots {
+            children.projection = Some(ProjectionSource {
+                origin: Some(origin),
+                receiver,
+                channel: Some(*name),
+            });
+        }
+        self
+    }
 }
 
 /// The engine facts a style pass reads from an interaction state.
@@ -99,113 +380,190 @@ pub struct WidgetState {
     pub focused: bool,
     pub focus_visible: bool,
     pub disabled: bool,
-    pub selected: bool,
+}
+
+impl WidgetState {
+    /// The state bits routing contributes; a control adds the states it owns.
+    pub const fn states(self) -> StateSet {
+        let mut states = StateSet::NONE;
+        if self.hovered {
+            states = states.union(StateSet::HOVER);
+        }
+        if self.pressed {
+            states = states.union(StateSet::ACTIVE);
+        }
+        if self.focused {
+            states = states.union(StateSet::FOCUS);
+        }
+        if self.focus_visible {
+            states = states.union(StateSet::FOCUS_VISIBLE);
+        }
+        if self.disabled {
+            states = states.union(StateSet::DISABLED);
+        }
+        states
+    }
+}
+
+/// The pseudo-state bits one element satisfies, as the style layer reads them.
+///
+/// Routing supplies hover, press, focus and disabled; the engine adds sibling
+/// position and editability; a control states the rest through [`StyleFacts::states`].
+/// The style consumer matches these facts without changing interaction policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct StateSet(u16);
+
+impl StateSet {
+    pub const NONE: Self = Self(0);
+    pub const HOVER: Self = Self(1 << 0);
+    pub const ACTIVE: Self = Self(1 << 1);
+    pub const FOCUS: Self = Self(1 << 2);
+    pub const FOCUS_VISIBLE: Self = Self(1 << 3);
+    pub const DISABLED: Self = Self(1 << 4);
+    pub const CHECKED: Self = Self(1 << 5);
+    pub const SELECTED: Self = Self(1 << 6);
+    pub const INDETERMINATE: Self = Self(1 << 7);
+    pub const PLACEHOLDER_SHOWN: Self = Self(1 << 8);
+    pub const FIRST_CHILD: Self = Self(1 << 9);
+    pub const LAST_CHILD: Self = Self(1 << 10);
+    pub const READ_ONLY: Self = Self(1 << 11);
+    pub const READ_WRITE: Self = Self(1 << 12);
+    pub const INVALID: Self = Self(1 << 13);
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    pub const fn from_bits(bits: u16) -> Self {
+        Self(bits)
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
 }
 
 /// One declaration lowered into the retained element payload.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Decl {
-    pub size: Option<SizeClass>,
-    pub gap: Option<f32>,
-    pub padding: Option<Insets>,
-    pub align: Option<Align>,
-    pub background: Option<Color>,
-    pub radius: Option<Corners>,
-    pub ink: Option<Color>,
-    pub font_size: Option<f32>,
-    pub font_weight: Option<Weight>,
-    pub disabled: Option<bool>,
-    pub selected: Option<bool>,
-    pub transitions: Option<crate::paint::PaintTransitions>,
+pub(crate) use crate::tree::attributes::AttributeValues as Decl;
+
+/// One inherited context layer, built by whichever layer owns its properties.
+///
+/// The view runtime only attaches the layer and publishes its invalidation ids;
+/// it never interprets the properties.
+#[derive(Clone)]
+pub struct Provider {
+    env: Arc<crate::env::Env>,
+    invalidates: Vec<Id>,
+    source: Option<(TypeId, crate::reactive::signal::SignalStamp)>,
 }
 
-impl Decl {
-    fn new() -> Self {
-        Self {
-            size: None,
-            gap: None,
-            padding: None,
-            align: None,
-            background: None,
-            radius: None,
-            ink: None,
-            font_size: None,
-            font_weight: None,
-            disabled: None,
-            selected: None,
-            transitions: None,
-        }
+impl std::fmt::Debug for Provider {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Provider")
+            .field("env", &self.env)
+            .field("invalidates", &self.invalidates)
+            .finish_non_exhaustive()
     }
-}
-
-/// An inline sheet set for one subtree, applied after the app sheet.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct StyleEnv {
-    sheets: Vec<Arc<str>>,
-}
-
-impl StyleEnv {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn sheet(mut self, css: impl Into<Arc<str>>) -> Self {
-        self.sheets.push(css.into());
-        self
-    }
-
-    pub fn sheets(&self) -> &[Arc<str>] {
-        &self.sheets
-    }
-}
-
-impl From<&'static str> for StyleEnv {
-    fn from(css: &'static str) -> Self {
-        Self::new().sheet(css)
-    }
-}
-
-/// One inherited context layer. Its value travels as the signal the author owns, so a
-/// write reaches the style pass without re-running a scope that only resolved roles.
-#[derive(Clone, Debug)]
-pub enum Provider {
-    Theme(Signal<ThemePreference>),
-    Language(Signal<LanguagePreference>),
-    Motion(Signal<MotionPreference>),
-    Styles(Signal<StyleEnv>),
 }
 
 impl Provider {
-    pub(crate) fn env(&self, parent: Option<Arc<crate::env::Env>>) -> Arc<crate::env::Env> {
-        use crate::env::{Env, Props};
-        let mut props = Props::new();
-        match self {
-            Self::Theme(signal) => {
-                props.set(signal.clone());
-            }
-            Self::Language(signal) => {
-                props.set(signal.clone());
-            }
-            Self::Motion(signal) => {
-                props.set(signal.clone());
-            }
-            Self::Styles(signal) => {
-                props.set(signal.clone());
-            }
+    pub fn new(env: Arc<crate::env::Env>) -> Self {
+        Self {
+            env,
+            invalidates: Vec::new(),
+            source: None,
         }
-        Env::with_props(parent, (), props)
     }
 
-    /// Register this provider's cell, so a write asks for a frame that only re-resolves
-    /// styles. A language write is different: it reruns the scopes that translated, so
-    /// those subscribe by reading it like any other signal.
-    fn register(&self, cx: &Cx<'_>) {
-        match self {
-            Self::Theme(signal) => cx.register_style_source(signal),
-            Self::Motion(signal) => cx.register_style_source(signal),
-            Self::Styles(signal) => cx.register_style_source(signal),
-            Self::Language(_) => {}
+    pub fn with_invalidates(mut self, invalidates: impl IntoIterator<Item = Id>) -> Self {
+        self.invalidates.extend(invalidates);
+        self
+    }
+
+    pub fn theme(signal: Signal<ThemePreference>) -> Self {
+        Self::signal_layer(signal, true)
+    }
+
+    pub fn motion(signal: Signal<MotionPreference>) -> Self {
+        Self::signal_layer(signal, true)
+    }
+
+    pub fn language(signal: Signal<LanguagePreference>) -> Self {
+        Self::signal_layer(signal, false)
+    }
+
+    fn signal_layer<T: 'static>(signal: Signal<T>, invalidates: bool) -> Self {
+        use crate::env::{Env, Props};
+        let id = signal.id();
+        let source = (TypeId::of::<T>(), signal.stamp());
+        let mut props = Props::new();
+        props.set(signal);
+        let mut provider = Self::new(Env::with_props(None, (), props));
+        provider.source = Some(source);
+        if invalidates {
+            provider.with_invalidates([id])
+        } else {
+            provider
         }
+    }
+
+    pub(crate) fn env(&self, parent: Option<Arc<crate::env::Env>>) -> Arc<crate::env::Env> {
+        self.env.relayer(parent)
+    }
+
+    fn same_layer(&self, other: &Self) -> bool {
+        self.invalidates == other.invalidates
+            && match (&self.source, &other.source) {
+                (Some((left_type, left)), Some((right_type, right))) => {
+                    left_type == right_type && left.same_source(right)
+                }
+                (None, None) => Arc::ptr_eq(&self.env, &other.env),
+                _ => false,
+            }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ProvidedEnvironment {
+    provider: Provider,
+    pub env: Arc<crate::env::Env>,
+}
+
+impl ProvidedEnvironment {
+    pub(crate) fn new(
+        provider: &Provider,
+        parent: Option<Arc<crate::env::Env>>,
+        previous: Option<&Rc<Self>>,
+    ) -> Rc<Self> {
+        // Allocating an equivalent layer would invalidate every descendant's Env.
+        // Signal versions stay in recorded reads, not in the layer's identity.
+        if let Some(previous) = previous
+            && provider.same_layer(&previous.provider)
+            && match (previous.env.parent(), parent.as_ref()) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+        {
+            return previous.clone();
+        }
+        Rc::new(Self {
+            provider: provider.clone(),
+            env: provider.env(parent),
+        })
     }
 }
 
@@ -252,171 +610,125 @@ pub enum LanguagePreference {
     Fixed(Vec<String>),
 }
 
+/// Identity for an empty composition.
+struct EmptyView;
+
+/// Identity for a provider composition.
+struct ProviderView;
+
+/// What a composition boundary holds.
+///
+/// `Element` declares itself; other kinds defer their output to the traversal.
+#[derive(Clone)]
 enum ViewKind {
     Empty,
-    Element(Box<dyn DynView>),
-    Component(Box<dyn DynComponent>),
-    Reactive(Box<dyn ReactiveView>),
+    Focus(FocusScopePolicy),
+    Popup(PopupDeclaration),
+    Lazy(LazyDeclaration),
+    LazyContent(LazyContent),
+    Element(Rc<ElementDeclaration>),
+    Component(Rc<dyn DynComponent>),
+    Reactive(ReactiveClosure),
     Provider(Provider, Box<View>),
+    #[cfg(test)]
+    Group,
+    #[cfg(test)]
+    Test(Rc<TestDeclaration>),
 }
 
+#[cfg(test)]
+struct TestDeclaration {
+    identity: TemplateId,
+    key: Option<Id>,
+    props: Option<u64>,
+    declare:
+        std::cell::RefCell<Option<Box<dyn FnOnce(&mut Cx<'_>, &mut ElementTree) -> ElementId>>>,
+}
+
+#[cfg(test)]
+pub(crate) fn test_view<T: 'static>(
+    key: Option<Id>,
+    props: Option<u64>,
+    declare: impl FnOnce(&mut Cx<'_>, &mut ElementTree) -> ElementId + 'static,
+) -> View {
+    View {
+        kind: ViewKind::Test(Rc::new(TestDeclaration {
+            identity: TemplateId::of::<T>(),
+            key,
+            props,
+            declare: std::cell::RefCell::new(Some(Box::new(declare))),
+        })),
+        ..View::empty()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_group(children: impl IntoIterator<Item = View>) -> View {
+    test_child_group(children.into_iter().map(Child::from))
+}
+
+#[cfg(test)]
+pub(crate) fn test_child_group(children: impl IntoIterator<Item = Child>) -> View {
+    let mut view = View {
+        kind: ViewKind::Group,
+        ..View::empty()
+    };
+    for child in children {
+        view.children.push(child);
+    }
+    view
+}
+
+#[cfg(test)]
+macro_rules! test_declaration {
+    ($kind:ty) => {
+        impl From<$kind> for crate::view::View {
+            fn from(value: $kind) -> Self {
+                crate::view::test_view::<$kind>(None, None, move |cx, tree| value.declare(cx, tree))
+            }
+        }
+    };
+    ($kind:ty, $key:expr, $props:expr) => {
+        impl From<$kind> for crate::view::View {
+            fn from(value: $kind) -> Self {
+                crate::view::test_view::<$kind>($key(&value), $props(&value), move |cx, tree| {
+                    value.declare(cx, tree)
+                })
+            }
+        }
+    };
+}
+
+#[cfg(test)]
+pub(crate) use test_declaration;
+
+#[cfg(test)]
+pub(crate) trait TestBuild: Into<View> + Sized {
+    fn build(self, cx: &mut Cx<'_>, tree: &mut ElementTree) -> ElementId {
+        let region = build::BuildSession::new(cx, tree).build_at(self.into(), 0);
+        tree.regions
+            .root(region)
+            .expect("test declaration has an element root")
+    }
+}
+
+#[cfg(test)]
+impl<T: Into<View>> TestBuild for T {}
+
+#[derive(Clone)]
 pub struct View {
+    common: Rc<RootAttributes>,
+    identity: Identity,
     kind: ViewKind,
-    style: StyleFacts,
     /// Children of this node. A builder holds no element until it converts, so the
     /// description keeps them here rather than inside the kind it has not chosen yet.
-    children: Vec<View>,
-    /// The key among siblings, before the kind qualifies it with its own type.
-    key: Option<u64>,
-    handlers: Vec<(crate::handlers::EventKind, crate::handlers::Action)>,
-    decl: Decl,
-    stylesheet: Option<StyleEnv>,
+    children: Children,
+    slots: ComponentInputs,
 }
 
 impl Default for View {
     fn default() -> Self {
         Self::empty()
-    }
-}
-
-/// Concrete builders share structure and style metadata.
-pub trait ViewBuilder: Sized + Into<View> {
-    fn view_mut(&mut self) -> &mut View;
-
-    fn class(mut self, name: impl Into<Class>) -> Self {
-        self.view_mut().style.classes.push(name.into());
-        self
-    }
-
-    fn node_id(mut self, id: impl Into<Id>) -> Self {
-        self.view_mut().style.node_id = Some(id.into());
-        self
-    }
-
-    fn role(mut self, role: Role) -> Self {
-        self.view_mut().style.role = Some(role);
-        self
-    }
-
-    fn style(mut self, styles: impl Into<StyleEnv>) -> Self {
-        self.view_mut().stylesheet = Some(styles.into());
-        self
-    }
-
-    fn child(self, child: impl Into<View>) -> Self;
-
-    fn children<I, V>(mut self, children: I) -> Self
-    where
-        I: IntoIterator<Item = V>,
-        V: Into<View>,
-    {
-        for child in children {
-            self = self.child(child);
-        }
-        self
-    }
-
-    fn child_if<V: Into<View>>(self, condition: bool, child: impl FnOnce() -> V) -> Self {
-        if condition { self.child(child()) } else { self }
-    }
-
-    fn key(mut self, key: impl Hash + 'static) -> Self {
-        let key = hash(&key);
-        self.view_mut().set_key(key);
-        self
-    }
-
-    fn fill(mut self) -> Self {
-        self.view_mut().decl.size = Some(SizeClass {
-            width: AxisSize::fill(0.0, 0.0),
-            height: AxisSize::fill(0.0, 0.0),
-            grow_x: Grow::No,
-            grow_y: Grow::No,
-        });
-        self
-    }
-
-    fn grow(mut self) -> Self {
-        self.view_mut().decl.size = Some(SizeClass {
-            width: AxisSize::hug(0.0, 0.0),
-            height: AxisSize::hug(0.0, 0.0),
-            grow_x: Grow::Flex(1),
-            grow_y: Grow::Flex(1),
-        });
-        self
-    }
-
-    fn width(mut self, width: f32) -> Self {
-        self.view_mut().decl.size = Some(SizeClass {
-            width: AxisSize::fixed(width),
-            ..SizeClass::hug(0.0, 0.0)
-        });
-        self
-    }
-
-    fn height(mut self, height: f32) -> Self {
-        self.view_mut().decl.size = Some(SizeClass {
-            height: AxisSize::fixed(height),
-            ..SizeClass::hug(0.0, 0.0)
-        });
-        self
-    }
-
-    fn gap(mut self, gap: f32) -> Self {
-        self.view_mut().decl.gap = Some(gap);
-        self
-    }
-
-    fn padding(mut self, padding: impl Into<Insets>) -> Self {
-        self.view_mut().decl.padding = Some(padding.into());
-        self
-    }
-
-    fn align(mut self, align: Align) -> Self {
-        self.view_mut().decl.align = Some(align);
-        self
-    }
-
-    fn background(mut self, color: impl Into<Color>) -> Self {
-        self.view_mut().decl.background = Some(color.into());
-        self
-    }
-
-    fn radius(mut self, radius: impl Into<Corners>) -> Self {
-        self.view_mut().decl.radius = Some(radius.into());
-        self
-    }
-
-    fn color(mut self, color: impl Into<Color>) -> Self {
-        self.view_mut().decl.ink = Some(color.into());
-        self
-    }
-
-    fn selected(mut self, selected: bool) -> Self {
-        self.view_mut().decl.selected = Some(selected);
-        self
-    }
-
-    fn text_style(mut self, style: impl Into<TextStyleDecl>) -> Self {
-        let style = style.into();
-        self.view_mut().decl.font_size = style.size;
-        self.view_mut().decl.font_weight = style.weight;
-        self
-    }
-
-    fn font_size(mut self, size: f32) -> Self {
-        self.view_mut().decl.font_size = Some(size);
-        self
-    }
-
-    fn font_weight(mut self, weight: Weight) -> Self {
-        self.view_mut().decl.font_weight = Some(weight);
-        self
-    }
-
-    fn disabled(mut self, disabled: bool) -> Self {
-        self.view_mut().decl.disabled = Some(disabled);
-        self
     }
 }
 
@@ -436,379 +748,251 @@ impl TextStyleDecl {
     }
 }
 
-impl ViewBuilder for View {
-    fn view_mut(&mut self) -> &mut View {
-        self
-    }
-
-    fn child(self, child: impl Into<View>) -> Self {
-        View::child(self, child)
-    }
-}
-
 impl View {
+    fn scope_kind(&self) -> ScopeKind {
+        match &self.kind {
+            ViewKind::Empty => ScopeKind::Empty,
+            ViewKind::Focus(_) => ScopeKind::Focus,
+            ViewKind::Popup(_) => ScopeKind::Popup,
+            ViewKind::Lazy(_) => ScopeKind::LazyViewport,
+            ViewKind::LazyContent(_) => ScopeKind::LazyContent,
+            ViewKind::Element(_) => ScopeKind::Element,
+            ViewKind::Component(_) => ScopeKind::Component,
+            ViewKind::Reactive(_) => ScopeKind::Reactive,
+            ViewKind::Provider(..) => ScopeKind::Provider,
+            #[cfg(test)]
+            ViewKind::Test(_) => ScopeKind::Test,
+            #[cfg(test)]
+            ViewKind::Group => ScopeKind::Test,
+        }
+    }
+
+    fn overlay(&self) -> ViewOverlay {
+        ViewOverlay {
+            common: self.common.clone(),
+            sources: match &self.kind {
+                ViewKind::Provider(provider, _) => provider.invalidates.clone(),
+                _ => Vec::new(),
+            },
+        }
+    }
+
     pub fn empty() -> Self {
         Self {
+            common: Rc::default(),
+            identity: Identity::default(),
             kind: ViewKind::Empty,
-            style: StyleFacts::default(),
-            children: Vec::new(),
-            key: None,
-            handlers: Vec::new(),
-            decl: Decl::new(),
-            stylesheet: None,
+            children: Children::default(),
+            slots: ComponentInputs::default(),
         }
     }
 
-    pub fn row() -> DivView {
-        DivView::new(FlowKind::Row)
+    pub fn row() -> Div {
+        crate::tree::element::div().row()
     }
 
-    pub fn column() -> DivView {
-        DivView::new(FlowKind::Column)
+    pub fn column() -> Div {
+        crate::tree::element::div().column()
     }
 
-    pub fn stack() -> DivView {
-        DivView::new(FlowKind::Stack)
+    pub fn stack() -> Div {
+        crate::tree::element::div().stack()
     }
 
-    pub fn scroll() -> DivView {
-        DivView::new(FlowKind::Scroll)
+    pub fn scroll() -> Div {
+        crate::tree::element::div().row().clip(Clip {
+            x: Overflow::Scroll,
+            y: Overflow::Scroll,
+        })
     }
 
-    pub fn text(content: impl Into<String>) -> TextView {
-        TextView::new(content)
+    pub fn text(content: impl Into<String>) -> Text {
+        crate::tree::element::text(content)
     }
 
-    pub fn button(label: impl Into<String>) -> ButtonView {
-        ButtonView::new(label)
+    pub fn button(label: impl Into<String>) -> Div {
+        crate::tree::element::div()
+            .row()
+            .role(Role::BUTTON)
+            .child(crate::tree::element::text(label))
     }
 
-    pub fn icon_button(name: impl Into<String>) -> ButtonView {
-        ButtonView::new(name).role(Role::BUTTON)
+    /// An independently usable text editor without field decoration.
+    pub fn text_input() -> TextInput {
+        TextInput::new()
     }
 
-    pub fn text_field() -> TextFieldView {
-        TextFieldView::new()
+    #[deprecated(note = "use View::text_input(); the styled TextField is in ui-widgets")]
+    pub fn text_field() -> TextInput {
+        Self::text_input()
     }
 
-    pub fn list_item() -> DivView {
-        DivView::new(FlowKind::Row).role(Role::LIST_ITEM)
-    }
-
-    pub fn section_header(label: impl Into<String>) -> TextView {
-        TextView::new(label).role(Role::HEADING)
-    }
-
-    pub fn icon(name: impl Into<String>) -> TextView {
-        TextView::new(name).role(Role::IMAGE)
-    }
-
-    pub fn spinner() -> TextView {
-        TextView::new("…").role(Role::STATUS)
-    }
-
-    pub fn progress(_value: f32) -> DivView {
-        DivView::new(FlowKind::Row).role(Role::PROGRESS)
-    }
-
-    pub fn provide(provider: Provider) -> ProviderView {
-        ProviderView {
-            view: View::empty(),
+    pub fn provide<Content: Into<View>>(provider: Provider, content: Content) -> Provided<Content> {
+        Provided {
             provider,
-            child: None,
+            content,
+            identity: Identity::default(),
         }
     }
 
-    pub fn reactive<F, V>(f: F) -> View
+    pub fn reactive<Build, Output>(build: Build) -> Reactive<Build>
     where
-        F: for<'a> Fn(&mut Cx<'a>) -> V + 'static,
-        V: Into<View>,
+        Build: for<'context> Fn(&mut Cx<'context>) -> Output + 'static,
+        Output: Into<View>,
     {
-        View {
-            kind: ViewKind::Reactive(Box::new(ReactiveClosure {
-                build: Rc::new(move |cx| f(cx).into()),
-                fingerprint: Id::of(std::any::TypeId::of::<F>()),
-            })),
-            style: StyleFacts::default(),
-            children: Vec::new(),
-            key: None,
-            handlers: Vec::new(),
-            decl: Decl::new(),
-            stylesheet: None,
+        Reactive {
+            build: Rc::new(build),
+            identity: Identity::default(),
         }
     }
 
-    pub fn child(mut self, child: impl Into<View>) -> Self {
-        self.children.push(child.into());
-        self
+    /// Whether this composition states a style of its own.
+    fn has_composition_style(&self) -> bool {
+        !self.common.is_empty()
+            || self.identity.key.is_some()
+            || !self.children.is_empty()
+            || !self.slots.is_empty()
     }
 
-    fn set_key(&mut self, key: u64) {
-        self.key = Some(key);
+    /// Compare the retained value of the kind, without this composition's style.
+    fn inner_same_props(&self, retained: &NodeInstance) -> bool {
+        match &self.kind {
+            ViewKind::Component(component) => component.same_props(retained),
+            ViewKind::Reactive(reactive) => reactive.same_props(retained),
+            ViewKind::LazyContent(content) => retained
+                .downcast_ref::<LazyContent>()
+                .is_some_and(|previous| content.same(previous)),
+            _ => false,
+        }
     }
 
-    fn on_click(&mut self, handler: Rc<dyn Fn()>) {
-        self.handlers.push((
-            crate::handlers::EventKind::Click,
-            Rc::new(move |_| handler()),
-        ));
-    }
-
-    fn into_template(self) -> Box<dyn DynTemplate> {
-        let View {
-            kind,
-            style,
-            children,
-            key,
-            handlers,
-            decl,
-            stylesheet,
-        } = self;
-        let template: Box<dyn DynTemplate> = match kind {
-            ViewKind::Empty => Box::new(GroupTemplate {
-                node: None,
-                key: key.map(Id::of),
-                handlers,
-                children,
-            }),
-            ViewKind::Element(element) => element.into_template(key, children, handlers),
-            // A component's children and handlers are props, not a child list; a key or
-            // an extra child is an author mistake the wrapper still honours.
+    /// The retained value of the kind, without this composition's style.
+    fn inner_retained(&self) -> Option<NodeInstance> {
+        match &self.kind {
             ViewKind::Component(component) => {
-                group(component.into_template(key), key, handlers, children)
+                component.retained_instance(self.identity.key.map(|key| key.as_u64()))
             }
+            ViewKind::LazyContent(content) => Some(NodeInstance::with_hooks(content.clone())),
             ViewKind::Reactive(reactive) => {
-                group(reactive.into_template(), key, handlers, children)
+                let mut retained = reactive.clone();
+                retained.key = self.build_key();
+                Some(NodeInstance::with_hooks(retained))
             }
-            ViewKind::Provider(provider, child) => group(
-                Box::new(ProviderTemplate {
-                    provider,
-                    child: child.into_template(),
-                }),
-                key,
-                handlers,
-                children,
-            ),
-        };
-        Box::new(StyledViewNode {
-            inner: template,
-            style,
-            decl,
-            stylesheet,
-        })
-    }
-}
-
-/// Attach what a kind cannot hold itself. A plain view returns unwrapped.
-fn group(
-    inner: Box<dyn DynTemplate>,
-    key: Option<u64>,
-    handlers: Vec<(crate::handlers::EventKind, crate::handlers::Action)>,
-    children: Vec<View>,
-) -> Box<dyn DynTemplate> {
-    if key.is_none() && handlers.is_empty() && children.is_empty() {
-        return inner;
-    }
-    Box::new(GroupTemplate {
-        node: Some(inner),
-        key: key.map(Id::of),
-        handlers,
-        children,
-    })
-}
-
-struct StyledViewNode {
-    inner: Box<dyn DynTemplate>,
-    style: StyleFacts,
-    decl: Decl,
-    stylesheet: Option<StyleEnv>,
-}
-
-impl Template for StyledViewNode {
-    fn key(&self) -> Option<Id> {
-        Template::key(&self.inner)
-    }
-
-    fn template_id(&self) -> crate::template::TemplateId {
-        Template::template_id(&self.inner)
-    }
-
-    fn props_fingerprint(&self) -> Option<u64> {
-        Template::props_fingerprint(&self.inner)
-    }
-
-    fn same_props(&self, retained: &crate::template::NodeInstance) -> bool {
-        retained
-            .downcast_ref::<StyledRetained>()
-            .is_some_and(|previous| {
-                previous.style == self.style
-                    && previous.decl == self.decl
-                    && previous.stylesheet == self.stylesheet
-                    && Template::same_props(&self.inner, &previous.inner)
-            })
-    }
-
-    fn retained_instance(&self) -> Option<crate::template::NodeInstance> {
-        let inner = Template::retained_instance(&self.inner)?;
-        Some(crate::template::NodeInstance::with_hooks(StyledRetained {
-            rebuild: inner.rebuilder()?,
-            inner,
-            style: self.style.clone(),
-            decl: self.decl.clone(),
-            stylesheet: self.stylesheet.clone(),
-        }))
-    }
-
-    fn declare(self, cx: &mut Cx<'_>, tree: &mut ElementTree) -> ElementId {
-        let styles = self.stylesheet.clone();
-        // A builder sheet is fixed at declare time: it is not a provider signal, so it
-        // joins the environment as a plain layer and nothing has to subscribe to it.
-        let env = styles.as_ref().map(|styles| {
-            let mut props = crate::env::Props::new();
-            props.set(styles.clone());
-            crate::env::Env::with_props(cx.env.clone(), (), props)
-        });
-        let root = match env {
-            Some(env) => {
-                let root = cx.with_env(env.clone(), |cx| self.inner.declare(cx, tree));
-                tree.set_env_if_absent(root, Some(env));
-                root
-            }
-            None => self.inner.declare(cx, tree),
-        };
-        finish_declare(tree, root, &self.style, &self.decl, &self.stylesheet, &[]);
-        root
-    }
-}
-
-struct StyledRetained {
-    inner: crate::template::NodeInstance,
-    rebuild: Arc<dyn crate::template::NodeRebuild>,
-    style: StyleFacts,
-    decl: Decl,
-    stylesheet: Option<StyleEnv>,
-}
-
-impl crate::template::NodeHooks for StyledRetained {
-    fn on_mount(&self, cx: &mut Cx<'_>) {
-        if let Some(hooks) = self.inner.hooks() {
-            hooks.on_mount(cx);
-        }
-    }
-
-    fn on_unmount(&self, cx: &mut Cx<'_>) {
-        if let Some(hooks) = self.inner.hooks() {
-            hooks.on_unmount(cx);
+            _ => None,
         }
     }
 }
 
-impl crate::template::NodeRebuild for StyledRetained {
-    fn rebuild(&self) -> Box<dyn DynTemplate> {
-        Box::new(StyledViewNode {
-            inner: self.rebuild.rebuild(),
-            style: self.style.clone(),
-            decl: self.decl.clone(),
-            stylesheet: self.stylesheet.clone(),
-        })
+/// A deferred reactive declaration with no implicit output-root capabilities.
+pub struct Reactive<Build> {
+    build: Rc<Build>,
+    identity: Identity,
+}
+
+impl<Build> Clone for Reactive<Build> {
+    fn clone(&self) -> Self {
+        Self {
+            build: Rc::clone(&self.build),
+            identity: self.identity.clone(),
+        }
     }
 }
 
-/// Lower an view root into the template the reconciler consumes.
-pub fn view_template(view: View) -> Box<dyn DynTemplate> {
-    view.into_template()
+impl<Build> Keyed for Reactive<Build> {
+    fn identity_mut(&mut self) -> &mut Identity {
+        &mut self.identity
+    }
+}
+
+impl<Build, Output> From<Reactive<Build>> for View
+where
+    Build: for<'context> Fn(&mut Cx<'context>) -> Output + 'static,
+    Output: Into<View>,
+{
+    fn from(value: Reactive<Build>) -> Self {
+        let recipe: Rc<dyn Any> = value.build.clone();
+        Self {
+            kind: ViewKind::Reactive(ReactiveClosure {
+                build: Rc::new(move |cx| (value.build)(cx).into()),
+                recipe,
+                fingerprint: Id::of(TypeId::of::<Build>()),
+                key: None,
+            }),
+            identity: value.identity,
+            ..Self::empty()
+        }
+    }
+}
+
+/// One declaration evaluated under an inherited context layer.
+#[derive(Clone)]
+pub struct Provided<Content> {
+    provider: Provider,
+    content: Content,
+    identity: Identity,
+}
+
+impl<Content> Keyed for Provided<Content> {
+    fn identity_mut(&mut self) -> &mut Identity {
+        &mut self.identity
+    }
+}
+
+impl<Content: Into<View>> From<Provided<Content>> for View {
+    fn from(value: Provided<Content>) -> Self {
+        Self {
+            kind: ViewKind::Provider(value.provider, Box::new(value.content.into())),
+            identity: value.identity,
+            ..Self::empty()
+        }
+    }
 }
 
 type ReactiveBuild = Rc<dyn for<'a> Fn(&mut Cx<'a>) -> View>;
 
+/// A reactive boundary: the closure is both the declaration and the retained
+/// value, so a write can rebuild exactly this scope.
+#[derive(Clone)]
 struct ReactiveClosure {
     build: ReactiveBuild,
+    recipe: Rc<dyn Any>,
     fingerprint: Id,
+    key: Option<Id>,
 }
 
-trait ReactiveView {
-    fn into_template(self: Box<Self>) -> Box<dyn DynTemplate>;
-}
+impl ReactiveClosure {
+    fn template_id(&self) -> crate::tree::template::TemplateId {
+        crate::tree::template::TemplateId::of::<Self>()
+    }
 
-impl ReactiveView for ReactiveClosure {
-    fn into_template(self: Box<Self>) -> Box<dyn DynTemplate> {
-        Box::new(ReactiveTemplate {
-            build: self.build,
-            fingerprint: self.fingerprint,
+    fn props_fingerprint(&self) -> Option<u64> {
+        Some(crate::tree::template::props_hash(&self.fingerprint))
+    }
+
+    fn same_props(&self, retained: &crate::tree::template::NodeInstance) -> bool {
+        retained.downcast_ref::<Self>().is_some_and(|previous| {
+            previous.fingerprint == self.fingerprint && Rc::ptr_eq(&previous.recipe, &self.recipe)
         })
     }
 }
 
-struct ReactiveTemplate {
-    build: ReactiveBuild,
-    fingerprint: Id,
-}
-
-impl Template for ReactiveTemplate {
-    fn template_id(&self) -> crate::template::TemplateId {
-        crate::template::TemplateId::of::<Self>()
-    }
-
-    fn props_fingerprint(&self) -> Option<u64> {
-        Some(crate::template::props_hash(&self.fingerprint))
-    }
-
-    fn same_props(&self, retained: &crate::template::NodeInstance) -> bool {
-        retained
-            .downcast_ref::<ReactiveRetained>()
-            .is_some_and(|previous| previous.fingerprint == self.fingerprint)
-    }
-
-    fn retained_instance(&self) -> Option<crate::template::NodeInstance> {
-        Some(crate::template::NodeInstance::with_hooks(
-            ReactiveRetained {
-                build: Rc::clone(&self.build),
-                fingerprint: self.fingerprint,
-            },
-        ))
-    }
-
-    fn declare(self, cx: &mut Cx<'_>, tree: &mut ElementTree) -> ElementId {
-        let view = (self.build)(cx);
-        view.into_template().declare(cx, tree)
-    }
-}
-
-impl crate::template::NodeHooks for ReactiveRetained {
+impl crate::tree::template::NodeHooks for ReactiveClosure {
     fn on_mount(&self, _cx: &mut Cx<'_>) {}
 
     fn on_unmount(&self, _cx: &mut Cx<'_>) {}
 }
 
-impl crate::template::NodeRebuild for ReactiveRetained {
-    fn rebuild(&self) -> Box<dyn crate::template::DynTemplate> {
-        Box::new(ReactiveTemplate {
-            build: Rc::clone(&self.build),
-            fingerprint: self.fingerprint,
-        })
-    }
-}
-
-#[derive(Clone)]
-struct ReactiveRetained {
-    build: ReactiveBuild,
-    fingerprint: Id,
-}
-
-struct ProviderTemplate {
-    provider: Provider,
-    child: Box<dyn DynTemplate>,
-}
-
-impl Template for ProviderTemplate {
-    fn declare(self, cx: &mut Cx<'_>, tree: &mut ElementTree) -> ElementId {
-        let env = self.provider.env(cx.env.clone());
-        self.provider.register(cx);
-        // The provider is transparent: it shares the node with its child, so the layer
-        // must land on that node — later frames and the style pass read it from there.
-        let root = cx.with_env(env.clone(), |cx| self.child.declare(cx, tree));
-        tree.set_env_if_absent(root, Some(env));
-        root
+impl crate::tree::template::NodeRebuild for ReactiveClosure {
+    fn rebuild(&self) -> View {
+        View {
+            kind: ViewKind::Reactive(ReactiveClosure {
+                build: Rc::clone(&self.build),
+                recipe: Rc::clone(&self.recipe),
+                fingerprint: self.fingerprint,
+                key: self.key,
+            }),
+            ..View::empty()
+        }
     }
 }
 
@@ -817,65 +1001,43 @@ impl Template for ProviderTemplate {
 /// Content ink and metrics are not written here: the style pass settles them from the
 /// sheet and the inline declaration together, so a value that stops being declared is
 /// restored rather than left behind.
-pub(crate) fn apply_decl(element: &mut crate::element::Element, decl: &Decl) {
-    if let Some(size) = decl.size {
-        element.layout.size_class = size;
+pub(crate) fn apply_decl(element: &mut ElementData, decl: &Decl) {
+    decl.apply(element);
+}
+
+/// Authored component groups, independent of rendering and retained instance state.
+pub trait ComponentDefinition {
+    /// Return a private bound candidate; default components retain ordinary equality.
+    fn prepare_events(&self, _bindings: &mut EventBindings) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
     }
-    if let Some(gap) = decl.gap {
-        element.layout.gap = gap;
+
+    /// Pure reuse comparison; implementations must include every non-event view input.
+    fn same_view(&self, other: &Self) -> bool
+    where
+        Self: PartialEq,
+    {
+        self == other
     }
-    if let Some(padding) = decl.padding {
-        element.layout.box_model.padding = padding;
+
+    fn root_attributes(&self) -> RootAttributes {
+        RootAttributes::default()
     }
-    if let Some(background) = decl.background {
-        if let crate::draw::Shape::Box { fill, .. } = box_shape(&mut element.paint.shapes) {
-            *fill = background;
-        }
+
+    fn identity(&self) -> Identity {
+        Identity::default()
     }
-    if let Some(radius) = decl.radius {
-        if let crate::draw::Shape::Box { corners, .. } = box_shape(&mut element.paint.shapes) {
-            *corners = radius;
-        }
-    }
-    if let Some(disabled) = decl.disabled {
-        element.interaction.disabled = disabled;
-    }
-    if let Some(transitions) = decl.transitions {
-        element.paint.transitions = transitions;
-    }
-    if let Some(align) = decl.align {
-        element.layout.grid.align = Some(align);
+
+    fn inputs(&self) -> ComponentInputs {
+        ComponentInputs::default()
     }
 }
 
-fn finish_declare(
-    tree: &mut ElementTree,
-    id: ElementId,
-    style: &StyleFacts,
-    decl: &Decl,
-    stylesheet: &Option<StyleEnv>,
-    handlers: &[(crate::handlers::EventKind, crate::handlers::Action)],
-) {
-    let has_style = !style.role.is_none() || !style.node_id.is_none() || !style.classes.is_empty();
-    let has_decl = decl != &Decl::new();
-    if !has_style && !has_decl && stylesheet.is_none() && handlers.is_empty() {
-        return;
-    }
-    if has_style || has_decl || stylesheet.is_some() {
-        tree.set_style(
-            id,
-            has_style.then(|| style.clone()),
-            has_decl.then(|| decl.clone()),
-            stylesheet.clone(),
-        );
-    }
-    for (kind, action) in handlers {
-        tree.on(id, *kind, Rc::clone(action));
-    }
-}
-
-/// Component identity is the Rust type plus an view key.
-pub trait Component: PartialEq + 'static {
+/// Component identity is the Rust type plus a view key.
+pub trait Component: ComponentDefinition + PartialEq + 'static {
     fn view(&self, cx: &mut Cx<'_>) -> impl Into<View>;
 
     fn on_mount(&self, cx: &mut Cx<'_>) {
@@ -888,32 +1050,36 @@ pub trait Component: PartialEq + 'static {
 }
 
 trait DynComponent {
-    /// Convert, taking the sibling key the view kept outside its kind.
-    fn into_template(self: Box<Self>, key: Option<u64>) -> Box<dyn DynTemplate>;
+    fn prepare_events(&self, bindings: &mut EventBindings) -> Option<Rc<dyn DynComponent>>;
+    fn template_id(&self) -> crate::tree::template::TemplateId;
+    /// The key the declaration path used, qualified with the component's type.
+    fn key(&self, view_key: Option<u64>) -> Option<Id>;
+    fn props_fingerprint(&self) -> Option<u64>;
+    fn same_props(&self, retained: &NodeInstance) -> bool;
+    fn retained_instance(&self, view_key: Option<u64>) -> Option<NodeInstance>;
+    fn view(&self, cx: &mut Cx<'_>) -> View;
 }
 
+#[derive(Clone)]
 struct ComponentNode<C> {
     value: Rc<C>,
     /// The key the declaration path used, qualified with `C`'s type.
     key: Option<Id>,
 }
 
-impl<C: Component + 'static> ComponentNode<C> {
-    fn key_id(&self) -> Option<Id> {
-        self.key
+impl<C: Component> crate::tree::template::NodeRebuild for ComponentNode<C> {
+    fn rebuild(&self) -> View {
+        View {
+            kind: ViewKind::Component(Rc::new(ComponentNode {
+                value: Rc::clone(&self.value),
+                key: self.key,
+            })),
+            ..View::empty()
+        }
     }
 }
 
-impl<C: Component> crate::template::NodeRebuild for ComponentNode<C> {
-    fn rebuild(&self) -> Box<dyn crate::template::DynTemplate> {
-        Box::new(ComponentTemplate {
-            value: Rc::clone(&self.value),
-            key: self.key_id(),
-        })
-    }
-}
-
-impl<C: Component> crate::template::NodeHooks for ComponentNode<C> {
+impl<C: Component> crate::tree::template::NodeHooks for ComponentNode<C> {
     fn on_mount(&self, cx: &mut Cx<'_>) {
         self.value.on_mount(cx)
     }
@@ -923,76 +1089,83 @@ impl<C: Component> crate::template::NodeHooks for ComponentNode<C> {
     }
 }
 
+impl<C: Component> ComponentNode<C> {
+    fn props_fingerprint(&self) -> Option<u64> {
+        Some(hash(&TypeId::of::<C>()))
+    }
+
+    fn same_props(&self, retained: &NodeInstance) -> bool {
+        retained
+            .downcast_ref::<Self>()
+            .is_some_and(|previous| self.value.same_view(&previous.value))
+    }
+}
+
 impl<C: Component> DynComponent for ComponentNode<C> {
-    fn into_template(self: Box<Self>, key: Option<u64>) -> Box<dyn DynTemplate> {
-        Box::new(ComponentTemplate {
-            value: self.value,
-            key: key.map(|key| Id::of((TypeId::of::<C>(), key))),
+    fn prepare_events(&self, bindings: &mut EventBindings) -> Option<Rc<dyn DynComponent>> {
+        self.value.prepare_events(bindings).map(|value| {
+            Rc::new(Self {
+                value: Rc::new(value),
+                key: self.key,
+            }) as Rc<dyn DynComponent>
         })
     }
-}
 
-struct ComponentTemplate<C> {
-    value: Rc<C>,
-    key: Option<Id>,
-}
-
-impl<C: Component> ComponentTemplate<C> {
-    fn fingerprint(&self) -> u64 {
-        hash(&TypeId::of::<C>())
-    }
-}
-
-impl<C: Component> Template for ComponentTemplate<C> {
-    fn key(&self) -> Option<Id> {
-        self.key
+    fn template_id(&self) -> crate::tree::template::TemplateId {
+        TemplateId::of::<Self>()
     }
 
-    fn template_id(&self) -> crate::template::TemplateId {
-        crate::template::TemplateId::of::<Self>()
+    fn key(&self, view_key: Option<u64>) -> Option<Id> {
+        view_key
+            .map(|key| Id::of((TypeId::of::<C>(), key)))
+            .or(self.key)
     }
 
     fn props_fingerprint(&self) -> Option<u64> {
-        Some(self.fingerprint())
+        ComponentNode::props_fingerprint(self)
     }
 
-    fn same_props(&self, retained: &crate::template::NodeInstance) -> bool {
-        retained
-            .downcast_ref::<ComponentNode<C>>()
-            .is_some_and(|previous| *previous.value == *self.value)
+    fn same_props(&self, retained: &NodeInstance) -> bool {
+        ComponentNode::same_props(self, retained)
     }
 
-    fn retained_instance(&self) -> Option<crate::template::NodeInstance> {
-        let hooks = ComponentNode {
-            value: Rc::clone(&self.value),
-            key: self.key,
-        };
-        Some(crate::template::NodeInstance::with_hooks(hooks))
+    fn retained_instance(&self, view_key: Option<u64>) -> Option<NodeInstance> {
+        Some(
+            NodeInstance::with_hooks(ComponentNode {
+                value: Rc::clone(&self.value),
+                key: self
+                    .key
+                    .or_else(|| view_key.map(|key| Id::of((TypeId::of::<C>(), key)))),
+            })
+            .with_component_name(Some(std::any::type_name::<C>())),
+        )
     }
 
-    fn declare(self, cx: &mut Cx<'_>, tree: &mut ElementTree) -> ElementId {
-        self.value.view(cx).into().into_template().declare(cx, tree)
+    fn view(&self, cx: &mut Cx<'_>) -> View {
+        self.value.view(cx).into()
     }
 }
 
 impl<C: Component> From<C> for View {
     fn from(value: C) -> Self {
+        let common = value.root_attributes();
+        let identity = value.identity();
+        let mut slots = value.inputs();
+        let children = std::mem::take(&mut slots.children);
         View {
-            kind: ViewKind::Component(Box::new(ComponentNode {
+            kind: ViewKind::Component(Rc::new(ComponentNode {
                 value: Rc::new(value),
                 key: None,
             })),
-            style: StyleFacts::default(),
-            children: Vec::new(),
-            key: None,
-            handlers: Vec::new(),
-            decl: Decl::new(),
-            stylesheet: None,
+            common: Rc::new(common),
+            identity,
+            children,
+            slots,
         }
     }
 }
 
-/// Callback prop with pointer equality, so a rebuilt closure does not change props.
+/// Callback prop with pointer equality; a freshly allocated closure changes props.
 pub struct Callback<T>(Rc<dyn Fn(T)>);
 
 impl<T> Callback<T> {
@@ -1023,297 +1196,206 @@ impl<T> std::fmt::Debug for Callback<T> {
     }
 }
 
-/// Internal erased element builder.
-trait DynView {
-    /// Convert, taking the parts the view kept outside its kind.
-    fn into_template(
-        self: Box<Self>,
-        key: Option<u64>,
-        children: Vec<View>,
-        handlers: Vec<(crate::handlers::EventKind, crate::handlers::Action)>,
-    ) -> Box<dyn DynTemplate>;
+impl From<Div> for View {
+    fn from(value: Div) -> Self {
+        Self::element(value.into())
+    }
 }
 
-#[derive(Clone, Copy)]
-enum FlowKind {
-    Row,
-    Column,
-    Stack,
-    Scroll,
+impl From<Text> for View {
+    fn from(value: Text) -> Self {
+        Self::element(value.into())
+    }
 }
 
-/// A container declared around children that outlived their kind.
-struct GroupTemplate {
-    node: Option<Box<dyn DynTemplate>>,
-    key: Option<Id>,
-    handlers: Vec<(crate::handlers::EventKind, crate::handlers::Action)>,
-    children: Vec<View>,
+impl From<TextInput> for View {
+    fn from(value: TextInput) -> Self {
+        Self::element(value.into())
+    }
 }
 
-impl Template for GroupTemplate {
-    fn key(&self) -> Option<Id> {
-        self.key
+impl View {
+    fn element(value: ElementDeclaration) -> Self {
+        let mut view = View::empty();
+        view.kind = ViewKind::Element(Rc::new(value));
+        view
     }
 
-    fn declare(self, cx: &mut Cx<'_>, tree: &mut ElementTree) -> ElementId {
-        let root = match self.node {
-            Some(node) => node.build(cx, tree),
-            None => tree.declare_root(Div::new().column().into_element()),
-        };
-        let children = self
-            .children
+    /// Low-level attachment for authors implementing custom measured and painted leaves.
+    pub fn content<Description: crate::content::Content + 'static>(content: Description) -> Self {
+        Self::element(ElementDeclaration::content(content))
+    }
+}
+
+/// The retained value of a composition whose kind has one.
+///
+/// The original declaration replays through the same traversal as a full build.
+struct ViewNode {
+    declaration: View,
+    inner: NodeInstance,
+}
+
+impl NodeInstance {
+    pub(crate) fn input_channels(
+        &self,
+    ) -> impl Iterator<Item = (Option<crate::tree::slot::SlotName>, usize)> + '_ {
+        self.downcast_ref::<ViewNode>()
             .into_iter()
-            .enumerate()
-            .map(|(position, view)| view.into_template().build_at(cx, tree, position as u32))
-            .collect::<Vec<_>>();
-        if !children.is_empty() {
-            tree.children(root, children);
-        }
-        for (kind, action) in self.handlers {
-            tree.on(root, kind, action);
-        }
-        root
+            .flat_map(|view| {
+                (!view.declaration.children.is_empty())
+                    .then_some((None, view.declaration.children.len()))
+                    .into_iter()
+                    .chain(
+                        view.declaration
+                            .slots
+                            .slots
+                            .iter()
+                            .map(|(name, children)| (Some(*name), children.len())),
+                    )
+            })
     }
 }
 
-struct ElementNode<T> {
-    node: T,
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct ViewOverlay {
+    common: Rc<RootAttributes>,
+    sources: Vec<Id>,
 }
 
-impl<T> ElementNode<T> {
-    fn new(node: T) -> Self {
-        Self { node }
+impl ViewOverlay {
+    pub(crate) fn requires_root(&self) -> bool {
+        !self.common.is_empty()
+    }
+
+    pub(crate) fn apply(&self, tree: &mut ElementTree, root: ElementId) {
+        self.common.apply(tree, root);
+        tree.add_style_sources(root, &self.sources);
     }
 }
 
-impl<T> DynView for ElementNode<T>
-where
-    T: Template + 'static,
-{
-    fn into_template(
-        self: Box<Self>,
-        key: Option<u64>,
-        children: Vec<View>,
-        handlers: Vec<(crate::handlers::EventKind, crate::handlers::Action)>,
-    ) -> Box<dyn DynTemplate> {
-        Box::new(ViewTemplate {
-            node: self.node,
-            key: key.map(|key| Id::of((TypeId::of::<T>(), key))),
-            handlers,
-            children,
+impl crate::tree::template::NodeHooks for ViewNode {
+    fn on_mount(&self, cx: &mut Cx<'_>) {
+        if let Some(hooks) = self.inner.hooks() {
+            hooks.on_mount(cx);
+        }
+    }
+
+    fn on_unmount(&self, cx: &mut Cx<'_>) {
+        if let Some(hooks) = self.inner.hooks() {
+            hooks.on_unmount(cx);
+        }
+    }
+}
+
+impl crate::tree::template::NodeRebuild for ViewNode {
+    fn rebuild(&self) -> View {
+        self.declaration.clone()
+    }
+}
+
+impl View {
+    fn build_key(&self) -> Option<Id> {
+        match &self.kind {
+            #[cfg(test)]
+            ViewKind::Test(test) => test.key,
+            #[cfg(test)]
+            ViewKind::Group => self.identity.key,
+            ViewKind::Element(element) => self.identity.key.or_else(|| element.build_key()),
+            ViewKind::Component(component) => {
+                component.key(self.identity.key.map(|key| key.as_u64()))
+            }
+            ViewKind::Reactive(reactive) => self.identity.key.or(reactive.key),
+            ViewKind::Empty
+            | ViewKind::Provider(..)
+            | ViewKind::Focus(_)
+            | ViewKind::Popup(_)
+            | ViewKind::Lazy(_)
+            | ViewKind::LazyContent(_) => self.identity.key,
+        }
+    }
+
+    fn template_id(&self) -> TemplateId {
+        match &self.kind {
+            #[cfg(test)]
+            ViewKind::Test(test) => test.identity,
+            #[cfg(test)]
+            ViewKind::Group => TemplateId::of::<Children>(),
+            ViewKind::Empty => crate::tree::template::TemplateId::of::<EmptyView>(),
+            ViewKind::Focus(_) => TemplateId::of::<FocusScope>(),
+            ViewKind::Popup(_) => TemplateId::of::<Popup>(),
+            ViewKind::Lazy(_) => TemplateId::of::<LazyDeclaration>(),
+            ViewKind::LazyContent(_) => TemplateId::of::<LazyContent>(),
+            ViewKind::Element(element) => element.template_id(),
+            ViewKind::Component(component) => component.template_id(),
+            ViewKind::Reactive(reactive) => reactive.template_id(),
+            ViewKind::Provider(..) => crate::tree::template::TemplateId::of::<ProviderView>(),
+        }
+    }
+
+    fn props_fingerprint(&self) -> Option<u64> {
+        match &self.kind {
+            #[cfg(test)]
+            ViewKind::Test(test) => test.props,
+            ViewKind::Component(component) => component.props_fingerprint(),
+            ViewKind::Reactive(reactive) => reactive.props_fingerprint(),
+            ViewKind::LazyContent(_) => Some(0),
+            _ => None,
+        }
+    }
+
+    fn same_props(&self, retained: &NodeInstance) -> bool {
+        if !self.has_composition_style() {
+            return self.inner_same_props(retained);
+        }
+        retained.downcast_ref::<ViewNode>().is_some_and(|previous| {
+            previous.declaration.common == self.common
+                && previous.declaration.identity == self.identity
+                && previous.declaration.children == self.children
+                && previous.declaration.slots == self.slots
+                && self.inner_same_props(&previous.inner)
+        })
+    }
+
+    fn retained_instance(&self) -> Option<NodeInstance> {
+        let inner = self.inner_retained()?;
+        let instance = if self.has_composition_style() {
+            let component_name = inner.component_name();
+            NodeInstance::with_hooks(ViewNode {
+                declaration: self.clone(),
+                inner,
+            })
+            .with_component_name(component_name)
+        } else {
+            inner
+        };
+        Some(if self.common.interaction.handlers.is_empty() {
+            instance
+        } else {
+            instance.without_rebuild()
         })
     }
 }
 
-struct ViewTemplate<T> {
-    node: T,
-    children: Vec<View>,
-    key: Option<Id>,
-    handlers: Vec<(crate::handlers::EventKind, crate::handlers::Action)>,
-}
-
-impl<T: Template + 'static> Template for ViewTemplate<T> {
-    fn key(&self) -> Option<Id> {
-        self.key
-    }
-
-    fn declare(self, cx: &mut Cx<'_>, tree: &mut ElementTree) -> ElementId {
-        let root = self.node.declare(cx, tree);
-        let children = self
-            .children
-            .into_iter()
-            .enumerate()
-            .map(|(position, child)| child.into_template().build_at(cx, tree, position as u32))
-            .collect::<Vec<_>>();
-        if !children.is_empty() {
-            tree.children(root, children);
-        }
-        for (kind, action) in self.handlers {
-            tree.on(root, kind, action);
-        }
-        root
+impl Keyed for View {
+    fn identity_mut(&mut self) -> &mut Identity {
+        &mut self.identity
     }
 }
 
-macro_rules! view_builder {
-    ($name:ident) => {
-        impl ViewBuilder for $name {
-            fn view_mut(&mut self) -> &mut View {
-                &mut self.view
-            }
-
-            fn child(mut self, child: impl Into<View>) -> Self {
-                self.view = self.view.child(child);
-                self
-            }
-        }
-
-        impl From<$name> for View {
-            fn from(mut value: $name) -> Self {
-                let mut view = std::mem::take(&mut value.view);
-                let root = <$name as PrimitiveBuilder>::primitive(value);
-                view.kind = ViewKind::Element(Box::new(ElementNode::new(root)));
-                view
-            }
-        }
-    };
-}
-
-trait PrimitiveBuilder: Sized {
-    fn primitive(self) -> Box<dyn DynTemplate>;
-}
-
-pub struct DivView {
-    view: View,
-    flow: FlowKind,
-}
-
-impl DivView {
-    fn new(flow: FlowKind) -> Self {
-        Self {
-            view: View::empty(),
-            flow,
-        }
+impl ParentElement for Children {
+    fn push_child(&mut self, child: Child) {
+        self.push(child);
     }
 }
 
-impl PrimitiveBuilder for DivView {
-    fn primitive(self) -> Box<dyn DynTemplate> {
-        let mut node = Div::new();
-        node = match self.flow {
-            FlowKind::Row => node.row(),
-            FlowKind::Column => node.column(),
-            FlowKind::Stack => node.stack(),
-            FlowKind::Scroll => node.row().clip(Clip {
-                x: Overflow::Scroll,
-                y: Overflow::Scroll,
-            }),
-        };
-        Box::new(node)
+impl ParentElement for ComponentInputs {
+    fn push_child(&mut self, child: Child) {
+        self.children.push(child);
     }
 }
 
-view_builder!(DivView);
-
-pub struct TextView {
-    view: View,
-    content: String,
-}
-
-impl TextView {
-    fn new(content: impl Into<String>) -> Self {
-        Self {
-            view: View::empty(),
-            content: content.into(),
-        }
-    }
-}
-
-impl PrimitiveBuilder for TextView {
-    fn primitive(self) -> Box<dyn DynTemplate> {
-        Box::new(crate::element::text(self.content))
-    }
-}
-
-view_builder!(TextView);
-
-pub struct ButtonView {
-    view: View,
-    label: String,
-}
-
-impl ButtonView {
-    fn new(label: impl Into<String>) -> Self {
-        Self {
-            view: View::empty(),
-            label: label.into(),
-        }
-    }
-
-    pub fn primary(self) -> Self {
-        self.role(Role::BUTTON).class("primary")
-    }
-
-    pub fn ghost(self) -> Self {
-        self.role(Role::BUTTON).class("ghost")
-    }
-
-    pub fn on_click(mut self, handler: impl Fn() + 'static) -> Self {
-        self.view.on_click(Rc::new(handler));
-        self
-    }
-}
-
-impl PrimitiveBuilder for ButtonView {
-    fn primitive(self) -> Box<dyn DynTemplate> {
-        Box::new(Div::new().row().child(crate::element::text(self.label)))
-    }
-}
-
-view_builder!(ButtonView);
-
-pub struct TextFieldView {
-    view: View,
-}
-
-impl TextFieldView {
-    fn new() -> Self {
-        Self {
-            view: View::empty(),
-        }
-    }
-
-    pub fn text(self, _value: impl Into<String>) -> Self {
-        self.role(Role::TEXTBOX)
-    }
-
-    pub fn placeholder(self, _text: impl Into<String>) -> Self {
-        self.role(Role::TEXTBOX)
-    }
-
-    pub fn on_input(self, _handler: impl Fn(String) + 'static) -> Self {
-        self.role(Role::TEXTBOX)
-    }
-}
-
-impl PrimitiveBuilder for TextFieldView {
-    fn primitive(self) -> Box<dyn DynTemplate> {
-        Box::new(Div::new().row())
-    }
-}
-
-view_builder!(TextFieldView);
-
-pub struct ProviderView {
-    view: View,
-    provider: Provider,
-    child: Option<View>,
-}
-
-impl ViewBuilder for ProviderView {
-    fn view_mut(&mut self) -> &mut View {
-        &mut self.view
-    }
-
-    fn child(mut self, child: impl Into<View>) -> Self {
-        self.child = Some(child.into());
-        self
-    }
-}
-
-impl From<ProviderView> for View {
-    fn from(mut value: ProviderView) -> Self {
-        let mut view = std::mem::take(&mut value.view);
-        view.kind = ViewKind::Provider(value.provider, Box::new(value.child.unwrap_or_default()));
-        view
-    }
-}
-
-/// One view root, consumed by the runtime's reconciler.
-pub trait Application: Sized + 'static {
-    fn view(&self, cx: &mut Cx<'_>) -> impl Into<View>;
-
-    fn on_close(&self) -> bool {
-        true
+impl Slotted for ComponentInputs {
+    fn push_slot(&mut self, name: crate::tree::slot::SlotName, child: Child) {
+        self.push(name, child);
     }
 }

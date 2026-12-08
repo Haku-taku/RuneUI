@@ -1,0 +1,43 @@
+.page {
+    padding: 24px;
+    gap: 16px;
+    background-color: #eef1f6;
+    color: #172033;
+    overflow-y: auto;
+    overflow-x: hidden;
+    font-size: 15px;
+}
+.title { font-size: 25px; font-weight: 600; }
+.muted { color: #526078; font-size: 14px; }
+.columns { gap: 22px; flex-shrink: 0; }
+.field { flex: 1 1 0; min-width: 0; gap: 8px; }
+.label { font-weight: 600; }
+.actions { gap: 12px; flex-shrink: 0; }
+.action {
+    padding: 10px 16px;
+    border: 1px solid #64748b;
+    border-radius: 8px;
+    background-color: #ffffff;
+    cursor: pointer;
+}
+.action:hover { background-color: #e0e7ff; }
+.action:active { background-color: #c7d2fe; }
+.input {
+    width: 100%;
+    min-width: 0;
+    height: 46px;
+    flex-shrink: 0;
+    box-sizing: border-box;
+    padding: 10px 12px;
+    border: 1px solid #94a3b8;
+    border-radius: 8px;
+    background-color: #ffffff;
+    color: #172033;
+    font-size: 17px;
+    line-height: 24px;
+    overflow: hidden;
+    cursor: text;
+}
+.input:focus { border-color: #4f46e5; outline: 2px solid #4f46e5; outline-offset: 2px; }
+.multiline { height: 142px; overflow-wrap: break-word; }
+.checklist { font-size: 14px; line-height: 23px; flex-shrink: 0; }

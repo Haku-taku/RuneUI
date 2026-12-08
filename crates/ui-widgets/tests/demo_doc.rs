@@ -3,8 +3,8 @@
 //! into an empty editor — are exercised here.
 
 use ui_core::Id;
-use ui_core::change::Change;
-use ui_core::geom::Color;
+use ui_core::foundation::geom::Color;
+use ui_core::input::change::Change;
 use ui_platform::{App, AppLoop, Element};
 
 const DOC: Id = Id::str("demo");
@@ -85,7 +85,7 @@ fn pasting_the_demo_document_into_an_empty_editor_renders() {
         &["Noto Sans", "DejaVu Sans"],
     );
     loop_.build_with_dt((640, 900), None, 0.016);
-    let at = ui_core::geom::Point::new(20.0, 20.0);
+    let at = ui_core::foundation::geom::Point::new(20.0, 20.0);
     loop_.dispatch(ui_core::Event::PointerPressed {
         pos: at,
         button: ui_core::PointerButton::Primary,
@@ -95,7 +95,7 @@ fn pasting_the_demo_document_into_an_empty_editor_renders() {
         button: ui_core::PointerButton::Primary,
     });
     loop_.dispatch(ui_core::Event::Paste(
-        ui_core::clipboard::ClipboardContent::Text(demo()),
+        ui_core::input::clipboard::ClipboardContent::Text(demo()),
     ));
     assert!(
         loop_.app_mut().source.contains("分布式"),
@@ -150,7 +150,7 @@ fn the_demo_documents_ime_surrounding_text_fits_one_request() {
         &["Noto Sans", "DejaVu Sans"],
     );
     loop_.build_with_dt((640, 900), None, 0.016);
-    let at = ui_core::geom::Point::new(24.0, 24.0);
+    let at = ui_core::foundation::geom::Point::new(24.0, 24.0);
     loop_.dispatch(ui_core::Event::PointerPressed {
         pos: at,
         button: ui_core::PointerButton::Primary,

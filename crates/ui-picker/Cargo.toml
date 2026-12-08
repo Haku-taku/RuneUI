@@ -8,7 +8,10 @@ license.workspace = true
 path = "src/picker.rs"
 
 [dependencies]
+log = "0.4"
 ui-core = { path = "../ui-core" }
+ui-css = { workspace = true }
+ui-css-macro = { path = "../ui-css-macro" }
 ui-design = { path = "../ui-design" }
 ui-i18n = { workspace = true }
 ui-platform = { path = "../ui-platform" }
@@ -18,8 +21,4 @@ ui-widgets = { path = "../ui-widgets" }
 [dev-dependencies]
 # The demo opens a real window; which backend that is depends on the target, and the choice
 # lives in `ui-host`. The file-type icons are the picker's whole point, so the feature is on.
-log = "0.4"
 ui-host = { path = "../ui-host", features = ["file-icons"] }
-ui-widgets-fluent = { path = "../ui-widgets-fluent" }
-ui-widgets-glass = { path = "../ui-widgets-glass" }
-ui-widgets-md3 = { path = "../ui-widgets-md3" }

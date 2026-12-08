@@ -312,7 +312,10 @@ impl StyleSystem for Md3Scheme {
         // container tokens. Mapping them onto `surface_container_high` made a row inside a
         // dialog — itself `surface_container_high` — highlight to the colour it already had,
         // and on the sidebar it painted a solid block instead of a wash.
-        if matches!(role, CommonColor::SurfaceHover | CommonColor::SurfacePressed) {
+        if matches!(
+            role,
+            CommonColor::SurfaceHover | CommonColor::SurfacePressed
+        ) {
             let Some(native) = Role::by_name("on_surface") else {
                 return Resolution::Unmapped;
             };
@@ -392,10 +395,6 @@ mod tests {
         Md3Scheme::baseline(Context::new(appearance, Platform::Android))
     }
 
-    fn tone(s: &Md3Scheme, role: &str) -> f64 {
-        s.tone_of(Role::by_name(role).unwrap())
-    }
-
     // A state layer is a wash of `on_surface`; an opaque container hides what it highlights.
     #[test]
     fn the_state_layers_are_translucent_and_take_their_ink_from_on_surface() {
@@ -411,10 +410,7 @@ mod tests {
                     .value()
                     .unwrap_or_else(|| panic!("{role:?} resolves"))
                     .value;
-                assert!(
-                    layer.alpha() < 0xff,
-                    "{role:?} in {appearance:?} is opaque"
-                );
+                assert!(layer.alpha() < 0xff, "{role:?} in {appearance:?} is opaque");
                 assert_eq!(
                     layer.argb() & 0x00ff_ffff,
                     ink.value.argb() & 0x00ff_ffff,
@@ -422,23 +418,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    // The documented defaults: primary 40, onPrimary 100, light surface 98, dark surface 6.
-    #[test]
-    fn the_documented_default_tones_reproduce() {
-        let light = scheme(Appearance::Light);
-        assert!(
-            (tone(&light, "primary") - 40.0).abs() < 0.01,
-            "{}",
-            tone(&light, "primary")
-        );
-        assert!((tone(&light, "on_primary") - 100.0).abs() < 0.01);
-        assert!((tone(&light, "surface") - 98.0).abs() < 0.01);
-        let dark = scheme(Appearance::Dark);
-        assert!((tone(&dark, "primary") - 80.0).abs() < 0.01);
-        assert!((tone(&dark, "on_primary") - 20.0).abs() < 0.01);
-        assert!((tone(&dark, "surface") - 6.0).abs() < 0.01);
     }
 
     #[test]

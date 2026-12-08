@@ -1,6 +1,6 @@
 //! A long list declares the rows its viewport shows, not the rows it holds.
 
-use ui_core::{Decl, Id, NodeKind, SizeClass, geom};
+use ui_core::{Decl, Id, NodeKind, SizeClass, foundation::geom};
 use ui_platform::{App, AppLoop, Element, OffscreenTarget};
 use ui_widgets::{RowWindow, Scroll};
 

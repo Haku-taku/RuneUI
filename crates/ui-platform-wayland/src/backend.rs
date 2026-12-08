@@ -7,19 +7,22 @@ use std::cell::RefCell;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ui_platform::clipboard::{ClipboardCopy, ClipboardKind};
 use ui_platform::file_operation::FileOperator;
-use ui_platform::host::{Backend, PresentationOptions, SurfaceHandle};
+use ui_platform::host::{
+    Backend, HostExtension, HostExtensionEntry, PresentationOptions, SurfaceHandle,
+};
 use ui_platform::hotkeys::{GlobalHotkeys, NoGlobalHotkeys};
 use ui_platform::ipc::Channel;
 use ui_platform::output::OutputInfo;
-use ui_platform::thumbnails::Thumbnailer;
 use ui_platform::session::SessionOptions;
+use ui_platform::thumbnails::Thumbnailer;
 use ui_platform::transfer::SelectionReader;
 use ui_platform::tray::{Icon, TrayEvent, TrayHandle, TrayId};
 use ui_platform::window::SurfaceSpec;
+use ui_webview::{WebViewHost, WebViewService};
 
 use crate::clipboard_host::ClipboardHost;
 use crate::ipc::{ServerState, UnixChannel};
@@ -28,8 +31,17 @@ use crate::session::Presenter;
 use crate::tray::{SniTrayIcon, TrayQueue};
 use crate::window::WindowError;
 
+#[derive(Clone, Copy, Debug)]
+enum WebViewBackend {
+    Auto,
+    Wpe,
+    Cef,
+}
+
 /// Surfaces and services on one compositor connection.
 pub struct WaylandBackend {
+    webviews: Option<Rc<dyn WebViewHost>>,
+    webviews_opened: bool,
     link: WaylandLink,
     /// Absent when the compositor has no data-device manager.
     clipboard: Option<ClipboardHost>,
@@ -59,9 +71,37 @@ impl ui_platform::jobs::Waker for EventfdWaker {
     }
 }
 
+struct WebViewRuntime(Rc<dyn WebViewHost>);
+
+impl HostExtension for WebViewRuntime {
+    fn pump(&self) {
+        self.0.pump();
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.0.next_deadline()
+    }
+
+    fn close_all(&self) {
+        self.0.close_all();
+    }
+
+    fn is_idle(&self) -> bool {
+        self.0.is_idle()
+    }
+}
+
 impl WaylandBackend {
+    /// Install a browser producer; the portable host owns pumping and shutdown.
+    pub fn with_webviews(mut self, webviews: Rc<dyn WebViewHost>) -> Self {
+        self.webviews = Some(webviews);
+        self.webviews_opened = true;
+        self
+    }
+
     /// Connect to the compositor, taking the clipboard for the process.
     pub fn connect() -> Result<Self, WindowError> {
+        run_cef_subprocess_if_requested()?;
         let link = WaylandLink::connect()?;
         let clipboard = ClipboardHost::connect(&link)?;
         // Without it jobs still run; the loop hears about them on its next turn, and
@@ -73,6 +113,8 @@ impl WaylandBackend {
         .ok()
         .map(Arc::new);
         Ok(Self {
+            webviews: None,
+            webviews_opened: false,
             link,
             clipboard,
             channel: None,
@@ -82,6 +124,99 @@ impl WaylandBackend {
             wake,
             tray_events: Arc::new(std::sync::Mutex::new(Vec::new())),
         })
+    }
+
+    /// The browser service configured for this connection, if one opened.
+    pub fn webviews(&mut self) -> Option<Rc<dyn WebViewHost>> {
+        if !self.webviews_opened {
+            self.webviews_opened = true;
+            self.open_webviews();
+        }
+        self.webviews.clone()
+    }
+
+    fn open_webviews(&mut self) {
+        let requested = match std::env::var("UI_WEBVIEW_BACKEND").as_deref() {
+            Ok("auto") => WebViewBackend::Auto,
+            Ok("wpe") => WebViewBackend::Wpe,
+            Ok("cef") => WebViewBackend::Cef,
+            Err(std::env::VarError::NotPresent) => WebViewBackend::Wpe,
+            Ok(value) => {
+                log::warn!("UI_WEBVIEW_BACKEND={value:?} is invalid; expected auto, wpe or cef");
+                return;
+            }
+            Err(error) => {
+                log::warn!("UI_WEBVIEW_BACKEND is not valid Unicode: {error}");
+                return;
+            }
+        };
+        let opened = match requested {
+            WebViewBackend::Auto => self.open_wpe() || self.open_cef(),
+            WebViewBackend::Wpe => self.open_wpe(),
+            WebViewBackend::Cef => self.open_cef(),
+        };
+        if !opened {
+            log::warn!(
+                "no webview backend is available for {requested:?}; install wpewebkit or provide a CEF runtime"
+            );
+        }
+    }
+
+    #[cfg(feature = "webview-wpe")]
+    fn open_wpe(&mut self) -> bool {
+        let Some(wake) = <Self as Backend>::waker(self) else {
+            log::warn!("WPE webviews unavailable: host wake descriptor is absent");
+            return false;
+        };
+        match ui_webview_wpe::WpeOptions::discover()
+            .and_then(|options| ui_webview_wpe::WpeWebViews::open(options, wake))
+        {
+            Ok(webviews) => {
+                self.webviews = Some(webviews);
+                true
+            }
+            Err(error) => {
+                log::warn!("WPE webviews unavailable: {error}");
+                false
+            }
+        }
+    }
+
+    #[cfg(not(feature = "webview-wpe"))]
+    fn open_wpe(&mut self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "webview-cef")]
+    fn open_cef(&mut self) -> bool {
+        let Some(wake) = <Self as Backend>::waker(self) else {
+            log::warn!("CEF webviews unavailable: host wake descriptor is absent");
+            return false;
+        };
+        match ui_webview_cef::CefOptions::discover().and_then(|mut options| {
+            if self.cpu_presenter {
+                options.rendering = ui_webview_cef::CefRendering::Software;
+            }
+            #[cfg(not(feature = "gpu"))]
+            {
+                options.rendering = ui_webview_cef::CefRendering::Software;
+            }
+            ui_webview_cef::CefWebViews::open(options, wake)
+        }) {
+            Ok(webviews) => {
+                self.webviews = Some(webviews);
+                true
+            }
+            Err(error) => {
+                log::warn!("CEF webviews unavailable: {error}");
+                false
+            }
+        }
+    }
+
+    #[cfg(not(feature = "webview-cef"))]
+    fn open_cef(&mut self) -> bool {
+        false
     }
 
     /// Present every surface through the CPU rasterizer (no GPU needed).
@@ -124,7 +259,31 @@ impl WaylandBackend {
     }
 }
 
+#[cfg(feature = "webview-cef")]
+fn run_cef_subprocess_if_requested() -> Result<(), WindowError> {
+    match ui_webview_cef::execute_subprocess_if_requested()
+        .map_err(|error| WindowError::Protocol(format!("CEF subprocess: {error}")))?
+    {
+        Some(code) => std::process::exit(code),
+        None => Ok(()),
+    }
+}
+
+#[cfg(not(feature = "webview-cef"))]
+fn run_cef_subprocess_if_requested() -> Result<(), WindowError> {
+    Ok(())
+}
+
 impl Backend for WaylandBackend {
+    fn extensions(&mut self) -> Vec<HostExtensionEntry> {
+        let Some(webviews) = self.webviews() else {
+            return Vec::new();
+        };
+        let service = Rc::new(WebViewService::new(Rc::clone(&webviews)));
+        let lifecycle = Rc::new(WebViewRuntime(webviews));
+        vec![HostExtensionEntry::with_service(service, lifecycle)]
+    }
+
     fn capabilities(&self) -> ui_platform::app::Capabilities {
         ui_platform::app::Capabilities {
             popup: true,
@@ -219,9 +378,7 @@ impl Backend for WaylandBackend {
     /// The filesystem is the process's own: a directory reads the same on every backend in
     /// this workspace, so the provider is `std::fs` rather than a Wayland object.
     fn file_listing(&mut self) -> Option<Box<dyn ui_platform::listing::DirectoryLister>> {
-        Some(Box::new(
-            ui_platform::listing::FsDirectoryLister::dotfiles(),
-        ))
+        Some(Box::new(ui_platform::listing::FsDirectoryLister::dotfiles()))
     }
 
     fn file_operator(&mut self) -> Option<Box<dyn FileOperator>> {

@@ -3,8 +3,8 @@
 //! The renderer has no `match` on effect kinds: a pass is a separable convolution plus a
 //! colour matrix, and every effect is expressed with those two.
 
-use ui_core::draw::Sampling;
-use ui_core::effect::{ColorMatrix, Effect};
+use ui_core::render::draw::Sampling;
+use ui_core::render::effect::{ColorMatrix, Effect};
 
 use crate::device::{Device, TextureId};
 use crate::error::GpuError;
@@ -144,7 +144,7 @@ pub(crate) fn copy(
     src: TextureId,
     width: u32,
     height: u32,
-    bounds: ui_core::geom::Rect,
+    bounds: ui_core::foundation::geom::Rect,
     format: TargetFormat,
 ) -> Result<TextureId, GpuError> {
     let dest = ensure_target(&mut scratch.output, device, width, height, format)?;
@@ -182,7 +182,7 @@ pub(crate) fn run(
     src: TextureId,
     width: u32,
     height: u32,
-    bounds: ui_core::geom::Rect,
+    bounds: ui_core::foundation::geom::Rect,
     format: TargetFormat,
     effects: &[Effect],
     mips: bool,
@@ -196,7 +196,7 @@ pub(crate) fn run(
         return Ok(src);
     }
     let dest = ensure_target(&mut scratch.output, device, width, height, format)?;
-    let to_i32 = |r: ui_core::geom::Rect| device_scissor(r, 1.0);
+    let to_i32 = |r: ui_core::foundation::geom::Rect| device_scissor(r, 1.0);
     // Filtering and compositing stop at the layer bounds; the rest must stay transparent.
     // The destination is cleared first: a shrunk layer must not keep texels outside `bounds`.
     let area = to_i32(bounds);

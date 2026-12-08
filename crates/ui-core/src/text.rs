@@ -1,7 +1,22 @@
 //! Styled text: a paragraph is a list of runs, not one string with one style.
 
-use crate::geom::{Color, Size};
-use crate::id::Id;
+pub mod formula;
+pub mod grapheme;
+pub mod text_input;
+pub mod transition;
+pub mod variant;
+mod word;
+
+pub use transition::{TextMetrics, TextProperty, TextState, TextTransitions};
+pub use variant::{
+    FontVariantCaps, FontVariantEastAsian, FontVariantLigatures, FontVariantNumeric,
+    FontVariantPosition,
+};
+
+use crate::foundation::geom::{Color, Size};
+use crate::foundation::id::Id;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 /// Requested font weight, CSS 1..=1000.
 ///
@@ -28,11 +43,35 @@ pub enum FontStyle {
     Italic,
 }
 
+/// CSS `font-kerning`: whether the face's `kern` feature applies.
+///
+/// `Auto` leaves the shaper's default alone; `Normal` and `None` state the feature
+/// explicitly. A `font-feature-settings` switch for `kern` wins over this value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FontKerning {
+    #[default]
+    Auto,
+    Normal,
+    None,
+}
+
+impl FontKerning {
+    /// Apply this value to the run's feature list without overriding an explicit `kern`.
+    pub fn features(self, features: Features) -> Features {
+        let value = match self {
+            Self::Auto => return features,
+            Self::Normal => 1,
+            Self::None => 0,
+        };
+        features.with_defaults(&[FontFeature::new(*b"kern", value)])
+    }
+}
+
 /// Visual style of one run.
 ///
 /// Rich text (Markdown/HTML/XML) reduces to many runs sharing a small set of styles, so
 /// this is the unit to grow: adding weight or underline happens here, not in new fields.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TextStyle {
     pub size: f32,
     /// Font weight; `REGULAR` for normal text.
@@ -52,6 +91,10 @@ pub struct TextStyle {
     ///
     /// It goes after the last cluster too, which is how CSS counts it in the line box.
     pub letter_spacing: f32,
+    /// Extra advance after every U+0020/U+00A0 word separator, in pixels: CSS `word-spacing`.
+    pub word_spacing: f32,
+    /// The line box this run asks for: CSS `line-height`.
+    pub line_height: LineHeight,
     /// Ink drawn around each glyph's outline, for text that has to read on any picture.
     pub outline: GlyphOutline,
 }
@@ -96,6 +139,8 @@ impl TextStyle {
             variations: Variations::NONE,
             features: Features::NONE,
             letter_spacing: 0.0,
+            word_spacing: 0.0,
+            line_height: LineHeight::Normal,
             outline: GlyphOutline::NONE,
         }
     }
@@ -143,7 +188,7 @@ impl TextStyle {
     }
 
     /// Builder: OpenType features for this run.
-    pub const fn features(mut self, features: Features) -> Self {
+    pub fn features(mut self, features: Features) -> Self {
         self.features = features;
         self
     }
@@ -151,6 +196,18 @@ impl TextStyle {
     /// Builder: extra advance after every cluster, in pixels.
     pub const fn tracking(mut self, spacing: f32) -> Self {
         self.letter_spacing = spacing;
+        self
+    }
+
+    /// Builder: extra advance after every U+0020/U+00A0 word separator, in pixels.
+    pub const fn word_spacing(mut self, spacing: f32) -> Self {
+        self.word_spacing = spacing;
+        self
+    }
+
+    /// Builder: the line box this run asks for.
+    pub const fn line_height(mut self, height: LineHeight) -> Self {
+        self.line_height = height;
         self
     }
 }
@@ -161,9 +218,50 @@ impl Default for TextStyle {
     }
 }
 
+/// CSS `line-height`: how tall the line box a run sits in must be.
+///
+/// A factor stays a factor through inheritance, so a child run multiplies its own
+/// size; a pixel value is already absolute. `Normal` keeps the face's own metrics.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum LineHeight {
+    #[default]
+    Normal,
+    /// A multiple of the run's own font size, the CSS `<number>` form.
+    Factor(f32),
+    /// An absolute height in pixels, the CSS `<length>` form.
+    Px(f32),
+}
+
+impl LineHeight {
+    /// The factor form, clamped at zero because CSS rejects a negative height.
+    pub fn factor(value: f32) -> Self {
+        Self::Factor(value.max(0.0))
+    }
+
+    /// The absolute form, clamped at zero because CSS rejects a negative height.
+    pub fn px(value: f32) -> Self {
+        Self::Px(value.max(0.0))
+    }
+
+    /// The used line box for a run of `size`, given the face's natural height.
+    pub fn resolve(self, size: f32, natural: f32) -> f32 {
+        match self {
+            Self::Normal => natural.max(0.0),
+            Self::Factor(factor) => (factor * size).max(0.0),
+            Self::Px(px) => px.max(0.0),
+        }
+    }
+}
+
+impl From<f32> for LineHeight {
+    fn from(value: f32) -> Self {
+        Self::factor(value)
+    }
+}
+
 /// A family a run can ask for: a name, or the platform's generic slot for a class.
 ///
-/// `&'static str` keeps `TextStyle` copyable and the cache key cheap; families are
+/// `&'static str` keeps `Family` copyable and the cache key cheap; families are
 /// compile-time constants, never user data. Mainline engines carry the same pair —
 /// Flutter `fontFamily` / `fontFamilyFallback`, GPUI `font_family`, egui `FontFamily`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -172,6 +270,12 @@ pub enum Family {
     Generic(GenericFamily),
     /// A named family, resolved by the provider (system or registered).
     Named(&'static str),
+}
+
+impl From<GenericFamily> for Family {
+    fn from(family: GenericFamily) -> Self {
+        Self::Generic(family)
+    }
 }
 
 impl Default for Family {
@@ -256,60 +360,143 @@ impl Variations {
     }
 }
 
-/// At most `CAPACITY` OpenType feature switches for one run, as `(tag, value)` pairs.
-///
-/// Mainline engines carry a list here (Flutter `fontFeatures`, GPUI `FontFeatures`); a
-/// fixed capacity keeps `TextStyle` copyable, which per-span styles depend on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Features {
-    settings: [Option<([u8; 4], u32)>; FEATURE_CAPACITY],
+/// One OpenType feature switch, as CSS `font-feature-settings` states it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FontFeature {
+    pub tag: [u8; 4],
+    pub value: u32,
 }
 
-/// Feature switches one run can carry.
-pub const FEATURE_CAPACITY: usize = 4;
+impl FontFeature {
+    pub const fn new(tag: [u8; 4], value: u32) -> Self {
+        Self { tag, value }
+    }
+}
+
+/// The OpenType feature switches one run carries.
+///
+/// `font-feature-settings` states them directly; `font-kerning` and the
+/// `font-variant-*` longhands merge into the same list, with an explicit tag
+/// winning over the derived switch.
+///
+/// The list is immutable and shared: compile-time CSS points at a static slice, while
+/// runtime sheets share one allocation. `NONE` stays const so `TextStyle::new` is const.
+#[derive(Clone, Debug, Default)]
+pub struct Features {
+    items: Option<FeatureItems>,
+}
+
+#[derive(Clone, Debug)]
+enum FeatureItems {
+    Static(&'static [FontFeature]),
+    Shared(Arc<[FontFeature]>),
+}
+
+const TABULAR_ITEMS: &[FontFeature] = &[FontFeature::new(*b"tnum", 1)];
+const NO_LIGATURE_ITEMS: &[FontFeature] =
+    &[FontFeature::new(*b"calt", 0), FontFeature::new(*b"liga", 0)];
 
 impl Features {
-    pub const CAPACITY: usize = FEATURE_CAPACITY;
     /// The shaper's own defaults.
-    pub const NONE: Self = Self {
-        settings: [None; FEATURE_CAPACITY],
-    };
+    pub const NONE: Self = Self { items: None };
     /// `tnum`: digits take one advance, so columns line up.
-    pub const TABULAR: Self = Self::NONE.set(*b"tnum", 1);
+    pub const TABULAR: Self = Self::from_static(TABULAR_ITEMS);
     /// `calt`/`liga` off: no contextual or standard ligatures.
-    pub const NO_LIGATURES: Self = Self::NONE.set(*b"calt", 0).set(*b"liga", 0);
+    pub const NO_LIGATURES: Self = Self::from_static(NO_LIGATURE_ITEMS);
 
-    /// Builder: set `tag` to `value`; a full set ignores the extra setting.
-    pub const fn set(mut self, tag: [u8; 4], value: u32) -> Self {
-        let mut i = 0;
-        while i < Self::CAPACITY {
-            match self.settings[i] {
-                Some((t, _)) if same_tag(t, tag) => {
-                    self.settings[i] = Some((tag, value));
-                    return self;
-                }
-                None => {
-                    self.settings[i] = Some((tag, value));
-                    return self;
-                }
-                Some(_) => i += 1,
+    /// A list embedded in the binary, typically by the `css!` macro.
+    pub const fn from_static(items: &'static [FontFeature]) -> Self {
+        if items.is_empty() {
+            Self::NONE
+        } else {
+            Self {
+                items: Some(FeatureItems::Static(items)),
             }
         }
-        self
     }
 
-    /// The switches in effect, in the order they were set.
-    pub fn iter(&self) -> impl Iterator<Item = ([u8; 4], u32)> + '_ {
-        self.settings.iter().flatten().copied()
+    /// A list parsed at runtime; the allocation is shared by every clone.
+    pub fn from_vec(items: Vec<FontFeature>) -> Self {
+        if items.is_empty() {
+            Self::NONE
+        } else {
+            Self {
+                items: Some(FeatureItems::Shared(items.into())),
+            }
+        }
+    }
+
+    /// Builder: set `tag` to `value`, replacing an earlier setting in place.
+    pub fn with(self, tag: [u8; 4], value: u32) -> Self {
+        let mut items = self.as_slice().to_vec();
+        set_feature(&mut items, tag, value);
+        Self::from_vec(items)
+    }
+
+    /// The switches in effect, in the order they were first set.
+    pub fn iter(&self) -> impl Iterator<Item = FontFeature> + '_ {
+        self.as_slice().iter().copied()
+    }
+
+    /// Add `defaults` in order, skipping a tag the list already states.
+    ///
+    /// A higher-level property such as `font-variant-caps` uses this:
+    /// `font-feature-settings` is the low-level override, so an explicitly stated
+    /// tag wins. The input is returned unchanged when every tag is present.
+    pub fn with_defaults(self, defaults: &[FontFeature]) -> Self {
+        if defaults
+            .iter()
+            .all(|default| self.iter().any(|feature| feature.tag == default.tag))
+        {
+            return self;
+        }
+        let mut items = self.as_slice().to_vec();
+        for &default in defaults {
+            if !items.iter().any(|feature| feature.tag == default.tag) {
+                items.push(default);
+            }
+        }
+        Self::from_vec(items)
+    }
+
+    pub fn as_slice(&self) -> &[FontFeature] {
+        match &self.items {
+            None => &[],
+            Some(FeatureItems::Static(items)) => items,
+            Some(FeatureItems::Shared(items)) => items,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.settings.iter().all(Option::is_none)
+        self.items.is_none()
     }
 }
 
-const fn same_tag(a: [u8; 4], b: [u8; 4]) -> bool {
-    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+fn set_feature(items: &mut Vec<FontFeature>, tag: [u8; 4], value: u32) {
+    match items.iter_mut().find(|feature| feature.tag == tag) {
+        Some(feature) => feature.value = value,
+        None => items.push(FontFeature::new(tag, value)),
+    }
+}
+
+impl From<Vec<FontFeature>> for Features {
+    fn from(items: Vec<FontFeature>) -> Self {
+        Self::from_vec(items)
+    }
+}
+
+impl PartialEq for Features {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for Features {}
+
+impl Hash for Features {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
 }
 
 /// Object replacement character: the byte an atom occupies in the flattened text.
@@ -368,7 +555,7 @@ pub struct AtomBox {
     pub baseline: f32,
     pub align: VerticalAlign,
     /// What to paint inside the box; `None` is a hole the painter fills with a placeholder.
-    pub object: Option<crate::math::InlineObject>,
+    pub object: Option<crate::text::formula::InlineObject>,
     /// A child node laid out inside this box, instead of an object the text pass paints.
     ///
     /// Layout measures the child at the text block's width and gives the atom its size and
@@ -408,7 +595,7 @@ impl AtomBox {
     }
 
     /// Builder: fill this atom with `object`, taking its size and baseline from it.
-    pub fn object(mut self, object: crate::math::InlineObject) -> Self {
+    pub fn object(mut self, object: crate::text::formula::InlineObject) -> Self {
         self.size = object.size();
         self.baseline = object.baseline();
         self.object = Some(object);
@@ -439,6 +626,145 @@ pub enum TextAlign {
     Justify,
 }
 
+/// `white-space`: whether a block breaks at its box width.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WhiteSpace {
+    #[default]
+    Normal,
+    Nowrap,
+}
+
+/// Emergency wrapping after ordinary line-break opportunities are exhausted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OverflowWrap {
+    #[default]
+    Normal,
+    BreakWord,
+    Anywhere,
+}
+
+/// `line-clamp`: how many lines a block keeps before ellipsizing the rest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LineLimit {
+    #[default]
+    None,
+    Lines(u32),
+}
+
+/// Which font fields a run's author stated, so a paragraph declaration does not
+/// overwrite a span's own choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct StatedTextStyle {
+    pub size: bool,
+    pub weight: bool,
+    pub italic: bool,
+    pub family: bool,
+    pub variations: bool,
+    pub features: bool,
+    pub letter_spacing: bool,
+    pub word_spacing: bool,
+    pub line_height: bool,
+    pub underline: bool,
+    pub line_through: bool,
+}
+
+impl StatedTextStyle {
+    pub const NONE: Self = Self {
+        size: false,
+        weight: false,
+        italic: false,
+        family: false,
+        variations: false,
+        features: false,
+        letter_spacing: false,
+        word_spacing: false,
+        line_height: false,
+        underline: false,
+        line_through: false,
+    };
+
+    pub const ALL: Self = Self {
+        size: true,
+        weight: true,
+        italic: true,
+        family: true,
+        variations: true,
+        features: true,
+        letter_spacing: true,
+        word_spacing: true,
+        line_height: true,
+        underline: true,
+        line_through: true,
+    };
+}
+
+/// The decoration lines a style states; CSS propagates the set to descendant text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct DecorationLines {
+    pub underline: bool,
+    pub line_through: bool,
+}
+
+impl DecorationLines {
+    pub const NONE: Self = Self {
+        underline: false,
+        line_through: false,
+    };
+
+    pub const UNDERLINE: Self = Self {
+        underline: true,
+        line_through: false,
+    };
+
+    pub const LINE_THROUGH: Self = Self {
+        underline: false,
+        line_through: true,
+    };
+
+    pub const fn union(self, other: Self) -> Self {
+        Self {
+            underline: self.underline || other.underline,
+            line_through: self.line_through || other.line_through,
+        }
+    }
+
+    pub const fn is_empty(self) -> bool {
+        !self.underline && !self.line_through
+    }
+}
+
+/// The line pattern selected by CSS `text-decoration-style`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextDecorationStyle {
+    #[default]
+    Solid,
+    Double,
+    Dotted,
+    Dashed,
+    Wavy,
+}
+
+impl TextDecorationStyle {
+    pub const fn decoration(self) -> Decoration {
+        match self {
+            Self::Solid => Decoration::Single,
+            Self::Double => Decoration::Double,
+            Self::Dotted => Decoration::Dotted,
+            Self::Dashed => Decoration::Dashed,
+            Self::Wavy => Decoration::Wavy,
+        }
+    }
+}
+
+/// One originating element's decoration, kept separate from descendant decorations.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextDecoration {
+    pub lines: DecorationLines,
+    pub style: TextDecorationStyle,
+    pub font: TextStyle,
+    pub color: Color,
+}
+
 /// The shape of a decoration rule. Every style occupies the same band under or through
 /// the text; they differ only in how the band is filled.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -448,6 +774,7 @@ pub enum Decoration {
     Single,
     Double,
     Dotted,
+    Dashed,
     Wavy,
 }
 
@@ -624,7 +951,13 @@ pub struct Structure {
 /// One paragraph: runs plus the properties that apply to the whole block.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TextBlock {
+    pub overflow_wrap: OverflowWrap,
     pub runs: Vec<TextRun>,
+    /// The paragraph's anonymous inline font, independent of run overrides.
+    /// `None` preserves run-only layout and explicit decoration fonts.
+    pub base_style: Option<TextStyle>,
+    /// Decorations propagated to this paragraph, in ancestor-to-descendant order.
+    pub decorations: Arc<[TextDecoration]>,
     pub align: TextAlign,
     /// Line cap; `None` wraps freely, `Some(n)` ellipsizes past `n` lines.
     pub max_lines: Option<u32>,
@@ -653,7 +986,10 @@ impl TextBlock {
     /// A block of one run, the shape most callers want.
     pub fn plain(text: impl Into<String>, style: TextStyle) -> Self {
         Self {
+            overflow_wrap: OverflowWrap::Normal,
             runs: vec![TextRun::new(text, style)],
+            base_style: None,
+            decorations: Arc::default(),
             align: TextAlign::Start,
             max_lines: None,
             line_gap: 0.0,
@@ -707,7 +1043,7 @@ impl TextBlock {
             if text.len() > start {
                 raw.push(Span {
                     range: start..text.len(),
-                    style: run.style,
+                    style: run.style.clone(),
                     ink: run.ink,
                     background: run.background,
                     underline: run.underline,
@@ -722,7 +1058,7 @@ impl TextBlock {
         // makes flatten quadratic in a block's length — and every text on the page is
         // flattened once a frame for damage.
         let mut clusters = std::iter::once(0)
-            .chain(crate::grapheme::clusters(&text).map(|(at, cluster)| at + cluster.len()))
+            .chain(crate::text::grapheme::clusters(&text).map(|(at, cluster)| at + cluster.len()))
             .peekable();
         let mut spans: Vec<Span> = Vec::with_capacity(raw.len());
         for span in raw {
@@ -758,7 +1094,7 @@ impl TextBlock {
             .iter()
             .find(|s| s.range.contains(&offset))
             .or_else(|| spans.last())
-            .map_or_else(TextStyle::default, |s| s.style)
+            .map_or_else(TextStyle::default, |s| s.style.clone())
     }
 
     /// The byte ranges `Hidden` runs cover, adjacent ones merged. Covered bytes are left out:
@@ -817,8 +1153,8 @@ pub fn decoration_rects(
     top: f32,
     thickness: f32,
     origin: f32,
-) -> Vec<crate::geom::Rect> {
-    use crate::geom::Rect;
+) -> Vec<crate::foundation::geom::Rect> {
+    use crate::foundation::geom::Rect;
     let width = width.max(0.0);
     let thickness = thickness.max(1.0);
     let rule = |x: f32, top: f32, w: f32| Rect::new(x, top, w.max(0.0), thickness);
@@ -836,6 +1172,20 @@ pub fn decoration_rects(
             let mut at = origin;
             while at < right {
                 let (from, to) = (at.max(left), (at + thickness).min(right));
+                if from < to {
+                    out.push(rule(from, top, to - from));
+                }
+                at += period;
+            }
+            out
+        }
+        Decoration::Dashed => {
+            let period = thickness * 4.0;
+            let (left, right) = (x, x + width);
+            let mut out = Vec::new();
+            let mut at = origin + ((left - origin) / period).floor() * period;
+            while at < right {
+                let (from, to) = (at.max(left), (at + thickness * 3.0).min(right));
                 if from < to {
                     out.push(rule(from, top, to - from));
                 }
@@ -961,8 +1311,11 @@ pub struct InlineAtom {
 
 impl InlineAtom {
     /// Its rect on the surface, given the line's top-left corner.
-    pub fn rect(&self, line_origin: crate::geom::Point) -> crate::geom::Rect {
-        crate::geom::Rect::new(
+    pub fn rect(
+        &self,
+        line_origin: crate::foundation::geom::Point,
+    ) -> crate::foundation::geom::Rect {
+        crate::foundation::geom::Rect::new(
             line_origin.x + self.x,
             line_origin.y + self.y,
             self.size.w,
@@ -1031,6 +1384,21 @@ pub struct InlineLayout {
     pub rtl: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextGeometry {
+    pub block: Arc<TextBlock>,
+    pub origin: crate::Point,
+    pub max_width: f32,
+    pub layout: Option<Arc<InlineLayout>>,
+    pub height: f32,
+}
+
+impl From<&TextGeometry> for TextGeometry {
+    fn from(geometry: &TextGeometry) -> Self {
+        geometry.clone()
+    }
+}
+
 impl InlineLayout {
     /// The size layout reserves for the block.
     pub fn size(&self) -> Size {
@@ -1047,12 +1415,12 @@ impl InlineLayout {
     pub fn line_origin(
         &self,
         index: usize,
-        origin: crate::geom::Point,
+        origin: crate::foundation::geom::Point,
         box_height: f32,
         wrap_width: f32,
         edges: LineEdges,
         align: TextAlign,
-    ) -> crate::geom::Point {
+    ) -> crate::foundation::geom::Point {
         let Some(line) = self.lines.get(index) else {
             return origin;
         };
@@ -1063,7 +1431,7 @@ impl InlineLayout {
         // from its right: the room still shrinks by `left`, but its start is the box edge.
         let room = (wrap_width - left).max(0.0);
         let start = if self.rtl { 0.0 } else { left };
-        crate::geom::Point::new(
+        crate::foundation::geom::Point::new(
             origin.x + start + aligned_offset(align, line.width, room),
             origin.y + spare * 0.5 + line.y,
         )
@@ -1148,7 +1516,7 @@ pub fn runs_in(block: &TextBlock, spans: &[Span], range: std::ops::Range<usize>)
             if atom.at > from {
                 out.push(InlineRun {
                     range: from..atom.at,
-                    style: span.style,
+                    style: span.style.clone(),
                     atomic: None,
                 });
             }
@@ -1156,14 +1524,14 @@ pub fn runs_in(block: &TextBlock, spans: &[Span], range: std::ops::Range<usize>)
             from = stop;
             out.push(InlineRun {
                 range: atom.at..stop,
-                style: span.style,
+                style: span.style.clone(),
                 atomic: Some(atom.size),
             });
         }
         if from < end {
             out.push(InlineRun {
                 range: from..end,
-                style: span.style,
+                style: span.style.clone(),
                 atomic: None,
             });
         }
@@ -1225,7 +1593,7 @@ mod tests {
             baseline: 15.0,
             rtl,
         };
-        let origin = crate::geom::Point::new(0.0, 0.0);
+        let origin = crate::foundation::geom::Point::new(0.0, 0.0);
         let x = |rtl, align| {
             layout(rtl, 50.0)
                 .line_origin(
@@ -1269,7 +1637,7 @@ mod tests {
             baseline: 15.0,
             rtl: true,
         };
-        let origin = crate::geom::Point::new(0.0, 0.0);
+        let origin = crate::foundation::geom::Point::new(0.0, 0.0);
         let at = |index| {
             layout
                 .line_origin(
@@ -1313,6 +1681,9 @@ mod tests {
     #[test]
     fn flatten_joins_runs_and_covers_every_byte() {
         let block = TextBlock {
+            overflow_wrap: OverflowWrap::Normal,
+            base_style: None,
+            decorations: Arc::default(),
             runs: vec![
                 TextRun::new("ab", style(10.0)),
                 TextRun::new("cd", style(20.0)),
@@ -1342,6 +1713,9 @@ mod tests {
     #[test]
     fn a_run_boundary_inside_a_cluster_snaps_to_its_edge() {
         let block = TextBlock {
+            overflow_wrap: OverflowWrap::Normal,
+            base_style: None,
+            decorations: Arc::default(),
             runs: vec![
                 TextRun::new("e", style(10.0)),
                 TextRun::new("\u{301}x", style(20.0)),
@@ -1409,7 +1783,7 @@ mod tests {
             baseline: 15.0,
             rtl: false,
         };
-        let origin = crate::geom::Point::new(0.0, 0.0);
+        let origin = crate::foundation::geom::Point::new(0.0, 0.0);
         let at = |index| {
             layout
                 .line_origin(
@@ -1433,7 +1807,7 @@ mod tests {
     /// the boxes they put there, not in where the band sits.
     #[test]
     fn each_decoration_style_fills_the_same_band_in_its_own_way() {
-        use crate::geom::Rect;
+        use crate::foundation::geom::Rect;
         assert_eq!(
             decoration_rects(Decoration::Single, 10.0, 100.0, 40.0, 1.0, 10.0),
             vec![Rect::new(10.0, 40.0, 100.0, 1.0)]
@@ -1486,5 +1860,79 @@ mod tests {
             "a cut wave continues the run's phase instead of restarting it"
         );
         assert!(decoration_rects(Decoration::None, 0.0, 10.0, 0.0, 1.0, 0.0).is_empty());
+    }
+
+    #[test]
+    fn static_and_shared_feature_lists_compare_and_hash_by_their_switches() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        static STATIC_ITEMS: &[FontFeature] = &[FontFeature::new(*b"tnum", 1)];
+        let from_static = Features::from_static(STATIC_ITEMS);
+        let shared = Features::from_vec(vec![FontFeature::new(*b"tnum", 1)]);
+        assert_eq!(from_static, shared);
+
+        let hash = |features: &Features| {
+            let mut state = DefaultHasher::new();
+            features.hash(&mut state);
+            state.finish()
+        };
+        assert_eq!(
+            hash(&from_static),
+            hash(&shared),
+            "cache keys must not split on how a list was stored"
+        );
+        assert_ne!(
+            from_static,
+            Features::from_vec(vec![FontFeature::new(*b"tnum", 0)])
+        );
+    }
+
+    #[test]
+    fn a_feature_list_keeps_every_tag_and_replaces_duplicates_in_place() {
+        let items = vec![
+            FontFeature::new(*b"tnum", 1),
+            FontFeature::new(*b"liga", 0),
+            FontFeature::new(*b"kern", 1),
+            FontFeature::new(*b"calt", 0),
+            FontFeature::new(*b"salt", 1),
+        ];
+        let features = Features::from_vec(items.clone());
+        assert_eq!(features.as_slice(), items.as_slice());
+
+        let replaced = features.with(*b"liga", 1);
+        assert_eq!(replaced.as_slice().len(), 5);
+        assert_eq!(replaced.as_slice()[1], FontFeature::new(*b"liga", 1));
+    }
+
+    #[test]
+    fn font_kerning_sets_kern_unless_the_feature_list_already_states_it() {
+        assert_eq!(
+            FontKerning::None.features(Features::NONE).as_slice(),
+            &[FontFeature::new(*b"kern", 0)]
+        );
+        assert_eq!(
+            FontKerning::Normal.features(Features::NONE).as_slice(),
+            &[FontFeature::new(*b"kern", 1)]
+        );
+        assert_eq!(FontKerning::Auto.features(Features::NONE), Features::NONE);
+
+        let explicit = Features::NONE.with(*b"kern", 1);
+        assert_eq!(
+            FontKerning::None.features(explicit.clone()),
+            explicit,
+            "an explicit `kern` switch wins over `font-kerning`"
+        );
+    }
+
+    #[test]
+    fn variant_features_leave_an_explicitly_stated_tag_alone() {
+        let explicit = Features::NONE.with(*b"liga", 1);
+        let merged = FontVariantLigatures::NO_COMMON_LIGATURES.features(explicit);
+        assert_eq!(
+            merged.as_slice(),
+            &[FontFeature::new(*b"liga", 1), FontFeature::new(*b"clig", 0),],
+            "`font-feature-settings` wins per tag, not per property"
+        );
     }
 }

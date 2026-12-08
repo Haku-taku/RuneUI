@@ -205,7 +205,7 @@ fn dump(
 
     let deadline = Instant::now() + Duration::from_secs(30);
     let image = loop {
-        match cache.get(request) {
+        match cache.read_untracked(request) {
             FileIconState::Ready(image) => break image,
             FileIconState::Absent => return,
             FileIconState::Loading if Instant::now() < deadline => {

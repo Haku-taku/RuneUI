@@ -4,7 +4,7 @@
 //! Run: `cargo run -p ui-platform-win32 --example ime`
 //!
 //! The composition string is injected with `ImmSetCompositionString`, so the path from
-//! `WM_IME_COMPOSITION` to `Event::Preedit` is exercised without a language IME installed.
+//! `WM_IME_COMPOSITION` to `Event::Ime` is exercised without a language IME installed.
 
 #[cfg(windows)]
 fn main() {
@@ -22,7 +22,7 @@ fn main() {
 #[cfg(windows)]
 fn windows_main() -> Result<(), String> {
     use ui_core::Event;
-    use ui_core::geom::Rect;
+    use ui_core::foundation::geom::Rect;
     use ui_platform::present::ImeState;
     use ui_platform::window::SurfaceSpec;
     use ui_platform_win32::Win32Window;
@@ -41,8 +41,8 @@ fn windows_main() -> Result<(), String> {
     let mut ok = true;
 
     let mut window = Win32Window::new(SurfaceSpec::window(
-        "crabsnap-win32-ime",
-        "crabsnap — ime probe",
+        "ui-win32-ime",
+        "ui — ime probe",
         (480, 320),
     ))
     .map_err(|error| error.to_string())?;
@@ -126,7 +126,10 @@ fn windows_main() -> Result<(), String> {
     post(hwnd, WM_IME_COMPOSITION, GCS_COMPSTR.0 | GCS_CURSORPOS.0)?;
     let events = window.take_events();
     let preedit = events.iter().find_map(|event| match event {
-        Event::Preedit(preedit) => preedit.clone(),
+        Event::TextInput {
+            input: ui_core::input::ime::TextInput::Ime(update),
+            ..
+        } => update.preedit.clone(),
         _ => None,
     });
     ok &= expect(
@@ -153,7 +156,7 @@ fn windows_main() -> Result<(), String> {
         "ending the composition clears the preedit",
         events
             .iter()
-            .any(|event| matches!(event, Event::Preedit(None))),
+            .any(|event| matches!(event, Event::TextInput { input: ui_core::input::ime::TextInput::Ime(update), .. } if update.preedit.is_none())),
     );
 
     // A commit is the input method's own message, which injecting a composition cannot make;

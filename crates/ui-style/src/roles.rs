@@ -1,9 +1,9 @@
 //! Named colour roles held by name, not by struct field, so a style pack can add or
 //! deprecate slots without touching every widget's code.
 
-use ui_core::collections::FastMap;
+use ui_core::foundation::collections::FastMap;
 
-use ui_core::geom::Color;
+use ui_core::foundation::geom::Color;
 
 /// A role slot, interned by its own `&'static str`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

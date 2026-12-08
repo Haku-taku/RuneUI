@@ -1,7 +1,7 @@
 //! Engine test: a menu's panel belongs to the engine, so the platform taking its surface
 //! back has to close the menu — there is no app decision to hand over.
 
-use ui_core::{Decl, Id, NodeKind, SizeClass, geom, menu::MenuItem};
+use ui_core::{Decl, Id, NodeKind, SizeClass, foundation::geom, menu::MenuItem};
 
 use crate::{App, AppLoop, OffscreenTarget};
 

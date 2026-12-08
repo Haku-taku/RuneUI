@@ -1,0 +1,17 @@
+todo-app-title = Nested todos
+todo-root = Inbox
+todo-progress = { $done }/{ $total } done
+todo-add-task = Add task
+todo-add-group = Add group
+todo-reset = Reset
+todo-delete = Delete
+todo-empty = No tasks in this group.
+todo-new-group = Group { $number }
+todo-new-task = Task { $number }
+todo-seed-work = Work
+todo-seed-home = Home
+todo-seed-design = Design
+todo-seed-plan = Plan the release
+todo-seed-review = Review the design
+todo-seed-groceries = Buy groceries
+todo-seed-call = Call the dentist

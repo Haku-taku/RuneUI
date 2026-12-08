@@ -5,7 +5,7 @@
 //! card below it and the quote bar one column right of the item's own text.
 
 use ui_core::Id;
-use ui_core::geom::Color;
+use ui_core::foundation::geom::Color;
 use ui_platform::{App, AppLoop, Element};
 
 const DOC: Id = Id::str("indent-columns");
@@ -88,7 +88,7 @@ fn a_nested_construct_stands_at_its_parents_content_column() {
         let casts = node.shapes.iter().any(|shape| {
             matches!(
                 shape,
-                ui_core::draw::Shape::Box {
+                ui_core::render::draw::Shape::Box {
                     shadow: Some(_),
                     ..
                 }

@@ -82,7 +82,10 @@ impl DesktopThumbnailer {
             if let Some(picture) = run_program(program, path, uri, side) {
                 return Some(picture);
             }
-            log::debug!("wayland: {} produced no thumbnail for {path:?}", program.exec);
+            log::debug!(
+                "wayland: {} produced no thumbnail for {path:?}",
+                program.exec
+            );
         }
         None
     }
@@ -432,7 +435,10 @@ fn parse_entry(text: &str) -> Option<Program> {
 /// Run a thumbnailer, read its PNG, and answer the picture; `None` if it failed or ran out
 /// of time.
 fn run_program(program: &Program, path: &Path, uri: &str, side: u32) -> Option<ThumbnailPicture> {
-    let temp = tempfile::Builder::new().prefix("ui-thumbnail").tempdir().ok()?;
+    let temp = tempfile::Builder::new()
+        .prefix("ui-thumbnail")
+        .tempdir()
+        .ok()?;
     let output = temp.path().join("thumbnail.png");
     let words = split_words(&program.exec);
     let executable = resolve(program.try_exec.as_deref(), words.first()?)?;
@@ -444,10 +450,7 @@ fn run_program(program: &Program, path: &Path, uri: &str, side: u32) -> Option<T
         ("%o", output_text),
         ("%s", OsStr::new(size.as_str())),
     ];
-    let args: Vec<OsString> = words[1..]
-        .iter()
-        .map(|word| fill(word, &values))
-        .collect();
+    let args: Vec<OsString> = words[1..].iter().map(|word| fill(word, &values)).collect();
     let mut child = match Command::new(&executable)
         .args(&args)
         .stdin(Stdio::null())
@@ -490,7 +493,9 @@ fn run_program(program: &Program, path: &Path, uri: &str, side: u32) -> Option<T
 /// The executable to run: `TryExec` when it names one, else the `Exec` line's own program,
 /// resolved through `PATH` when it is a bare name.
 fn resolve(try_exec: Option<&str>, program: &str) -> Option<OsString> {
-    let named = try_exec.map(OsStr::new).unwrap_or_else(|| OsStr::new(program));
+    let named = try_exec
+        .map(OsStr::new)
+        .unwrap_or_else(|| OsStr::new(program));
     let candidate = Path::new(named);
     if candidate.is_absolute() {
         return candidate.is_file().then(|| named.to_os_string());
@@ -612,7 +617,12 @@ mod tests {
         assert!(!accepts(&chunks, "file:///tmp/a.png", 1_700_000_001, 4096));
         assert!(!accepts(&chunks, "file:///tmp/b.png", 1_700_000_000, 4096));
         assert!(!accepts(&chunks, "file:///tmp/a.png", 1_700_000_000, 4097));
-        assert!(!accepts(&chunks[2..], "file:///tmp/a.png", 1_700_000_000, 4096));
+        assert!(!accepts(
+            &chunks[2..],
+            "file:///tmp/a.png",
+            1_700_000_000,
+            4096
+        ));
     }
 
     /// A value with a space or an apostrophe stays inside the argument it was written in.
@@ -684,7 +694,10 @@ mod tests {
     fn a_path_becomes_an_escaped_uri_and_its_md5() {
         let uri = file_uri(Path::new("/tmp/a b.png")).expect("an absolute path");
         assert_eq!(uri, "file:///tmp/a%20b.png");
-        assert_eq!(md5_name("file:///tmp/a.png"), "a04bfd79b77efaccf5f6adb271b86f1e");
+        assert_eq!(
+            md5_name("file:///tmp/a.png"),
+            "a04bfd79b77efaccf5f6adb271b86f1e"
+        );
         assert_eq!(
             md5_name("file:///tmp/a b.png"),
             "00f489498344fac9d291b97296847d1e"

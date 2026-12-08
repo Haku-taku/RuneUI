@@ -9,13 +9,13 @@ use std::sync::Arc;
 
 use ui_core::Env;
 use ui_core::env::Props;
-use ui_core::geom::Size;
+use ui_core::foundation::geom::Size;
 
-use crate::cascade::cascade_path;
+use crate::cascade::cascade_tree;
 use crate::computed::ComputedStyle;
-use crate::matching::ElementMeta;
+use crate::matching::{ElementMeta, SelectorTree};
 use crate::media::StyleContext;
-use crate::sheet::{ScopeId, StateSet, StyleSheet};
+use crate::sheet::{CompiledSheet, Origin, ScopeId, StateSet, StyleSheet};
 use crate::symbol::Symbol;
 use crate::variable::VariableSet;
 
@@ -121,6 +121,38 @@ impl StyleEnv {
     pub fn is_empty(&self) -> bool {
         self.sheets.is_empty()
     }
+
+    pub fn sheets(&self) -> &[Sheet] {
+        &self.sheets
+    }
+
+    pub fn variable_set(&self) -> &VariableSet {
+        &self.variables
+    }
+
+    /// Parse one text sheet into a shared IR entry.
+    pub fn parse(css: &str) -> Result<Self, crate::Diagnostics> {
+        let sheet = StyleSheet::parse(css, Origin::App)?;
+        Ok(Self::new().sheet(Arc::new(sheet)))
+    }
+
+    /// Parse what is valid and keep the diagnostics for the caller.
+    pub fn parse_lenient(css: &str) -> (Self, crate::Diagnostics) {
+        let (sheet, diagnostics) = StyleSheet::parse_lenient(css, Origin::App);
+        (Self::new().sheet(Arc::new(sheet)), diagnostics)
+    }
+}
+
+impl From<CompiledSheet> for Sheet {
+    fn from(sheet: CompiledSheet) -> Self {
+        Self::Static(sheet.sheet())
+    }
+}
+
+impl From<CompiledSheet> for StyleEnv {
+    fn from(sheet: CompiledSheet) -> Self {
+        Self::new().sheet(sheet)
+    }
 }
 
 /// A scope layer that marks one element for selectors.
@@ -187,5 +219,14 @@ pub fn cascade_element(
         last.states = states;
     }
 
-    Some(cascade_path(&sheets, &path, &context, &styles.variables, None))
+    let parents: Vec<_> = (0..path.len()).map(|index| index.checked_sub(1)).collect();
+    let tree = SelectorTree::new(&path, &parents)?;
+    let element = tree.element(path.len().checked_sub(1)?)?;
+    Some(cascade_tree(
+        &sheets,
+        element,
+        &context,
+        &styles.variables,
+        None,
+    ))
 }

@@ -14,8 +14,16 @@ picker-failed = This folder could not be read
 
 ## Controls
 
+picker-view-grid = Switch to grid view
+picker-view-list = Switch to list view
+picker-close-search = Close search
+
 picker-filter-all-files = All files
 picker-up = Parent folder
+picker-path = Path
+picker-search = Search
+picker-file-name = File name
+picker-conflict-new-name = New file name
 picker-show-hidden = Show hidden files
 picker-open = Open
 picker-save = Save
@@ -23,10 +31,12 @@ picker-save-files = Saving { $count } files
 picker-select-folder = Select folder
 picker-select-folders = Select folders
 picker-cancel = Cancel
+picker-close = Close
 picker-retry = Retry
 picker-path-failed = That path could not be opened
 picker-overwrite = “{ $name }” already exists. Replace it?
 picker-replace = Replace
+picker-conflict-title = A file with that name already exists
 
 ## Drag and drop
 
@@ -102,6 +112,7 @@ picker-rename-taken = “{ $name }” already exists
 ## Properties
 
 picker-properties = Properties
+picker-transfer = Choose a folder
 picker-properties-items =
     { $count ->
         [one] 1 item
@@ -127,6 +138,7 @@ picker-operation-failed =
         [one] One item could not be completed
        *[other] { $count } items could not be completed
     }
+picker-failures = Some items could not be completed
 
 ## Conflicts
 

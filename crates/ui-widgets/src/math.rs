@@ -1,9 +1,9 @@
 //! The formula control: LaTeX in, a math node out, laid out by the host's math face.
 
-use ui_core::geom::{Corners, Insets};
+use ui_core::foundation::geom::{Corners, Insets};
 use ui_core::layout::{AUTO, Anchor, AxisSize, Grow, OverlayPlacement};
-pub use ui_core::math::MathErrorStyle;
-use ui_core::math::{MathEditRect, MathError, MathItem};
+pub use ui_core::text::formula::MathErrorStyle;
+use ui_core::text::formula::{MathEditRect, MathError, MathItem};
 use ui_core::{Decl, Family, GenericFamily, Id, NodeData, NodeKind, Sense, SizeClass};
 
 use crate::Text;
@@ -35,7 +35,7 @@ pub struct Math {
     /// LaTeX, as the document model stores it.
     pub source: String,
     pub size: f32,
-    pub ink: ui_core::geom::Color,
+    pub ink: ui_core::foundation::geom::Color,
     /// The math face, by family name; `None` asks the host for its default.
     pub family: Option<String>,
     /// Display style: fractions stacked, limits above and below the operator.
@@ -56,7 +56,12 @@ pub struct Math {
 }
 
 impl Math {
-    pub fn new(id: Id, source: impl Into<String>, size: f32, ink: ui_core::geom::Color) -> Self {
+    pub fn new(
+        id: Id,
+        source: impl Into<String>,
+        size: f32,
+        ink: ui_core::foundation::geom::Color,
+    ) -> Self {
         Self {
             id,
             source: source.into(),
@@ -159,7 +164,11 @@ impl Math {
         {
             let local = |at: usize| at.clamp(start, end) - start;
             let _ = cx.core().with_math_edit(|edit| {
-                edit.select_offsets(self.id, local(selection.anchor), local(selection.caret))
+                edit.select_offsets(
+                    self.id,
+                    local(selection.anchor.offset),
+                    local(selection.caret.offset),
+                )
             });
         }
         let mut formula = cx
@@ -190,7 +199,7 @@ impl Math {
                 y: rect.y,
                 w: rect.w,
                 h: rect.h,
-                color: ui_core::geom::Color {
+                color: ui_core::foundation::geom::Color {
                     a: self.ink.a * SELECTION_ALPHA,
                     ..self.ink
                 },
@@ -331,7 +340,7 @@ impl Math {
                     Decl::container(id.with("hint"), NodeKind::Box)
                         .overlay(OverlayPlacement::below(Anchor::Node(id)).offset(HINT_OFFSET))
                         .padding(Insets::all(HINT_PAD))
-                        .shapes(vec![ui_core::draw::Shape::Box {
+                        .shapes(vec![ui_core::render::draw::Shape::Box {
                             corners: Corners::all(HINT_RADIUS),
                             fill: style.panel,
                             gradient: None,
@@ -364,8 +373,12 @@ impl crate::Widget for Math {
 }
 
 /// Four hairline rules around an empty required slot.
-fn slot_outline(rect: MathEditRect, ink: ui_core::geom::Color, out: &mut Vec<MathItem>) {
-    let color = Some(ui_core::geom::Color {
+fn slot_outline(
+    rect: MathEditRect,
+    ink: ui_core::foundation::geom::Color,
+    out: &mut Vec<MathItem>,
+) {
+    let color = Some(ui_core::foundation::geom::Color {
         a: ink.a * SLOT_ALPHA,
         ..ink
     });
@@ -400,7 +413,7 @@ mod tests {
             size: f32,
             display: bool,
             _style: Option<MathErrorStyle>,
-        ) -> Result<ui_core::Formula, ui_core::math::MathError> {
+        ) -> Result<ui_core::Formula, ui_core::text::formula::MathError> {
             if family == "Test Math" && source == "x^2" && size == 16.0 && !display {
                 Ok(ui_core::Formula {
                     width: 40.0,
@@ -410,7 +423,9 @@ mod tests {
                     errors: Vec::new(),
                 })
             } else {
-                Err(ui_core::math::MathError::Failed("test failure".to_owned()))
+                Err(ui_core::text::formula::MathError::Failed(
+                    "test failure".to_owned(),
+                ))
             }
         }
     }

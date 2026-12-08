@@ -3,7 +3,7 @@
 //! Before this was wired, a child larger than its parent painted straight over the
 //! parent's bounds — the mask existed on every node but never reached the renderer.
 
-use ui_core::geom::{Color, Corners, Insets};
+use ui_core::foundation::geom::{Color, Corners, Insets};
 use ui_core::layout::{AxisSize, Grow, SizeClass};
 use ui_core::tree::ContainerParams;
 use ui_core::{Decl, Id, NodeData, NodeKind};
@@ -15,7 +15,7 @@ fn fixed_box(id: &'static str, w: f32, h: f32, color: Color) -> Decl {
     Decl {
         id: Id::str(id),
         kind: NodeKind::Box,
-        shapes: vec![ui_core::draw::Shape::Box {
+        shapes: vec![ui_core::render::draw::Shape::Box {
             corners: Corners::ZERO,
             fill: color,
             gradient: None,
@@ -32,7 +32,7 @@ fn fixed_box(id: &'static str, w: f32, h: f32, color: Color) -> Decl {
         },
         ink_margin: Insets::ZERO,
         box_model: Default::default(),
-        offset: ui_core::geom::Point::new(0.0, 0.0),
+        offset: ui_core::foundation::geom::Point::new(0.0, 0.0),
         paint: ui_core::tree::PaintDecl::NONE,
         transitions: ui_core::tree::PaintTransitions::NONE,
         cursor: None,
@@ -57,7 +57,7 @@ impl App for Rounded {
             let parent = Decl {
                 id: Id::str("parent"),
                 kind: NodeKind::Column,
-                shapes: vec![ui_core::draw::Shape::Box {
+                shapes: vec![ui_core::render::draw::Shape::Box {
                     corners: Corners::all(40.0).squircle(),
                     fill: Color::from_rgba8(40, 40, 40, 255),
                     gradient: None,
@@ -81,7 +81,7 @@ impl App for Rounded {
                 },
                 ink_margin: Insets::ZERO,
                 box_model: Default::default(),
-                offset: ui_core::geom::Point::new(0.0, 0.0),
+                offset: ui_core::foundation::geom::Point::new(0.0, 0.0),
                 paint: ui_core::tree::PaintDecl::NONE,
                 transitions: ui_core::tree::PaintTransitions::NONE,
                 cursor: None,
@@ -153,7 +153,7 @@ impl App for Lifted {
             },
             ink_margin: Insets::ZERO,
             box_model: Default::default(),
-            offset: ui_core::geom::Point::new(0.0, 0.0),
+            offset: ui_core::foundation::geom::Point::new(0.0, 0.0),
             paint: ui_core::tree::PaintDecl::NONE,
             transitions: ui_core::tree::PaintTransitions::NONE,
             cursor: None,
@@ -209,12 +209,12 @@ impl App for ClippedShadow {
         let parent = Decl {
             id: Id::str("parent"),
             kind: NodeKind::Column,
-            shapes: vec![ui_core::draw::Shape::Box {
+            shapes: vec![ui_core::render::draw::Shape::Box {
                 corners: Corners::ZERO,
                 fill: Color::from_rgba8(0, 255, 0, 255),
                 gradient: None,
                 border: None,
-                shadow: Some(ui_core::tree::ShadowSpec::black(4.0, 1.0, 0.0)),
+                shadow: Some(ui_core::tree::ShadowSpec::black(4.0, 1.0, 0.0).into()),
                 image: None,
             }],
             data: NodeData::Container(ContainerParams {
@@ -232,7 +232,7 @@ impl App for ClippedShadow {
             },
             ink_margin: Insets::ZERO,
             box_model: Default::default(),
-            offset: ui_core::geom::Point::new(0.0, 0.0),
+            offset: ui_core::foundation::geom::Point::new(0.0, 0.0),
             paint: ui_core::tree::PaintDecl::NONE,
             transitions: ui_core::tree::PaintTransitions::NONE,
             cursor: None,

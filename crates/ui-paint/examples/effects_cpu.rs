@@ -5,9 +5,9 @@
 //!
 //! Run: `cargo run -p ui-paint --example effects_cpu`
 
-use ui_core::damage::Damage;
-use ui_core::draw::{DrawList, RectPrim};
-use ui_core::geom::{Color, Corners, Rect};
+use ui_core::foundation::geom::{Color, Corners, Rect};
+use ui_core::render::damage::Damage;
+use ui_core::render::draw::{DrawList, RectPrim};
 use ui_core::{Effect, NodeId};
 use ui_paint::{CpuRenderer, Pixels};
 

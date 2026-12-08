@@ -1,11 +1,12 @@
 
 precision highp float;
 in vec2 v_device;
-in vec2 v_centre;
+in vec2 v_local;
 in vec2 v_radii;
 in float v_width;
 in vec4 v_fill;
 in vec4 v_stroke;
+in float v_scale;
 out vec4 frag;
 
 // The same gradient-corrected estimate the CPU rasteriser uses: exact on the axes, within
@@ -20,8 +21,8 @@ float sd_ellipse(vec2 p, vec2 radii) {
 }
 
 void main() {
-    float d = sd_ellipse(v_device - v_centre, v_radii);
-    float half_w = v_width * 0.5;
+    float d = sd_ellipse(v_local, v_radii) * v_scale;
+    float half_w = v_width * 0.5 * v_scale;
     float fill_cov = clamp(AA - d, 0.0, 1.0);
     float stroke_cov = half_w > 0.0 ? clamp(AA - (abs(d) - half_w), 0.0, 1.0) : 0.0;
     float cov = max(fill_cov, stroke_cov);

@@ -1,6 +1,6 @@
 //! Everything the painter asks of a graphics backend.
 
-use ui_core::draw::Sampling;
+use ui_core::render::draw::Sampling;
 
 use crate::{GpuError, ProgramKey, TargetFormat, TextureFormat, Wrap};
 
@@ -27,6 +27,19 @@ pub struct UniformSlot(pub u32);
 /// Every method is object-safe: callers hold `&mut dyn Device` and the painter is compiled
 /// once per backend rather than once per concrete device.
 pub trait Device {
+    /// Import an immutable premultiplied sRGB image. The device owns the texture and
+    /// retains its native backing until `destroy_texture`, including pending GPU reads.
+    fn import_image(
+        &mut self,
+        _image: &dyn ui_core::render::draw::ExternalImage,
+        _width: u32,
+        _height: u32,
+    ) -> Result<TextureId, GpuError> {
+        Err(GpuError::Device(
+            "external images are unsupported by this device".into(),
+        ))
+    }
+
     /// Build the program pair named by `key`, with its input layout and required uniforms.
     fn create_program(&mut self, key: ProgramKey) -> Result<ProgramId, GpuError>;
 

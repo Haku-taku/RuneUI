@@ -6,7 +6,7 @@
 //! becomes a PNG because the app reads one picture MIME whichever application copied it.
 
 use image::ImageEncoder;
-use ui_core::clipboard::ClipboardContent;
+use ui_core::input::clipboard::ClipboardContent;
 use ui_platform::transfer::{Selection, SelectionReader};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
 use windows::Win32::Graphics::Gdi::{BI_BITFIELDS, BI_RGB, BITMAPINFOHEADER, BITMAPV5HEADER};
@@ -43,6 +43,25 @@ pub(crate) fn write(owner: Option<HWND>, content: &ClipboardContent) -> bool {
         // Closing is the copy's real commit; a failure leaves the old clipboard intact.
         let _ = CloseClipboard();
         stored
+    }
+}
+
+pub(crate) fn read_text(
+    owner: Option<HWND>,
+) -> Result<Option<String>, ui_platform::clipboard::ClipboardReadError> {
+    use ui_platform::clipboard::ClipboardReadError;
+    unsafe {
+        OpenClipboard(owner).map_err(|error| ClipboardReadError::Transfer(error.to_string()))?;
+        let result = if IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() {
+            clipboard_text()
+                .map(Some)
+                .ok_or_else(|| ClipboardReadError::Transfer("invalid clipboard text".into()))
+        } else {
+            Ok(None)
+        };
+        let closed =
+            CloseClipboard().map_err(|error| ClipboardReadError::Transfer(error.to_string()));
+        closed.and(result)
     }
 }
 

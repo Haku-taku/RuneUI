@@ -1,0 +1,39 @@
+.parent, #unused {
+    @scope (& > .scope) to (& .limit) {
+        opacity: 0.2;
+        & .content { opacity: 0.4; }
+        .parent :scope > .content { width: 9px; }
+        @media (min-width: 1px) {
+            @layer inner {
+                margin: 2px;
+                > .content { height: 8px; }
+            }
+        }
+    }
+}
+.content { opacity: 0.6; }
+@scope (.scope) to (> .limit) {
+    & .content { min-width: 7px; }
+}
+@scope (.scope) {
+    :scope > .branch > .content { max-width: 12px; }
+}
+@scope (.zone) {
+    :scope > .host {
+        @scope (& > .scope) {
+            & .content { min-height: 11px; }
+        }
+    }
+    @scope (> .scope) {
+        & { max-height: 13px; }
+        opacity: 0.3;
+    }
+}
+@scope (:scope > .scope) {
+    & { width: 15px; }
+}
+.parent {
+    @scope (.scope) {
+        & .content { padding: 3px; }
+    }
+}

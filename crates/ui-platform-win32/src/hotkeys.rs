@@ -5,8 +5,8 @@
 
 use std::cell::RefCell;
 
-use ui_core::event::Key;
-use ui_core::shortcut::{KeyChord, ShortcutId};
+use ui_core::input::event::Key;
+use ui_core::input::shortcut::{KeyChord, ShortcutId};
 use ui_platform::hotkeys::{GlobalHotkeyError, GlobalHotkeys};
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, ERROR_HOTKEY_ALREADY_REGISTERED, GetLastError, HINSTANCE, HWND,
@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Error, PCWSTR};
 
 /// The class the hotkey sink registers under. A probe finds the window by this name.
-pub const WINDOW_CLASS: &str = "crabsnap-hotkey-sink";
+pub const WINDOW_CLASS: &str = "ui-hotkey-sink";
 
 thread_local! {
     /// Ids the sink window has received, waiting for `poll`. One sink exists per process, on

@@ -13,28 +13,34 @@
 //! store is authoritative, because the engine keeps the preedit out of its buffer by design.
 //!
 //! A request to remove text around the caret arrives as an ordinary edit of this store. The
-//! diff against the committed text becomes `Event::DeleteSurrounding`, whose counts are UTF-8
-//! bytes on the engine's side and UTF-16 code units on TSF's.
+//! diff against the committed text becomes one `Event::Ime` per completed write lock.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ui_core::Event;
-use ui_core::geom::Rect;
+use ui_core::foundation::geom::Rect;
+use ui_core::input::ime::{ImeUpdate, SurroundingDelete};
 use ui_platform::present::ImeState;
 use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL, HWND, LPARAM, POINT, RECT, S_OK, WPARAM};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoTaskMemAlloc,
 };
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::TextServices::{
     CLSID_TF_InputProcessorProfiles, CLSID_TF_ThreadMgr, GUID_TFCAT_TIP_KEYBOARD, ITextStoreACP,
     ITextStoreACP_Impl, ITextStoreACPSink, ITfCompositionView, ITfContext,
-    ITfContextOwnerCompositionSink, ITfContextOwnerCompositionSink_Impl, ITfDocumentMgr,
-    ITfInputProcessorProfileMgr, ITfKeystrokeMgr, ITfRange, ITfRangeACP, ITfThreadMgr,
-    TEXT_STORE_LOCK_FLAGS, TF_IAS_QUERYONLY, TF_INPUTPROCESSORPROFILE, TF_IPP_FLAG_ACTIVE,
-    TS_AE_END, TS_AE_START, TS_E_NOLAYOUT, TS_E_NOLOCK, TS_E_SYNCHRONOUS, TS_LC_CHANGE,
-    TS_LC_CREATE, TS_LF_SYNC, TS_RT_PLAIN, TS_RUNINFO, TS_S_ASYNC, TS_SELECTION_ACP,
-    TS_SELECTIONSTYLE, TS_STATUS, TS_TEXTCHANGE,
+    ITfContextOwnerCompositionServices, ITfContextOwnerCompositionSink,
+    ITfContextOwnerCompositionSink_Impl, ITfDocumentMgr, ITfInputProcessorProfileMgr,
+    ITfKeystrokeMgr, ITfRange, ITfRangeACP, ITfThreadMgr, TEXT_STORE_LOCK_FLAGS, TF_IAS_QUERYONLY,
+    TF_INPUTPROCESSORPROFILE, TF_IPP_FLAG_ACTIVE, TS_AE_END, TS_AE_START, TS_E_NOLAYOUT,
+    TS_E_NOLOCK, TS_E_SYNCHRONOUS, TS_LC_CHANGE, TS_LC_CREATE, TS_LF_SYNC, TS_RT_PLAIN, TS_RUNINFO,
+    TS_S_ASYNC, TS_SELECTION_ACP, TS_SELECTIONSTYLE, TS_STATUS, TS_TEXTCHANGE,
+};
+use windows::Win32::UI::TextServices::{
+    GUID_PROP_INPUTSCOPE, ITfInputScope, ITfInputScope_Impl, InputScope, TS_ATTR_FIND_WANT_VALUE,
+    TS_ATTRVAL,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{
@@ -46,10 +52,14 @@ const VIEW: u32 = 1;
 
 /// What the store knows between calls; its ACP calls and its composition notifications share it.
 struct StoreState {
+    session: Option<ui_core::input::ime::TextSessionId>,
+    purpose: ui_core::input::ime::ContentPurpose,
+    requested_scope: Option<bool>,
     /// The committed text the engine holds once it has applied what this store emitted.
     committed: String,
     /// The engine caret into `committed`, in bytes.
     committed_caret: usize,
+    committed_anchor: usize,
     /// The document as TSF sees it: the committed text with the composition spliced in.
     text: String,
     /// Anchor and caret into `text`, in bytes.
@@ -57,6 +67,7 @@ struct StoreState {
     caret: usize,
     /// The composition's range in `text`, in bytes.
     composition: Option<(usize, usize)>,
+    composition_original: String,
     /// The preedit last sent, so an unchanged composition sends nothing.
     preedit: Option<(String, usize)>,
     /// The caret in screen physical pixels, from the last published frame.
@@ -67,6 +78,7 @@ struct StoreState {
     pending: Vec<Event>,
     /// A document lock is held, which lasts only inside `OnLockGranted`.
     locked: bool,
+    cancelling: bool,
     /// The IME's sink, advised by TSF.
     sink: Option<ITextStoreACPSink>,
 }
@@ -74,17 +86,23 @@ struct StoreState {
 impl StoreState {
     fn new(hwnd: HWND) -> Self {
         Self {
+            session: None,
+            purpose: Default::default(),
+            requested_scope: None,
             committed: String::new(),
             committed_caret: 0,
+            committed_anchor: 0,
             text: String::new(),
             anchor: 0,
             caret: 0,
             composition: None,
+            composition_original: String::new(),
             preedit: None,
             caret_rect: None,
             hwnd,
             pending: Vec::new(),
             locked: false,
+            cancelling: false,
             sink: None,
         }
     }
@@ -95,15 +113,18 @@ impl StoreState {
     /// preedit by design, so its window would otherwise delete the composition from under the
     /// IME on every frame.
     fn publish(&mut self, ime: &ImeState) -> bool {
+        self.purpose = ime.purpose;
         if self.composition.is_some() {
             return false;
         }
+        self.session = ime.session;
         let (text, caret, anchor) = ime.surrounding.clone().unwrap_or_default();
         let caret = caret.min(text.len());
         let anchor = anchor.min(text.len());
         let changed = self.text != text || self.caret != caret || self.anchor != anchor;
         self.committed = text.clone();
         self.committed_caret = caret;
+        self.committed_anchor = anchor;
         self.text = text;
         self.caret = caret;
         self.anchor = anchor;
@@ -117,6 +138,7 @@ impl StoreState {
             return self.text.clone();
         };
         let mut outside = self.text.get(..start).unwrap_or_default().to_owned();
+        outside.push_str(&self.composition_original);
         outside.push_str(self.text.get(end..).unwrap_or_default());
         outside
     }
@@ -126,65 +148,73 @@ impl StoreState {
     /// One edit changes one contiguous span, so the diff is a common prefix and a common
     /// suffix. A removal splits at the engine caret into the two counts
     /// `DeleteSurrounding` carries; an addition at the caret is committed text.
-    fn derive_committed(&mut self) {
+    fn derive_committed(&mut self) -> ImeUpdate {
+        let mut update = ImeUpdate::default();
         let outside = self.outside();
         let prefix = common_prefix(&self.committed, &outside);
         let suffix = common_suffix(&self.committed, &outside, prefix);
+        if prefix == self.committed.len() && prefix == outside.len() {
+            return update;
+        }
+        let caret = self.committed_caret;
+        let selected_start = caret.min(self.committed_anchor);
+        let selected_end = caret.max(self.committed_anchor);
+        let prefix = prefix.min(selected_start);
+        let suffix = suffix.min(self.committed.len() - selected_end);
         let old_end = self.committed.len() - suffix;
         let new_end = outside.len() - suffix;
-        let caret = self.committed_caret;
-        if prefix < old_end {
-            let split = caret.clamp(prefix, old_end);
-            if caret < prefix || caret > old_end {
-                // The engine only removes a range around its caret; an edit elsewhere cannot
-                // be expressed, and the diff would name the wrong bytes.
-                log::warn!("tsf: a removal at {prefix}..{old_end} misses the caret at {caret}");
-            }
-            self.pending.push(Event::DeleteSurrounding {
-                before: self.committed[prefix..split].len(),
-                after: self.committed[split..old_end].len(),
+        if prefix < selected_start || old_end > selected_end {
+            update.delete = Some(SurroundingDelete {
+                before: selected_start - prefix,
+                after: old_end - selected_end,
             });
         }
-        if prefix < new_end {
-            self.pending
-                .push(Event::Text(outside[prefix..new_end].to_owned()));
+        let inserted = &outside[prefix..new_end];
+        let preserves_selection =
+            self.composition.is_some() && inserted == &self.committed[selected_start..selected_end];
+        if !preserves_selection && (prefix < new_end || selected_start != selected_end) {
+            update.commit = Some(outside[prefix..new_end].to_owned());
         }
         // Text written inside an open composition leaves the committed side alone, and with
         // it the engine's caret: only a real diff moves that caret.
         if prefix < old_end || prefix < new_end {
-            self.committed_caret = shift(caret, prefix, old_end - prefix, new_end - prefix);
+            if update.commit.is_some() {
+                self.committed_caret = new_end;
+                self.committed_anchor = new_end;
+            } else {
+                self.committed_caret = prefix + caret - selected_start;
+                self.committed_anchor = prefix + self.committed_anchor - selected_start;
+            }
             self.committed = outside;
         }
+        update
     }
 
-    /// Close the composition: the preedit goes, then whatever it committed reaches the
-    /// engine. Undelivered preedit updates collapse, so a commit does not flicker through
-    /// its final character first.
+    /// Close the composition inside the current native transaction.
     fn end_composition(&mut self) {
         self.composition = None;
-        while matches!(self.pending.last(), Some(Event::Preedit(_))) {
-            self.pending.pop();
-        }
-        if self.preedit.take().is_some() {
-            self.pending.push(Event::Preedit(None));
-        }
-        self.derive_committed();
+        self.composition_original.clear();
+        self.derive_preedit();
     }
 
     /// Send the composition's text and its cursor as the engine's preedit.
     fn derive_preedit(&mut self) {
+        if self.locked || self.cancelling {
+            return;
+        }
         let next = self.composition.and_then(|(start, end)| {
             let text = self.text.get(start..end).filter(|text| !text.is_empty())?;
             let cursor = (self.caret.clamp(start, end) - start).min(text.len());
             Some((text.to_owned(), cursor))
         });
-        if next == self.preedit {
+        let mut update = self.derive_committed();
+        if next == self.preedit && update.delete.is_none() && update.commit.is_none() {
             return;
         }
         self.preedit = next.clone();
-        self.pending.push(Event::Preedit(
-            next.map(|(text, cursor)| ui_core::Preedit::new(text, cursor)),
-        ));
+        update.preedit = next.map(|(text, cursor)| ui_core::Preedit::new(text, cursor));
+        self.pending
+            .push(ui_core::input::ime::TextInput::Ime(update).event(self.session));
     }
 
     /// The text string's length in the code units TSF indexes by.
@@ -213,7 +243,6 @@ impl StoreState {
             *comp_start = span.0;
             *comp_end = span.1;
         }
-        self.derive_committed();
         self.derive_preedit();
         TS_TEXTCHANGE {
             acpStart: old_start,
@@ -236,6 +265,14 @@ impl StoreState {
     fn take_pending(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.pending)
     }
+
+    fn reset(&mut self, ime: &ImeState) {
+        self.pending.clear();
+        self.composition = None;
+        self.composition_original.clear();
+        self.preedit = None;
+        self.publish(ime);
+    }
 }
 
 /// A composition's range after an edit: text written at a collapsed composition's position
@@ -255,7 +292,11 @@ fn shift_span(
         return (point, point);
     }
     (
-        shift(start, at, removed, inserted),
+        if at <= start && start <= at + removed {
+            at
+        } else {
+            shift(start, at, removed, inserted)
+        },
         shift(end, at, removed, inserted),
     )
 }
@@ -340,6 +381,94 @@ struct TextStore {
     state: Rc<RefCell<StoreState>>,
 }
 
+impl TextStore {
+    fn request_scope(&self, flags: u32, count: u32, attributes: *const GUID) -> Result<()> {
+        let attributes = if count == 0 {
+            &[][..]
+        } else {
+            if attributes.is_null() {
+                return Err(windows::core::Error::from_hresult(
+                    windows::Win32::Foundation::E_INVALIDARG,
+                ));
+            }
+            unsafe { std::slice::from_raw_parts(attributes, count as usize) }
+        };
+        self.state.borrow_mut().requested_scope = (count == 0
+            || attributes.contains(&GUID_PROP_INPUTSCOPE))
+        .then_some(flags & TS_ATTR_FIND_WANT_VALUE != 0);
+        Ok(())
+    }
+}
+
+#[implement(ITfInputScope)]
+struct InputScopeValue {
+    scope: InputScope,
+}
+
+impl ITfInputScope_Impl for InputScopeValue_Impl {
+    fn GetInputScopes(&self, scopes: *mut *mut InputScope, count: *mut u32) -> Result<()> {
+        if scopes.is_null() || count.is_null() {
+            return Err(windows::core::Error::from_hresult(
+                windows::Win32::Foundation::E_INVALIDARG,
+            ));
+        }
+        unsafe {
+            scopes.write(std::ptr::null_mut());
+            count.write(0);
+            let allocation = CoTaskMemAlloc(std::mem::size_of::<InputScope>()).cast::<InputScope>();
+            if allocation.is_null() {
+                return Err(windows::core::Error::from_hresult(
+                    windows::Win32::Foundation::E_OUTOFMEMORY,
+                ));
+            }
+            allocation.write(self.scope);
+            scopes.write(allocation);
+            count.write(1);
+        }
+        Ok(())
+    }
+
+    fn GetPhrase(&self, phrases: *mut *mut windows::core::BSTR, count: *mut u32) -> Result<()> {
+        if phrases.is_null() || count.is_null() {
+            return Err(windows::core::Error::from_hresult(
+                windows::Win32::Foundation::E_INVALIDARG,
+            ));
+        }
+        unsafe {
+            phrases.write(std::ptr::null_mut());
+            count.write(0);
+        }
+        Err(windows::core::Error::from_hresult(E_NOTIMPL))
+    }
+    fn GetRegularExpression(&self) -> Result<windows::core::BSTR> {
+        Err(windows::core::Error::from_hresult(E_NOTIMPL))
+    }
+    fn GetSRGS(&self) -> Result<windows::core::BSTR> {
+        Err(windows::core::Error::from_hresult(E_NOTIMPL))
+    }
+    fn GetXML(&self) -> Result<windows::core::BSTR> {
+        Err(windows::core::Error::from_hresult(E_NOTIMPL))
+    }
+}
+
+fn input_scope(purpose: ui_core::input::ime::ContentPurpose) -> InputScope {
+    use ui_core::input::ime::ContentPurpose as Purpose;
+    use windows::Win32::UI::TextServices::*;
+    match purpose {
+        Purpose::Digits | Purpose::Pin => IS_DIGITS,
+        Purpose::Number => IS_NUMBER,
+        Purpose::Phone => IS_TELEPHONE_FULLTELEPHONENUMBER,
+        Purpose::Url => IS_URL,
+        Purpose::Email => IS_EMAIL_SMTPEMAILADDRESS,
+        Purpose::Name => IS_PERSONALNAME_FULLNAME,
+        Purpose::Password => IS_PASSWORD,
+        Purpose::Date => IS_DATE_FULLDATE,
+        Purpose::Time => IS_TIME_FULLTIME,
+        Purpose::Search => IS_SEARCH,
+        Purpose::Normal | Purpose::Alpha | Purpose::DateTime | Purpose::Terminal => IS_DEFAULT,
+    }
+}
+
 impl ITextStoreACP_Impl for TextStore_Impl {
     fn AdviseSink(&self, riid: *const GUID, punk: Ref<IUnknown>, _mask: u32) -> Result<()> {
         let id =
@@ -376,7 +505,11 @@ impl ITextStoreACP_Impl for TextStore_Impl {
             Some(sink) => unsafe { sink.OnLockGranted(TEXT_STORE_LOCK_FLAGS(flags)) },
             None => Err(windows::core::Error::from_hresult(E_FAIL)),
         };
-        self.state.borrow_mut().locked = false;
+        {
+            let mut state = self.state.borrow_mut();
+            state.locked = false;
+            state.derive_preedit();
+        }
         result.map(|()| S_OK)
     }
 
@@ -603,18 +736,18 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         Err(windows::core::Error::from_hresult(E_NOTIMPL))
     }
 
-    fn RequestSupportedAttrs(&self, _flags: u32, _filter: u32, _attrs: *const GUID) -> Result<()> {
-        Ok(())
+    fn RequestSupportedAttrs(&self, flags: u32, filter: u32, attrs: *const GUID) -> Result<()> {
+        self.request_scope(flags, filter, attrs)
     }
 
     fn RequestAttrsAtPosition(
         &self,
         _position: i32,
-        _filter: u32,
-        _attrs: *const GUID,
-        _flags: u32,
+        filter: u32,
+        attrs: *const GUID,
+        flags: u32,
     ) -> Result<()> {
-        Ok(())
+        self.request_scope(flags, filter, attrs)
     }
 
     fn RequestAttrsTransitioningAtPosition(
@@ -624,6 +757,7 @@ impl ITextStoreACP_Impl for TextStore_Impl {
         _attrs: *const GUID,
         _flags: u32,
     ) -> Result<()> {
+        self.state.borrow_mut().requested_scope = None;
         Ok(())
     }
 
@@ -654,14 +788,39 @@ impl ITextStoreACP_Impl for TextStore_Impl {
 
     fn RetrieveRequestedAttrs(
         &self,
-        _count: u32,
-        _values: *mut windows::Win32::UI::TextServices::TS_ATTRVAL,
+        count: u32,
+        values: *mut windows::Win32::UI::TextServices::TS_ATTRVAL,
         fetched: *mut u32,
     ) -> Result<()> {
         unsafe {
-            if !fetched.is_null() {
-                fetched.write(0);
+            if fetched.is_null() || (count > 0 && values.is_null()) {
+                return Err(windows::core::Error::from_hresult(
+                    windows::Win32::Foundation::E_INVALIDARG,
+                ));
             }
+            fetched.write(0);
+            if count == 0 {
+                return Ok(());
+            }
+            let mut state = self.state.borrow_mut();
+            let Some(with_value) = state.requested_scope.take() else {
+                return Ok(());
+            };
+            let variant = if with_value {
+                let scope: ITfInputScope = InputScopeValue {
+                    scope: input_scope(state.purpose),
+                }
+                .into();
+                VARIANT::from(scope.cast::<IUnknown>()?)
+            } else {
+                VARIANT::default()
+            };
+            values.write(TS_ATTRVAL {
+                idAttr: GUID_PROP_INPUTSCOPE,
+                dwOverlapId: 0,
+                varValue: variant,
+            });
+            fetched.write(1);
         }
         Ok(())
     }
@@ -751,6 +910,11 @@ impl ITfContextOwnerCompositionSink_Impl for TextStore_Impl {
         let mut state = self.state.borrow_mut();
         if let Some((start, end)) = composition.as_ref().and_then(composition_acp) {
             let range = state.range(start, end);
+            state.composition_original = state
+                .text
+                .get(range.0..range.1)
+                .unwrap_or_default()
+                .to_owned();
             state.composition = Some(range);
         }
         // A store that refuses the composition leaves the IME no way to compose at all.
@@ -791,6 +955,7 @@ pub(crate) struct Session {
     hwnd: HWND,
     manager: ITfThreadMgr,
     document: ITfDocumentMgr,
+    context: ITfContext,
     store: Rc<RefCell<StoreState>>,
     /// The document is associated with the window, so TSF routes input to this store.
     attached: bool,
@@ -877,6 +1042,7 @@ impl Session {
                 hwnd,
                 manager,
                 document,
+                context,
                 store,
                 attached: false,
                 swallow_char: Cell::new(false),
@@ -942,6 +1108,42 @@ impl Session {
         {
             log::warn!("tsf: the store could not report its layout: {error}");
         }
+    }
+
+    pub(crate) fn reset(session: &Rc<RefCell<Self>>, ime: &ImeState) -> Result<()> {
+        let (context, store) = {
+            let session = session.borrow();
+            (session.context.clone(), Rc::clone(&session.store))
+        };
+        store.borrow_mut().cancelling = true;
+        let result = context
+            .cast::<ITfContextOwnerCompositionServices>()
+            .and_then(|services| unsafe {
+                services.TerminateComposition(None::<&ITfCompositionView>)
+            });
+        if let Err(error) = result {
+            store.borrow_mut().cancelling = false;
+            return Err(error);
+        }
+        let (sink, old_end, new_end) = {
+            let mut state = store.borrow_mut();
+            let old_end = state.units();
+            state.reset(ime);
+            state.cancelling = false;
+            (state.sink.clone(), old_end, state.units())
+        };
+        if let Some(sink) = sink {
+            let change = TS_TEXTCHANGE {
+                acpStart: 0,
+                acpOldEnd: old_end,
+                acpNewEnd: new_end,
+            };
+            unsafe {
+                sink.OnTextChange(Default::default(), &change)?;
+                sink.OnSelectionChange()?;
+            }
+        }
+        Ok(())
     }
 
     /// Forward a key to the input methods; true when one took it.
@@ -1029,6 +1231,7 @@ mod tests {
         let mut state = StoreState::new(HWND::default());
         state.publish(&ImeState {
             enabled: true,
+            session: Some(ui_core::input::ime::TextSessionId::new()),
             surrounding: Some((text.to_owned(), caret, caret)),
             ..ImeState::default()
         });
@@ -1046,19 +1249,90 @@ mod tests {
         store.derive_preedit();
         assert_eq!(
             store.take_pending(),
-            vec![Event::Preedit(Some(Preedit::new("ni", 2)))]
+            vec![
+                ui_core::input::ime::TextInput::Ime(ImeUpdate {
+                    preedit: Some(Preedit::new("ni", 2)),
+                    ..Default::default()
+                })
+                .event(store.session)
+            ]
         );
 
         // The commit writes the final text inside the still-open composition, as TSF does,
         // and only then ends it.
+        store.locked = true;
         store.replace(2, 4, "\u{4f60}");
         store.end_composition();
+        assert!(store.take_pending().is_empty());
+        store.locked = false;
+        store.derive_preedit();
         assert_eq!(
             store.take_pending(),
-            vec![Event::Preedit(None), Event::Text("\u{4f60}".to_owned())]
+            vec![
+                ui_core::input::ime::TextInput::Ime(ImeUpdate {
+                    commit: Some("\u{4f60}".to_owned()),
+                    ..Default::default()
+                })
+                .event(store.session)
+            ]
         );
         assert_eq!(store.committed, "ab\u{4f60}");
         assert_eq!(store.committed_caret, "ab\u{4f60}".len());
+
+        let mut selected = state("甲乙丙丁", 9);
+        selected.committed_anchor = 3;
+        selected.anchor = 3;
+        selected.composition = Some((3, 9));
+        selected.composition_original = "乙丙".into();
+        selected.locked = true;
+        selected.replace(1, 3, "ni");
+        selected.locked = false;
+        selected.derive_preedit();
+        assert_eq!(selected.committed, "甲乙丙丁");
+        assert_eq!(
+            selected.take_pending(),
+            vec![
+                ui_core::input::ime::TextInput::Ime(ImeUpdate {
+                    preedit: Some(Preedit::new("ni", 2)),
+                    ..Default::default()
+                })
+                .event(selected.session)
+            ]
+        );
+        selected.locked = true;
+        selected.replace(1, 3, "你");
+        selected.end_composition();
+        selected.locked = false;
+        selected.derive_preedit();
+        assert_eq!(
+            selected.take_pending(),
+            vec![
+                ui_core::input::ime::TextInput::Ime(ImeUpdate {
+                    commit: Some("你".into()),
+                    ..Default::default()
+                })
+                .event(selected.session)
+            ]
+        );
+        assert_eq!(selected.committed, "甲你丁");
+
+        selected.composition = Some((3, 3));
+        selected.replace(1, 1, "pending");
+        selected.cancelling = true;
+        selected.end_composition();
+        let replacement = ImeState {
+            enabled: true,
+            surrounding: Some(("外部".into(), 6, 6)),
+            ..Default::default()
+        };
+        selected.reset(&replacement);
+        selected.cancelling = false;
+        assert!(selected.take_pending().is_empty());
+        assert_eq!(selected.text, "外部");
+        assert_eq!(selected.committed, "外部");
+        assert_eq!(selected.caret, 6);
+        assert!(selected.composition.is_none());
+        assert!(selected.preedit.is_none());
     }
 
     /// An input method's request to remove text before the caret reaches the engine as byte
@@ -1077,10 +1351,17 @@ mod tests {
         store.composition = Some((3, 5));
         assert_eq!(
             store.take_pending(),
-            vec![Event::DeleteSurrounding {
-                before: 2,
-                after: 0
-            }]
+            vec![
+                ui_core::input::ime::TextInput::Ime(ImeUpdate {
+                    delete: Some(SurroundingDelete {
+                        before: 2,
+                        after: 0
+                    }),
+                    preedit: Some(Preedit::new("ni", 2)),
+                    commit: None
+                })
+                .event(store.session)
+            ]
         );
         assert_eq!(store.committed, "hel");
         assert_eq!(store.committed_caret, 3);
@@ -1100,10 +1381,17 @@ mod tests {
         store.replace(1, 2, "");
         assert_eq!(
             store.take_pending(),
-            vec![Event::DeleteSurrounding {
-                before: 3,
-                after: 0
-            }]
+            vec![
+                ui_core::input::ime::TextInput::Ime(ImeUpdate {
+                    delete: Some(SurroundingDelete {
+                        before: 3,
+                        after: 0
+                    }),
+                    preedit: Some(Preedit::new("a", 1)),
+                    commit: None
+                })
+                .event(store.session)
+            ]
         );
     }
 

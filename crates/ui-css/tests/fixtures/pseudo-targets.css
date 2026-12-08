@@ -1,0 +1,42 @@
+.field, .field::before, .field::after, .field::placeholder {
+  color: black;
+  @media (prefers-color-scheme: dark) {
+    color: white;
+  }
+  &:focus { color: blue; }
+  opacity: 0.4;
+  &::before { opacity: 0.6; }
+}
+.field:hover::before { min-width: 11px; }
+.field::before:hover { min-height: 12px; }
+.field::before:is(:active, .invalid):not(:focus) { max-width: 13px; }
+.field::before::marker { max-height: 14px; }
+.field::after { --local: 0.7; opacity: var(--local); }
+.field::placeholder {
+  color: red;
+  --hint-size: 23px;
+  font-size: var(--hint-size);
+  width: var(--hint-size);
+  padding: 99px;
+  transform: translateX(99px);
+  line-height: 99px;
+}
+.field {
+  &::placeholder { color: green; }
+}
+.field::before {
+  & { padding: 99px; }
+  @layer targets { margin: 7px; }
+}
+@scope (.host) {
+  .field::before { width: 15px; }
+}
+.host:has(> .field) { opacity: 0.8; }
+.field:first-child::before { height: 16px; }
+.field:is(::before, .field) { max-width: 17px; }
+.field::before:is(:is(:hover, .invalid), :not(.invalid), :where(:focus)) { min-width: 18px; }
+.field { ::after { opacity: 0.9; } }
+.field::after, #unused::before {
+  @media (prefers-color-scheme: dark) { min-height: 19px; }
+}
+.field::after { min-height: 20px; }

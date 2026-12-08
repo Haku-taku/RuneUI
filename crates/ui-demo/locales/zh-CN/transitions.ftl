@@ -1,0 +1,15 @@
+transition-eyebrow = 保留生命周期
+transition-title = 进入、离场与更慢的后代
+transition-body = 生命周期类就是普通 CSS。外层面板 240ms 离场，内层卡片保留自己的 900ms 轨道。
+transition-hide-inner = 隐藏内层卡片
+transition-hide-outer = 隐藏外层面板
+transition-reset = 重置
+transition-outer-eyebrow = 外层面板
+transition-outer-title = 240ms 离场
+transition-outer-body = 这段先结束后，面板不再绘制自身表面，但继续为更慢的子节点保留裁切、transform 与组透明度。
+transition-inner-eyebrow = 内层卡片
+transition-inner-title = 900ms 离场
+transition-inner-body = 这个片段拥有更长的过渡，因此祖先会以仅绘制上下文的 shell 形式保留到它结束。
+transition-note-title = 观察顺序
+transition-note-body = 先隐藏内层卡片，再隐藏外层面板。外层表面在 240ms 消失，内层卡片继续移动与淡出到 900ms。
+transition-note-order = 重置会再次播放两段进入；减少动态偏好仍会直接结束这些阶段。

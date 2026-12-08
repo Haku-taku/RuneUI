@@ -1,0 +1,37 @@
+[package]
+name = "ui-webview-cef"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Optional CEF off-screen browser producer for the native host."
+readme = "README.md"
+
+[lib]
+path = "src/webview.rs"
+
+[features]
+default = []
+runtime = ["dep:cef", "dep:cef-dll-sys", "dep:libc", "dep:ui-core", "dep:ui-webview", "dep:ui-gpu-egl"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ui-core = { workspace = true, optional = true }
+ui-webview = { workspace = true, optional = true }
+cef = { version = "=158.1.0", default-features = false, optional = true }
+cef-dll-sys = { version = "=158.1.0", features = ["runtime-loading"], optional = true }
+libc = { version = "0.2", optional = true }
+ui-gpu-egl = { path = "../ui-gpu-egl", optional = true }
+
+[[bin]]
+name = "ui-webview-cef-helper"
+path = "src/helper.rs"
+required-features = ["runtime"]
+
+[[bin]]
+name = "ui-webview-cef-assets"
+path = "src/assets_bin.rs"
+
+[[test]]
+name = "runtime_loading"
+path = "tests/runtime_loading.rs"
+required-features = ["runtime"]

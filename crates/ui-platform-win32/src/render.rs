@@ -32,17 +32,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ui_core::Damage;
-use ui_core::draw::DrawList;
+use ui_core::render::draw::{CompositionList, DrawList};
 use ui_platform::present::{CanvasFrame, PresentStats};
 use ui_platform::window::ColourPolicy;
-use windows::Win32::Foundation::{HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{HANDLE, HWND, RPC_E_CHANGED_MODE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, SetEvent,
     SetWaitableTimer, TIMER_ALL_ACCESS, WaitForMultipleObjects, WaitForSingleObject,
 };
 
 use crate::frame_pace::FramePace;
-use crate::presenter::{Alpha, AtlasUpdate, Win32Presenter};
+use crate::presenter::{Alpha, AtlasUpdate, ExternalVisualHost, Win32Presenter};
 
 /// A chain the thread waits on when no window's frame is due.
 const IDLE: u32 = u32::MAX;
@@ -59,6 +60,7 @@ const DEFAULT_PERIOD: Duration = Duration::from_micros(16_667);
 /// One frame as the loop hands it over: everything the GPU needs, owned by the packet.
 pub(crate) struct FramePacket {
     pub scene: DrawList,
+    pub compositions: CompositionList,
     pub damage: Damage,
     pub canvases: Vec<CanvasFrame>,
     pub atlas: Option<AtlasUpdate>,
@@ -146,6 +148,7 @@ enum Command {
         refresh_hz: Option<f32>,
         pace: Arc<FramePace>,
         shared: Arc<Shared>,
+        external_visuals: ExternalVisualHost,
         reply: Sender<Result<usize, String>>,
     },
     Frame {
@@ -218,7 +221,7 @@ fn service() -> Arc<Service> {
         });
         let thread_service = Arc::clone(&service);
         thread::Builder::new()
-            .name(String::from("crabsnap-gpu"))
+            .name(String::from("ui-gpu"))
             .spawn(move || run(thread_service))
             .expect("the GPU thread could not start");
         service
@@ -253,6 +256,7 @@ impl RenderThread {
         uncapped: bool,
         refresh_hz: Option<f32>,
         pace: Arc<FramePace>,
+        external_visuals: ExternalVisualHost,
     ) -> Result<Self, String> {
         let shared = Arc::new(Shared::new());
         let (reply, answer) = mpsc::channel();
@@ -266,6 +270,7 @@ impl RenderThread {
             refresh_hz,
             pace,
             shared: Arc::clone(&shared),
+            external_visuals: external_visuals.clone(),
             reply,
         });
         match await_reply(&answer, "an open") {
@@ -410,6 +415,7 @@ struct Entry {
     /// When the chain last took a frame; `None` until the first.
     last: Option<Instant>,
     supersample: u32,
+    external_visuals: ExternalVisualHost,
 }
 
 /// How long until this surface may present, or zero when it may now.
@@ -452,7 +458,39 @@ fn milliseconds(wait: Duration) -> u32 {
     ms.clamp(1, u128::from(IDLE) - 1) as u32
 }
 
+/// The GPU thread's COM apartment. DComp objects stay on this thread; the agile references
+/// the UI thread resolves require an initialized apartment here.
+struct Apartment {
+    uninitialize: bool,
+}
+
+impl Apartment {
+    fn enter() -> windows::core::Result<Self> {
+        // SAFETY: the matching release is in `drop`, which knows who opened the apartment.
+        let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if initialized == RPC_E_CHANGED_MODE {
+            return Ok(Self {
+                uninitialize: false,
+            });
+        }
+        initialized.ok()?;
+        Ok(Self { uninitialize: true })
+    }
+}
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        if self.uninitialize {
+            // SAFETY: this balances the successful `CoInitializeEx` in `enter`.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 fn run(service: Arc<Service>) {
+    let _apartment = Apartment::enter().inspect_err(|error| {
+        log::error!("ui-platform-win32: initialize COM on the GPU thread: {error}");
+    });
     // The wait API's own timeout is measured in the system's clock tick, which is 15.6 ms
     // unless something raises it: a 275 Hz surface paced by that would run at 64 frames a
     // second. A high-resolution waitable timer is a deadline the wait can honour, and it
@@ -595,11 +633,18 @@ fn apply(command: Command, entries: &mut Vec<Option<Entry>>) {
             refresh_hz,
             pace,
             shared,
+            external_visuals,
             reply,
         } => {
             let hwnd = HWND(hwnd as *mut core::ffi::c_void);
             log::debug!("ui-platform-win32: opening a chain for {hwnd:?}");
-            match Win32Presenter::open_raw(hwnd, size, alpha, colour) {
+            match Win32Presenter::open_raw_with_visuals(
+                hwnd,
+                size,
+                alpha,
+                colour,
+                external_visuals.clone(),
+            ) {
                 Ok(presenter) => {
                     let entry = Entry {
                         presenter: Some(presenter),
@@ -614,6 +659,7 @@ fn apply(command: Command, entries: &mut Vec<Option<Entry>>) {
                         period: period(refresh_hz),
                         last: None,
                         supersample: 1,
+                        external_visuals,
                     };
                     let index = match entries.iter().position(Option::is_none) {
                         Some(index) => {
@@ -629,6 +675,7 @@ fn apply(command: Command, entries: &mut Vec<Option<Entry>>) {
                     let _ = reply.send(Ok(index));
                 }
                 Err(error) => {
+                    log::debug!("ui-platform-win32: opening a chain failed: {error}");
                     let _ = reply.send(Err(error.to_string()));
                 }
             }
@@ -730,6 +777,7 @@ fn submit(index: usize, entries: &mut [Option<Entry>]) {
                     entry.alpha,
                     entry.colour,
                     entry.supersample,
+                    entry.external_visuals.clone(),
                 ) {
                     Ok(fresh) => {
                         entry.presenter = Some(fresh);
@@ -779,6 +827,7 @@ fn rebuild(entry: &mut Entry, reason: &str) -> Result<(), String> {
         entry.alpha,
         entry.colour,
         entry.supersample,
+        entry.external_visuals.clone(),
     )
     .map_err(|error| format!("the chain could not be rebuilt after {reason}: {error}"))?;
     entry.presenter = Some(fresh);
@@ -798,9 +847,11 @@ fn reopen(
     alpha: Alpha,
     colour: ColourPolicy,
     supersample: u32,
+    external_visuals: ExternalVisualHost,
 ) -> Result<Win32Presenter, String> {
     let mut presenter =
-        Win32Presenter::open_raw(hwnd, size, alpha, colour).map_err(|error| error.to_string())?;
+        Win32Presenter::open_raw_with_visuals(hwnd, size, alpha, colour, external_visuals)
+            .map_err(|error| error.to_string())?;
     presenter.renderer_mut().set_supersample(supersample);
     Ok(presenter)
 }
@@ -810,12 +861,13 @@ fn draw(presenter: &mut Win32Presenter, packet: &mut FramePacket) -> Result<Pres
     presenter
         .resize(packet.size, packet.scale)
         .map_err(|error| error.to_string())?;
-    presenter.present_uploads(
+    presenter.present_uploads_with_compositions(
         &packet.scene,
         &packet.damage,
         &packet.canvases,
         packet.atlas.take(),
         packet.color_atlas.take(),
         0,
+        &packet.compositions,
     )
 }

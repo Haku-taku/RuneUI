@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use ui_core::geom::Point;
+use ui_core::foundation::geom::Point;
 use xkbcommon::xkb;
 
 /// A key event translated from the compositor's evdev codes.
@@ -168,6 +168,33 @@ impl InputState {
         }
     }
 
+    /// Effective command modifiers reported by the compositor.
+    pub(crate) fn modifiers(&self) -> ui_core::Modifiers {
+        let Some(state) = self.xkb_state.as_ref() else {
+            return ui_core::Modifiers::NONE;
+        };
+        ui_core::Modifiers {
+            shift: state.mod_name_is_active(xkb::MOD_NAME_SHIFT, xkb::STATE_MODS_EFFECTIVE),
+            ctrl: state.mod_name_is_active(xkb::MOD_NAME_CTRL, xkb::STATE_MODS_EFFECTIVE),
+            alt: state.mod_name_is_active(xkb::MOD_NAME_ALT, xkb::STATE_MODS_EFFECTIVE),
+            logo: state.mod_name_is_active(xkb::MOD_NAME_LOGO, xkb::STATE_MODS_EFFECTIVE),
+        }
+    }
+
+    pub(crate) fn keyboard_enter(&mut self, keys: &[u8]) {
+        self.held.clear();
+        for bytes in keys.chunks_exact(4) {
+            if let Ok(bytes) = bytes.try_into() {
+                self.key(u32::from_ne_bytes(bytes), true);
+            }
+        }
+    }
+
+    pub(crate) fn keyboard_leave(&mut self) {
+        self.held.clear();
+        self.update_modifiers(0, 0, 0, 0);
+    }
+
     /// Record a typed character for the next frame.
     pub fn push_text(&mut self, c: char) {
         if !c.is_control() {
@@ -205,14 +232,104 @@ mod tests {
     }
 
     #[test]
-    fn a_control_chord_still_names_its_letter() {
-        // Ctrl turns xkb's utf8 into a control character; the key must still say which one.
-        let mut s = InputState::new();
-        let keymap = xkb::Keymap::new_from_names(&s.xkb_context, "", "", "us", "", None, 0)
+    fn compositor_modifiers_override_key_history_across_focus_changes() {
+        let mut input = InputState::new();
+        let keymap = xkb::Keymap::new_from_names(&input.xkb_context, "", "", "us", "", None, 0)
             .expect("the us layout is installed");
-        s.xkb_state = Some(xkb::State::new(&keymap));
-        s.key(29, true); // KEY_LEFTCTRL
-        s.update_modifiers(1 << 2, 0, 0, 0);
-        assert_eq!(s.key(46, true), Some('c'), "Ctrl+C must name the letter c");
+        let control = 1 << keymap.mod_get_index(xkb::MOD_NAME_CTRL);
+        let logo = 1 << keymap.mod_get_index(xkb::MOD_NAME_LOGO);
+        input.xkb_state = Some(xkb::State::new(&keymap));
+        input.key(29, true);
+        input.update_modifiers(control, 0, 0, 0);
+        assert_eq!(
+            input.key(46, true),
+            Some('c'),
+            "Ctrl+C must name the letter c"
+        );
+        assert!(input.modifiers().ctrl);
+
+        input.key(125, true);
+        input.update_modifiers(control | logo, 0, 0, 0);
+        assert!(input.modifiers().logo);
+        input.update_modifiers(control, 0, 0, 0);
+        assert_eq!(
+            input.modifiers(),
+            ui_core::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            "a missed Super release cannot contaminate Ctrl+V"
+        );
+
+        input.keyboard_leave();
+        assert_eq!(input.held_count(), 0);
+        assert_eq!(input.modifiers(), ui_core::Modifiers::NONE);
+
+        input.keyboard_enter(&97u32.to_ne_bytes());
+        input.update_modifiers(control, 0, 0, 0);
+        assert!(input.is_held(0xffe4));
+        assert_eq!(
+            input.take_typed(),
+            Vec::<char>::new(),
+            "entry does not type held keys"
+        );
+        assert!(
+            input.modifiers().ctrl,
+            "right Ctrl held before entry is active"
+        );
+        assert_eq!(input.key(47, true), Some('v'));
+
+        input.keyboard_leave();
+        input.keyboard_enter(&[]);
+        assert_eq!(input.held_count(), 0);
+        for (name, code, expected) in [
+            (
+                xkb::MOD_NAME_SHIFT,
+                54,
+                ui_core::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                xkb::MOD_NAME_CTRL,
+                97,
+                ui_core::Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                xkb::MOD_NAME_ALT,
+                56,
+                ui_core::Modifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                xkb::MOD_NAME_LOGO,
+                126,
+                ui_core::Modifiers {
+                    logo: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let mask = 1 << keymap.mod_get_index(name);
+            input.key(code, true);
+            input.update_modifiers(mask, 0, 0, 0);
+            assert_eq!(input.modifiers(), expected, "depressed {name}");
+            input.key(code, false);
+            input.update_modifiers(0, mask, 0, 0);
+            assert_eq!(input.modifiers(), expected, "latched {name}");
+            input.update_modifiers(0, 0, mask, 0);
+            assert_eq!(input.modifiers(), expected, "locked {name}");
+            input.keyboard_leave();
+        }
+        input.key(30, true);
+        input.keyboard_enter(&48u32.to_ne_bytes());
+        assert!(!input.is_held(u32::from('a')));
+        assert!(input.is_held(u32::from('b')));
     }
 }

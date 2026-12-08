@@ -4,8 +4,8 @@
 //! without the other leaves a formula that looks editable and edits nothing, which is what
 //! this drives end to end without a window.
 
-use ui_core::change::Change;
-use ui_core::geom::{Color, Point};
+use ui_core::foundation::geom::{Color, Point};
+use ui_core::input::change::Change;
 use ui_core::layout::SizeClass;
 use ui_core::{Decl, Event, Id, NodeData, NodeKind, PointerButton};
 use ui_platform::{App, AppLoop, Element};
@@ -124,7 +124,7 @@ fn a_press_takes_the_keyboard_and_a_character_reaches_the_app() {
 }
 
 /// The laid-out formula, or `None` when the host has no math face to paint one.
-fn formula_node<A: App>(loop_: &AppLoop<A>) -> Option<ui_core::math::Formula> {
+fn formula_node<A: App>(loop_: &AppLoop<A>) -> Option<ui_core::text::formula::Formula> {
     let nid = loop_.tree().find_by_id(FORMULA)?;
     match &loop_.tree().get(nid)?.data {
         NodeData::Math { formula, .. } => Some((**formula).clone()),

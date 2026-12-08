@@ -1,0 +1,44 @@
+Description: Remove WebView2Loader link directives so the host can load the DLL dynamically
+Author: UI framework contributors
+Origin: other, local UI framework vendor patch
+Forwarded: no
+Last-Update: 2026-12-08
+X-Upstream-Commit: edc2caf886175ccaebe86078c9cfe1ae2a187328 (crates/bindings)
+X-License: MIT
+
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -14,7 +14,7 @@
+ rust-version = "1.82"
+ name = "webview2-com-sys"
+ version = "0.39.1"
+-build = "build.rs"
++build = false
+ autolib = false
+ autobins = false
+ autoexamples = false
+@@ -57,6 +57,3 @@
+ 
+ [dependencies.windows-core]
+ version = "0.62"
+-
+-[build-dependencies.thiserror]
+-version = "2"
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -12,14 +12,6 @@
+                 mod windows_core {
+                     macro_rules! link_webview2 {
+                         ($library:literal $abi:literal fn $($function:tt)*) => (
+-                            #[cfg_attr(
+-                                target_env = "msvc",
+-                                link(name = "WebView2LoaderStatic", kind = "static")
+-                            )]
+-                            #[cfg_attr(
+-                                not(target_env = "msvc"),
+-                                link(name = "WebView2Loader.dll")
+-                            )]
+                             extern $abi {
+                                 pub fn $($function)*;
+                             }
+

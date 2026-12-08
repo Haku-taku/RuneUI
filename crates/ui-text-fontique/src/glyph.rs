@@ -7,7 +7,7 @@ use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::raw::TableProvider;
 
-use ui_core::draw::GlyphKind;
+use ui_core::render::draw::GlyphKind;
 use ui_text::{FaceId, Variations};
 
 /// A rasterized glyph: coverage bytes plus placement relative to the pen origin.
@@ -449,16 +449,16 @@ impl OutlinePen for ContourPen {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GlyphBlit {
     /// Tile in atlas texture coordinates, never scaled.
-    pub atlas: ui_core::geom::Rect,
+    pub atlas: ui_core::foundation::geom::Rect,
     /// Destination in device pixels.
-    pub dest: ui_core::geom::Rect,
+    pub dest: ui_core::foundation::geom::Rect,
     /// Which atlas `atlas` refers to.
     pub kind: GlyphKind,
 }
 
 impl GlyphBlit {
     /// Destination in logical units, for primitives authored in logical space.
-    pub fn dest_logical(&self, scale: f32) -> ui_core::geom::Rect {
+    pub fn dest_logical(&self, scale: f32) -> ui_core::foundation::geom::Rect {
         let scale = if scale.is_finite() && scale > 0.0 {
             scale
         } else {
@@ -467,7 +467,7 @@ impl GlyphBlit {
         if (scale - 1.0).abs() < f32::EPSILON {
             return self.dest;
         }
-        ui_core::geom::Rect::new(
+        ui_core::foundation::geom::Rect::new(
             self.dest.origin.x / scale,
             self.dest.origin.y / scale,
             self.dest.size.w / scale,
@@ -938,13 +938,13 @@ impl GlyphCache {
             GlyphKind::Color => 0.0,
         };
         Some(GlyphBlit {
-            atlas: ui_core::geom::Rect::new(
+            atlas: ui_core::foundation::geom::Rect::new(
                 slot.x as f32,
                 slot.y as f32,
                 slot.width as f32,
                 slot.height as f32,
             ),
-            dest: ui_core::geom::Rect::new(
+            dest: ui_core::foundation::geom::Rect::new(
                 (origin_x + slot.left) as f32,
                 baseline_y - phase - slot.top as f32,
                 slot.width as f32,

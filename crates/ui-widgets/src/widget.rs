@@ -27,7 +27,7 @@ pub trait Widget {
     fn change(
         &self,
         _state: &crate::state::WidgetState,
-        _bounds: ui_core::geom::Rect,
+        _bounds: ui_core::foundation::geom::Rect,
     ) -> Option<ui_core::Change> {
         None
     }
@@ -46,15 +46,6 @@ pub trait Widget {
     }
 }
 
-/// Resolve a control into this frame's declaration without placing it as an element.
-///
-/// For tests that inspect a declaration. A placed control must go through
-/// `Cx::element`, the only route that carries `change()` to the engine — a `Decl` has
-/// nowhere to put it, so a control placed as a bare declaration silently stops reporting.
-pub fn decl_only(control: &dyn Widget, cx: &mut crate::cx::Cx<'_, '_>) -> Decl {
-    cx.with_cx(|inner| control.decl(inner))
-}
-
 /// Blanket forwarding, so `Box<dyn Widget>` and `&dyn Widget` compose without ceremony.
 impl<T: Widget + ?Sized> Widget for Box<T> {
     fn decl(&self, cx: &Cx<'_, '_>) -> Decl {
@@ -64,7 +55,7 @@ impl<T: Widget + ?Sized> Widget for Box<T> {
     fn change(
         &self,
         state: &crate::state::WidgetState,
-        bounds: ui_core::geom::Rect,
+        bounds: ui_core::foundation::geom::Rect,
     ) -> Option<ui_core::Change> {
         (**self).change(state, bounds)
     }
@@ -86,7 +77,7 @@ impl<T: Widget + ?Sized> Widget for &T {
     fn change(
         &self,
         state: &crate::state::WidgetState,
-        bounds: ui_core::geom::Rect,
+        bounds: ui_core::foundation::geom::Rect,
     ) -> Option<ui_core::Change> {
         (**self).change(state, bounds)
     }
@@ -103,8 +94,8 @@ impl<T: Widget + ?Sized> Widget for &T {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ui_core::{Id, NodeKind};
     use ui_core::Env;
+    use ui_core::{Id, NodeKind};
 
     /// A bare context for tests that do not care which node is hot.
     pub(crate) fn test_env() -> std::sync::Arc<Env> {

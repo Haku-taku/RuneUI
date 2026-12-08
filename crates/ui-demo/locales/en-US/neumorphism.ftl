@@ -1,0 +1,11 @@
+neu-eyebrow = BOX-SHADOW / REFERENCE STUDY
+neu-title = Soft surfaces
+neu-description = Two opposing shadows lift this card from its own background. A recessed panel reverses the light without changing the surface color.
+neu-well-title = Recessed surface
+neu-well-body = Two inset shadows share one box. The first shadow paints above the second, exactly as a CSS list specifies.
+neu-raised = Raised
+neu-inset = Inset
+neu-flatten = Flatten the card
+neu-restore = Restore the shadows
+neu-interaction = Hover, press or use Tab. Toggle the card to inspect the 400 ms shadow fade.
+neu-reference = Reference: Themesberg · Neumorphism UI (MIT). Original surface, shadow colors and offsets; composed here to exercise CSS rendering.

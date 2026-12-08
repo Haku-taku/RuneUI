@@ -7,9 +7,9 @@ use std::io::Write;
 use std::path::Path;
 use std::rc::Rc;
 
-use ui_core::colour::BufferFormat;
-use ui_core::damage::Damage;
-use ui_core::draw::DrawList;
+use ui_core::foundation::colour::BufferFormat;
+use ui_core::render::damage::Damage;
+use ui_core::render::draw::DrawList;
 use ui_core::timed;
 use ui_gpu_egl::{
     DmaBufTarget as GpuTarget, EglContext, GpuError, SyncTimeline, output_render_node,
@@ -23,6 +23,18 @@ use crate::window::{HdrSurface, WaylandWindow, WindowError, device_size};
 /// How many dma-buf targets to cycle: the compositor holds one while we draw the other.
 const TARGETS: usize = 2;
 static PREV_FRAME: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+
+/// The renderer copies the current band and carried bands into the target, so both are damage.
+fn reported_band(band: Option<[i32; 4]>, carry: &[[i32; 4]], size: (u32, u32)) -> Option<[i32; 4]> {
+    let band = band?;
+    Some(carry.iter().fold(band, |a, b| {
+        let x0 = a[0].min(b[0]).max(0);
+        let y0 = a[1].min(b[1]).max(0);
+        let x1 = (a[0] + a[2]).max(b[0] + b[2]).min(size.0 as i32);
+        let y1 = (a[1] + a[3]).max(b[1] + b[3]).min(size.1 as i32);
+        [x0, y0, (x1 - x0).max(0), (y1 - y0).max(0)]
+    }))
+}
 
 thread_local! {
     /// One EGL context per render node. An EGL context, its GBM device and its display
@@ -49,15 +61,15 @@ fn context_for(node: &str, cnode: &std::ffi::CStr) -> Result<Rc<EglContext>, Gpu
 const RELEASE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// The destination one declared surface gives the renderer.
-fn destination(surface: HdrSurface) -> ui_core::colour::Destination {
-    ui_core::colour::Destination {
-        domain: ui_core::colour::Domain::Extended {
+fn destination(surface: HdrSurface) -> ui_core::foundation::colour::Destination {
+    ui_core::foundation::colour::Destination {
+        domain: ui_core::foundation::colour::Domain::Extended {
             reference_nits: surface.reference_nits as f32,
             min_nits: surface.min_nits,
             peak_nits: surface.max_nits,
-            encoding: ui_core::colour::OutputEncoding::Pq,
+            encoding: ui_core::foundation::colour::OutputEncoding::Pq,
         },
-        tone: ui_core::colour::ToneMapping::Bt2390,
+        tone: ui_core::foundation::colour::ToneMapping::Bt2390,
     }
 }
 
@@ -230,6 +242,9 @@ impl GpuWindow {
             .map_err(|_| GpuWindowError::InvalidNode(node.clone()))?;
         let ctx = context_for(&node, cnode.as_c_str())?;
         let mut device = GlDevice::new(ctx.gl_handle(), ctx.is_gles());
+        device.set_image_importer(Rc::new(ui_gpu_egl::external::DmaBufImporter::new(
+            ctx.clone(),
+        )));
         let mut renderer = GpuRenderer::new(&mut device)?;
         // A surface that asked for `Auto` takes its output's description; on an HDR output
         // that also means encoding to PQ in a wide-enough buffer. Everything else is SDR.
@@ -441,6 +456,7 @@ impl GpuWindow {
                 canvases,
             )
         )?;
+        let copied_band = reported_band(stats.band, &self.recent_bands, self.size);
         let full = [0, 0, self.size.0 as i32, self.size.1 as i32];
         self.recent_bands.push(stats.band.unwrap_or(full));
         while self.recent_bands.len() >= TARGETS {
@@ -481,12 +497,12 @@ impl GpuWindow {
         self.release_point += 1;
         let release_point = self.release_point;
         self.release_points[self.next] = release_point;
-        // Report what this frame actually redrew. Everything outside the band is already the
-        // same in the handed-over buffer, so the compositor may keep its copy there.
-        let reported = match stats.band {
+        // Report every region copied into this target. A carried band is new to this buffer
+        // even though it was not drawn during this frame.
+        let reported = match copied_band {
             Some([x, y, w, h]) => {
                 let s = scale.max(f32::EPSILON);
-                Damage::Rects(vec![ui_core::geom::Rect::new(
+                Damage::Rects(vec![ui_core::foundation::geom::Rect::new(
                     x as f32 / s,
                     y as f32 / s,
                     w as f32 / s,
@@ -496,7 +512,7 @@ impl GpuWindow {
             None => Damage::Full,
         };
         // Probe: a handed-over buffer promises the whole surface, so it must match the frame.
-        if std::env::var_os("CRABSNAP_TARGET_CHECK").is_some() {
+        if std::env::var_os("UI_TARGET_CHECK").is_some() {
             if let Some((n, bbox)) = self.renderer.diff_frame(&mut self.device, target) {
                 eprintln!(
                     "[target-check] differing={n} bbox={bbox:?} band={:?} reported={reported:?}",
@@ -621,7 +637,7 @@ impl GpuWindow {
             }
             None => {
                 self.renderer
-                    .set_destination(ui_core::colour::Destination::SDR);
+                    .set_destination(ui_core::foundation::colour::Destination::SDR);
                 self.renderer
                     .set_gamut([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
             }
@@ -665,6 +681,32 @@ impl GpuWindow {
             t.release(&self.ctx);
         }
         self.targets.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reported_band;
+
+    #[test]
+    fn a_rotating_target_reports_the_bands_it_received_from_its_previous_turns() {
+        let current = [10, 20, 30, 40];
+        let carried = [60, 70, 20, 10];
+        assert_eq!(
+            reported_band(Some(current), &[carried], (200, 200)),
+            Some([10, 20, 70, 60]),
+            "a presented buffer must report every region the renderer copied into it"
+        );
+        assert_eq!(
+            reported_band(Some(current), &[[0, 0, 200, 200]], (200, 200)),
+            Some([0, 0, 200, 200]),
+            "a full carried copy needs a full-surface report"
+        );
+        assert_eq!(
+            reported_band(None, &[carried], (200, 200)),
+            None,
+            "a full copy remains a full-surface report"
+        );
     }
 }
 

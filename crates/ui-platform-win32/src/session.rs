@@ -7,12 +7,12 @@ use std::time::Duration;
 
 use ui_core::Damage;
 use ui_core::NodeId;
-use ui_core::draw::DrawList;
-use ui_core::geom::Point;
+use ui_core::foundation::geom::Point;
+use ui_core::render::draw::{CompositionList, DrawList};
 use ui_platform::chooser::{
     ChooserAnswer, ChooserCapabilities, ChooserError, ChooserId, ChooserRequest,
 };
-use ui_platform::clipboard::{ClipboardCommand, ClipboardCopy};
+use ui_platform::clipboard::ClipboardCopy;
 use ui_platform::driver::{Driver, FrameHost as _, Turn};
 use ui_platform::host::{Engine, PresentationOptions, SurfaceHandle, SurfaceStep};
 use ui_platform::present::{CanvasFrame, PresentStats, SceneTarget};
@@ -22,7 +22,7 @@ use ui_platform::view::{App, AppLoop, SceneFrameOutcome};
 use ui_platform::window::{PopupSpec, SurfaceRole, SurfaceSpec};
 
 use crate::frame_pace::FramePace;
-use crate::presenter::AtlasUpdate;
+use crate::presenter::{AtlasUpdate, ExternalVisualHost};
 use crate::render::{FramePacket, RenderThread};
 use crate::window::Win32Window;
 
@@ -33,14 +33,14 @@ use crate::window::Win32Window;
 pub struct Presenter {
     /// The device, chain and presents; stopped before the window goes, in `Drop`.
     render: RenderThread,
+    /// Window-scoped visual attachments shared with the render thread.
+    external_visuals: ExternalVisualHost,
     driver: Driver,
     win: Win32Window,
     /// The surface's frame event, shared with the window and the host's wait set.
     pace: Arc<FramePace>,
     /// Scripted pointer for the next frame; see [`set_pointer`](Self::set_pointer).
     pointer: Option<Point>,
-    /// The app asked for this surface to close.
-    closed: bool,
     /// Supersampling the app asked for, sent on to a renderer rebuilt later.
     supersample: u32,
     /// What the window was opened as, so a panel inside it is named the same way.
@@ -95,6 +95,7 @@ impl Presenter {
         menu_owner: crate::context_menu::MenuOwner,
     ) -> Result<Self, String> {
         let pace = Arc::new(FramePace::new());
+        let external_visuals = ExternalVisualHost::default();
         let render = RenderThread::open(
             win.visual_hwnd(),
             win.client_size(),
@@ -103,6 +104,7 @@ impl Presenter {
             uncapped,
             win.refresh_hz(),
             Arc::clone(&pace),
+            external_visuals.clone(),
         )
         .map_err(|error| format!("the D3D11 renderer could not start: {error}"))?;
         win.set_frame_pace(Arc::clone(&pace));
@@ -111,11 +113,11 @@ impl Presenter {
         crate::context_menu::set_owner(&menu_owner, win.hwnd());
         Ok(Self {
             render,
+            external_visuals,
             driver: Driver::new().uncapped(uncapped),
             win,
             pace,
             pointer: None,
-            closed: false,
             supersample: 1,
             spec,
             uncapped,
@@ -124,6 +126,10 @@ impl Presenter {
             chooser_answers: Vec::new(),
             pending_shell_menu: None,
         })
+    }
+
+    pub(crate) fn external_visual_host(&self) -> ExternalVisualHost {
+        self.external_visuals.clone()
     }
 
     pub fn window(&self) -> &Win32Window {
@@ -158,7 +164,7 @@ impl Presenter {
 
     /// Whether the surface asked to close.
     pub fn finished(&self) -> bool {
-        self.closed || self.win.should_close()
+        self.win.should_close()
     }
 
     /// How long the last turn waited for the compositor.
@@ -209,7 +215,7 @@ impl Presenter {
         if self.win.in_size_move() {
             return Ok(Tick::default());
         }
-        self.under_move_pump(lp, Presenter::step_body)
+        self.under_move_pump(lp, Presenter::step_body, Presenter::pump_moved_with)
     }
 
     /// Run `step` with this window's own frame pump answering the shell's move-loop timer.
@@ -227,17 +233,18 @@ impl Presenter {
     /// allows: the closure is cleared before the step returns, and while the move loop is on
     /// the stack the step's own borrows are not used — they are blocked inside the message
     /// dispatch that started it.
-    fn under_move_pump<A: App>(
+    fn under_move_pump<Runtime>(
         &mut self,
-        lp: &mut AppLoop<A>,
-        body: fn(&mut Self, &mut AppLoop<A>) -> Result<Tick, String>,
+        lp: &mut Runtime,
+        body: fn(&mut Self, &mut Runtime) -> Result<Tick, String>,
+        tick: fn(&mut Self, &mut Runtime) -> bool,
     ) -> Result<Tick, String> {
         let presenter: *mut Self = self;
-        let engine: *mut AppLoop<A> = lp;
+        let engine: *mut Runtime = lp;
         // SAFETY: see above — both pointers are only called while this step is on the stack,
         // and only from the shell's loop, which is the step's own dispatch.
         let mut pump = || {
-            let _ = unsafe { (*presenter).pump_moved_with(&mut *engine) };
+            let _ = unsafe { tick(&mut *presenter, &mut *engine) };
         };
         let held = crate::modal::attach(&mut pump);
         let stepped = body(self, lp);
@@ -247,6 +254,7 @@ impl Presenter {
 
     fn step_body<A: App>(&mut self, lp: &mut AppLoop<A>) -> Result<Tick, String> {
         self.win.pump();
+        Driver::flush_output(lp, &mut self.win);
         if self.finished() {
             return Ok(Tick::default());
         }
@@ -268,6 +276,9 @@ impl Presenter {
 
     /// When the loop must wake with nothing arriving: the engine's own deadlines.
     pub fn next_deadline_with<A: App>(&self, lp: &AppLoop<A>) -> Option<std::time::Instant> {
+        if let Some(at) = self.win.clipboard_deadline() {
+            return Some(at);
+        }
         // A move loop the shell is running owes nothing of its own: its timer is what
         // steps the rest of the process, and a deadline here would only spin the host.
         if self.win.in_size_move() {
@@ -293,6 +304,7 @@ impl Presenter {
     ///
     /// The single-surface form: scripted probes and tests drive one session themselves.
     pub fn tick_with<A: App>(&mut self, lp: &mut AppLoop<A>) -> Result<Tick, String> {
+        Driver::flush_output(lp, &mut self.win);
         if self.finished() {
             return Ok(Tick::default());
         }
@@ -301,7 +313,7 @@ impl Presenter {
         if self.win.in_size_move() {
             return Ok(Tick::default());
         }
-        self.under_move_pump(lp, Presenter::tick_body)
+        self.under_move_pump(lp, Presenter::tick_body, Presenter::pump_moved_with)
     }
 
     fn tick_body<A: App>(&mut self, lp: &mut AppLoop<A>) -> Result<Tick, String> {
@@ -340,10 +352,7 @@ impl Presenter {
         }
         lp.set_output_bounds(self.win.work_area());
         let drew = present_once(lp, &mut self.win, &self.render, &self.pace, pointer).is_ok();
-        self.closed |= lp.take_close();
-        for (dx, dy) in lp.take_pointer_steps() {
-            self.win.nudge_pointer(dx, dy);
-        }
+        Driver::flush_output(lp, &mut self.win);
         self.win.set_drop_effect(lp.drop_effect());
         drew
     }
@@ -390,6 +399,9 @@ impl Presenter {
             self.run_shell_menu(lp, menu);
         }
         let tick = self.present_frame(lp, pointer)?;
+        if self.finished() {
+            return Ok(tick);
+        }
         // A drag that asked to leave the app becomes OLE's; one that highlighted a drop
         // publishes the effect the pointer should show from now on.
         if let Some(drag) = lp.take_native_drag() {
@@ -449,17 +461,7 @@ impl Presenter {
             } = self;
             present_once(lp, win, render, pace, pointer)?
         };
-        // A close the build asked for takes effect in this turn, not the next one.
-        self.closed |= lp.take_close();
-        // A build may ask to move the pointer, which only the window can do.
-        let steps = lp.take_pointer_steps();
-        for (dx, dy) in &steps {
-            self.win.nudge_pointer(*dx, *dy);
-        }
-        // The frame just built read the pointer's old place, so one more shows the new one.
-        if !steps.is_empty() {
-            lp.request_frame();
-        }
+        Driver::flush_output(lp, &mut self.win);
         Ok(Tick {
             drew: true,
             outcome: Some(framed.outcome),
@@ -478,16 +480,12 @@ impl Presenter {
     fn run_native_drag<A: App>(
         &mut self,
         lp: &mut AppLoop<A>,
-        drag: ui_platform::view::NativeDrag,
+        drag: ui_platform::session::NativeDrag,
     ) {
         let hwnd = self.win.hwnd();
         let queue = self.win.drag_queue();
         let Presenter {
-            win,
-            render,
-            pace,
-            closed,
-            ..
+            win, render, pace, ..
         } = self;
         let mut pump = || {
             // The wheel still has to reach the scroller under the pointer: OLE's loop
@@ -524,10 +522,7 @@ impl Presenter {
             // A failed frame during a drag is not worth ending the surface for: the next
             // turn reports it the ordinary way.
             let _ = present_once(lp, win, render, pace, pointer);
-            *closed |= lp.take_close();
-            for (dx, dy) in lp.take_pointer_steps() {
-                win.nudge_pointer(dx, dy);
-            }
+            Driver::flush_output(lp, win);
             win.set_drop_effect(lp.drop_effect());
         };
         // The drag runs to its end inside this call; the frame after this one is the first
@@ -627,7 +622,9 @@ impl<A: App> Session<A> {
 
     /// One non-blocking turn: take the thread's messages, then draw if a frame is due.
     pub fn step(&mut self) -> Result<Tick, String> {
-        self.presenter.step_with(&mut self.lp)
+        let result = self.presenter.step_with(&mut self.lp);
+        self.publish_copies();
+        result
     }
 
     /// Whether the shell's move or resize loop owns this surface right now.
@@ -644,12 +641,24 @@ impl<A: App> Session<A> {
     ///
     /// The single-surface form: scripted probes and tests drive one session themselves.
     pub fn tick(&mut self) -> Result<Tick, String> {
-        self.presenter.tick_with(&mut self.lp)
+        let result = self.presenter.tick_with(&mut self.lp);
+        self.publish_copies();
+        result
     }
 
     /// Draw this surface from the shell's move-loop timer; see [`Presenter::pump_moved_with`].
     pub fn pump_moved(&mut self) -> bool {
-        self.presenter.pump_moved_with(&mut self.lp)
+        let drew = self.presenter.pump_moved_with(&mut self.lp);
+        self.publish_copies();
+        drew
+    }
+
+    fn publish_copies(&mut self) {
+        for copy in self.presenter.win.take_copies() {
+            if !self.presenter.win.write_clipboard(copy.content) {
+                log::warn!("win32: standalone session clipboard copy was refused");
+            }
+        }
     }
 }
 
@@ -663,10 +672,77 @@ impl Drop for Presenter {
     }
 }
 
+impl Presenter {
+    fn step_retained(&mut self, engine: &mut Engine) -> Result<Tick, String> {
+        self.win.pump();
+        self.present_retained(engine, true).map(|step| Tick {
+            drew: step.drew,
+            ..Tick::default()
+        })
+    }
+
+    fn present_retained(
+        &mut self,
+        engine: &mut Engine,
+        check_display: bool,
+    ) -> Result<SurfaceStep, String> {
+        engine.flush_output(&mut self.win);
+        if self.finished() {
+            return Ok(SurfaceStep::default());
+        }
+        self.check_render()?;
+        // A retained platform panel is placed against the monitor's work area before its
+        // surface is opened, so moving the window can change the placement the frame owes.
+        engine.set_output_bounds(self.win.work_area());
+        let pointer = match engine.decide(&mut self.driver, &mut self.win) {
+            Turn::Draw { pointer } => self.pointer.take().or(pointer),
+            Turn::Idle | Turn::Waiting => return Ok(SurfaceStep::default()),
+        };
+        let size = self.win.client_size();
+        if size.0 == 0 || size.1 == 0 {
+            return Ok(SurfaceStep::default());
+        }
+        if check_display && self.win.take_display_change() {
+            self.render
+                .rebuild(String::from("the display changed"), self.win.refresh_hz());
+        }
+        let scale = self.win.scale();
+        let mut target = Target {
+            win: &mut self.win,
+            sink: Sink {
+                render: &self.render,
+                pace: &self.pace,
+                size,
+                scale,
+            },
+        };
+        let result = engine.frame_scene(&mut target, pointer);
+        engine.flush_output(&mut self.win);
+        result?;
+        if let Some(drag) = engine.take_native_drag()
+            && !self.win.begin_drag(drag)
+        {
+            engine.dispatch(ui_core::Event::Dnd(ui_core::DndEvent::Finished {
+                outcome: None,
+            }));
+            engine.request_frame();
+        }
+        self.check_render()?;
+        Ok(SurfaceStep { drew: true })
+    }
+}
+
 impl SurfaceHandle for Presenter {
     fn step(&mut self, engine: &mut Engine) -> Result<SurfaceStep, String> {
-        let tick = self.step_with(engine)?;
-        Ok(SurfaceStep { drew: tick.drew })
+        if let Some(runtime) = engine.legacy_mut() {
+            let tick = self.step_with(runtime)?;
+            return Ok(SurfaceStep { drew: tick.drew });
+        }
+        if self.win.in_size_move() {
+            return Ok(SurfaceStep::default());
+        }
+        self.under_move_pump(engine, Self::step_retained, SurfaceHandle::pump_moved)
+            .map(|tick| SurfaceStep { drew: tick.drew })
     }
 
     fn pointer(&self) -> Option<Point> {
@@ -678,19 +754,42 @@ impl SurfaceHandle for Presenter {
     }
 
     fn pump_moved(&mut self, engine: &mut Engine) -> bool {
-        self.pump_moved_with(engine)
+        if let Some(runtime) = engine.legacy_mut() {
+            return self.pump_moved_with(runtime);
+        }
+        match self.present_retained(engine, false) {
+            Ok(step) => step.drew,
+            Err(error) => {
+                log::error!("retained move frame failed: {error}");
+                false
+            }
+        }
     }
 
     fn next_deadline(&self, engine: &Engine) -> Option<std::time::Instant> {
-        self.next_deadline_with(engine)
+        if let Some(at) = self.win.clipboard_deadline() {
+            return Some(at);
+        }
+        if self.win.in_size_move() {
+            return None;
+        }
+        let owed = (self.win.can_draw() && engine.is_animating()).then(std::time::Instant::now);
+        match (owed, self.driver.deadline()) {
+            (Some(now), Some(at)) => Some(now.min(at)),
+            (now, at) => now.or(at),
+        }
     }
 
     fn is_closed(&self) -> bool {
-        self.finished()
+        self.win.is_closed()
     }
 
     fn request_close(&mut self) {
         self.win.request_close();
+    }
+
+    fn take_close_request(&mut self) -> Option<ui_platform::app::CloseReason> {
+        self.win.take_close_request()
     }
 
     fn set_min_size(&mut self, size: Option<(u32, u32)>) {
@@ -714,22 +813,8 @@ impl SurfaceHandle for Presenter {
     }
 
     fn take_copies(&mut self, engine: &mut Engine) -> Vec<ClipboardCopy> {
-        let mut copies = Vec::new();
-        for command in engine.take_clipboard_commands() {
-            match command {
-                ClipboardCommand::Copy { content, kind } => copies.push(ClipboardCopy {
-                    content,
-                    kind,
-                    // A copy here is the clipboard itself; there is no serial to serve under.
-                    serial: 0,
-                }),
-                // Windows has no primary selection, so a paste is always the clipboard's.
-                ClipboardCommand::RequestPaste { .. } => {
-                    let _ = self.win.request_paste();
-                }
-            }
-        }
-        copies
+        engine.flush_output(&mut self.win);
+        self.win.take_copies()
     }
 
     /// A panel hung off this surface gets a window and a renderer of its own.
@@ -751,7 +836,7 @@ impl SurfaceHandle for Presenter {
         Ok(Box::new(presenter))
     }
 
-    /// A panel presented as a window: a decorated, non-modal child of this surface.
+    /// A panel presented as a window: a decorated child of this surface.
     ///
     /// The panel still belongs to this surface's tree, so the window is a view of that
     /// subtree rather than an app of its own.
@@ -760,6 +845,7 @@ impl SurfaceHandle for Presenter {
         node: NodeId,
         spec: PopupSpec,
         title: &str,
+        modal: bool,
     ) -> Result<Box<dyn SurfaceHandle>, String> {
         let root = Point::new(0.0, 0.0);
         let presenter = open_panel_window(
@@ -769,6 +855,7 @@ impl SurfaceHandle for Presenter {
             node,
             spec,
             title,
+            modal,
             self.uncapped,
             &self.paces,
         )?;
@@ -885,6 +972,7 @@ fn open_panel(
         uncapped,
         win.refresh_hz(),
         Arc::clone(&pace),
+        ExternalVisualHost::default(),
     )
     .map_err(|error| format!("the panel's renderer could not start: {error}"))?;
     win.set_frame_pace(Arc::clone(&pace));
@@ -905,7 +993,7 @@ fn open_panel(
     })
 }
 
-/// Open a non-modal window owned by `parent` that shows the panel `node`.
+/// Open a window owned by `parent` that shows the panel `node`.
 ///
 /// The platform decides where a modeless child stands, so the panel's rect supplies the
 /// client size and its own place is not imposed on the window.
@@ -916,6 +1004,7 @@ fn open_panel_window(
     node: NodeId,
     spec: PopupSpec,
     title: &str,
+    modal: bool,
     uncapped: bool,
     paces: &Rc<RefCell<Vec<Weak<FramePace>>>>,
 ) -> Result<PopupPresenter, String> {
@@ -924,7 +1013,7 @@ fn open_panel_window(
         spec.rect.size.h.round().max(1.0) as u32,
     );
     let surface = SurfaceSpec::dialog(parent_spec.app_id.clone(), title, size)
-        .with_modal(false)
+        .with_modal(modal)
         .with_colour(parent_spec.colour);
     let mut win = Win32Window::new_panel_dialog(parent, surface.clone())
         .map_err(|error| format!("cannot open the panel's window: {error}"))?;
@@ -937,6 +1026,7 @@ fn open_panel_window(
         uncapped,
         win.refresh_hz(),
         Arc::clone(&pace),
+        ExternalVisualHost::default(),
     )
     .map_err(|error| format!("the panel's renderer could not start: {error}"))?;
     win.set_frame_pace(Arc::clone(&pace));
@@ -970,9 +1060,10 @@ fn shift(event: ui_core::Event, by: Point) -> ui_core::Event {
             pos: pos + by,
             button,
         },
-        Event::Scroll { pos, delta } => Event::Scroll {
+        Event::Scroll { pos, delta, input } => Event::Scroll {
             pos: pos + by,
             delta,
+            input,
         },
         other => other,
     }
@@ -1007,6 +1098,27 @@ impl PopupPresenter {
 }
 
 impl SurfaceHandle for PopupPresenter {
+    fn open_panel_window(
+        &mut self,
+        node: NodeId,
+        spec: PopupSpec,
+        title: &str,
+        modal: bool,
+    ) -> Result<Box<dyn SurfaceHandle>, String> {
+        open_panel_window(
+            &self.win,
+            &self.spec,
+            self.origin,
+            node,
+            spec,
+            title,
+            modal,
+            self.uncapped,
+            &self.paces,
+        )
+        .map(|presenter| Box::new(presenter) as Box<dyn SurfaceHandle>)
+    }
+
     fn intake(&mut self, engine: &mut Engine) -> Result<(), String> {
         // The queue is the thread's, so a pump here takes whatever arrived for this window
         // as well as for the root's; each window keeps only what its own procedure stored.
@@ -1022,12 +1134,12 @@ impl SurfaceHandle for PopupPresenter {
         }
         let origin = self.origin;
         for event in self.win.take_events() {
-            engine.dispatch(shift(event, origin));
+            engine.dispatch_panel(self.node, shift(event, origin));
         }
         // The shape the tree gives the pointer's place on the panel; the pointer is the
         // panel's own, so it is lifted back into the tree's coordinates first.
         if let Some(at) = self.win.pointer() {
-            self.win.set_cursor(engine.cursor_shape_at(at + origin));
+            self.win.set_cursor(engine.cursor_icon_at(at + origin));
         }
         Ok(())
     }
@@ -1053,7 +1165,7 @@ impl SurfaceHandle for PopupPresenter {
     }
 
     fn next_deadline(&self, _engine: &Engine) -> Option<std::time::Instant> {
-        None
+        self.win.clipboard_deadline()
     }
 
     fn is_closed(&self) -> bool {
@@ -1086,15 +1198,17 @@ impl SurfaceHandle for PopupPresenter {
 
     fn reconfigure(&mut self, spec: PopupSpec) -> Result<(), String> {
         if self.window {
-            // Where a modeless child stands is the platform's; its size is the content's.
+            // Where a child window stands is the platform's; its size is the content's.
             let size = (
                 spec.rect.size.w.round().max(1.0) as u32,
                 spec.rect.size.h.round().max(1.0) as u32,
             );
+            let modal = self.spec.dialog_modal().unwrap_or(false);
             self.win
                 .set_client_size(size)
                 .map_err(|error| error.to_string())?;
-            self.spec.role = SurfaceRole::Dialog { size, modal: false };
+            self.spec.role = SurfaceRole::Dialog { size, modal };
+            self.origin = self.parent_origin + spec.rect.origin;
             return Ok(());
         }
         self.win
@@ -1198,7 +1312,7 @@ impl<A: App> HostSession<A> for Session<A> {
         )))
     }
 
-    fn write_clipboard(&mut self, content: ui_core::clipboard::ClipboardContent) -> bool {
+    fn write_clipboard(&mut self, content: ui_core::input::clipboard::ClipboardContent) -> bool {
         self.presenter.window_mut().write_clipboard(content)
     }
 
@@ -1206,7 +1320,7 @@ impl<A: App> HostSession<A> for Session<A> {
         self.presenter.window_mut().request_paste()
     }
 
-    fn begin_drag(&mut self, drag: ui_platform::view::NativeDrag) -> bool {
+    fn begin_drag(&mut self, drag: ui_platform::session::NativeDrag) -> bool {
         self.presenter.window_mut().begin_drag(drag)
     }
 
@@ -1311,9 +1425,11 @@ impl Sink<'_> {
         text: &TextPass,
         damage: &Damage,
         canvases: &[CanvasFrame],
+        compositions: &CompositionList,
     ) -> FramePacket {
         let mut packet = FramePacket {
             scene: scene.clone(),
+            compositions: compositions.clone(),
             damage: damage.clone(),
             canvases: canvases.to_vec(),
             atlas: None,
@@ -1353,6 +1469,9 @@ impl Sink<'_> {
 }
 
 impl SceneTarget for Target<'_> {
+    fn acquire_frame(&mut self) -> Option<ui_platform::present::FramePermit> {
+        self.win.acquire_frame()
+    }
     fn size(&self) -> (u32, u32) {
         self.sink.size
     }
@@ -1364,7 +1483,26 @@ impl SceneTarget for Target<'_> {
         damage: &Damage,
         canvases: &[CanvasFrame],
     ) -> Result<PresentStats, String> {
-        let packet = self.sink.packet(scene, text, damage, canvases);
+        self.present_scene_with_compositions(
+            scene,
+            text,
+            damage,
+            canvases,
+            &CompositionList::default(),
+        )
+    }
+
+    fn present_scene_with_compositions(
+        &mut self,
+        scene: &DrawList,
+        text: &TextPass,
+        damage: &Damage,
+        canvases: &[CanvasFrame],
+        compositions: &CompositionList,
+    ) -> Result<PresentStats, String> {
+        let packet = self
+            .sink
+            .packet(scene, text, damage, canvases, compositions);
         // Close the gate before the packet can be finished with: the render thread may
         // signal the moment it has the frame, and a gate closed afterwards would never open.
         self.sink.pace.presented();
@@ -1378,10 +1516,13 @@ impl SceneTarget for Target<'_> {
     }
 
     fn set_cursor(&mut self, shape: ui_core::CursorShape) {
-        self.win.set_cursor(shape);
+        self.win.set_cursor(ui_core::CursorIcon::Shape(shape));
+    }
+    fn set_cursor_icon(&mut self, cursor: ui_core::CursorIcon) {
+        self.win.set_cursor(cursor);
     }
 
-    fn set_input_region(&mut self, areas: &[ui_core::geom::Rect]) {
+    fn set_input_region(&mut self, areas: &[ui_core::foundation::geom::Rect]) {
         self.win.set_input_region(areas);
     }
 

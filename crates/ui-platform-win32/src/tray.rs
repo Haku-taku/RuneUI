@@ -11,8 +11,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use ui_core::Id;
-use ui_core::event::PointerButton;
-use ui_core::geom::Point;
+use ui_core::foundation::geom::Point;
+use ui_core::input::event::PointerButton;
 use ui_core::menu::MenuItem;
 use ui_platform::tray::{Icon, Menu, MenuEntry, TrayEvent, TrayHandle, TrayId};
 use windows::Win32::Foundation::{
@@ -49,7 +49,7 @@ use crate::window::wide;
 const TRAY_MESSAGE: u32 = WM_APP + 0x51;
 
 /// The class every tray window is created from.
-const TRAY_CLASS: &str = "crabsnap-tray";
+const TRAY_CLASS: &str = "ui-tray";
 
 /// The identifier the shell files an icon under. Each window holds one icon, so one id
 /// covers the process.

@@ -6,7 +6,7 @@
 
 use std::rc::Rc;
 
-use ui_core::geom::Point;
+use ui_core::foundation::geom::Point;
 
 /// A platform's ability to put the pointer somewhere on a surface.
 pub trait PointerWarp {

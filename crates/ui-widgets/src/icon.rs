@@ -1,6 +1,6 @@
 //! Icon primitives: a glyph source described independently of any icon set.
 
-use ui_core::geom::Color;
+use ui_core::foundation::geom::Color;
 use ui_core::{AxisSize, Decl, Family, Id, TextAlign, Variations, Weight};
 
 use crate::text::Text;
@@ -222,6 +222,16 @@ fn lookup(name: &str) -> char {
     }
 }
 
+/// The generated Material Symbols table, for the retained control layer.
+pub(crate) fn lookup_public(name: &str) -> char {
+    lookup(name)
+}
+
+/// The generated SF Symbols table, for the retained control layer.
+pub(crate) fn sf_lookup_public(name: &str) -> char {
+    sf_lookup(name)
+}
+
 /// The codepoint for an SF Symbols name, accepting Apple's dotted spelling.
 fn sf_lookup(name: &str) -> char {
     let table = crate::sf_symbol_codepoints::SF_SYMBOLS;
@@ -254,17 +264,19 @@ mod tests {
         source: IconSource,
         size: f32,
         ink: Color,
-    ) -> ui_core::draw::GlyphPrim {
+    ) -> ui_core::render::draw::GlyphPrim {
         let decl = source.resolve_with_size(Id::str("icon"), ink, size);
         let NodeData::Text { block, .. } = decl.data else {
             panic!("an icon glyph must resolve to text");
         };
-        let mut list = ui_core::DrawList::new(ui_core::geom::Rect::new(0.0, 0.0, size, size));
+        let mut list =
+            ui_core::DrawList::new(ui_core::foundation::geom::Rect::new(0.0, 0.0, size, size));
         list.push_text(
             ui_core::NodeId::from_raw(1, 0),
-            ui_core::draw::TextPrim {
+            ui_core::render::draw::TextPrim {
+                decorations: Default::default(),
                 block,
-                origin: ui_core::geom::Point::new(0.0, 0.0),
+                origin: ui_core::foundation::geom::Point::new(0.0, 0.0),
                 ink,
                 max_width: size,
                 layout: None,
@@ -350,7 +362,7 @@ mod tests {
         let glyph = icon_glyph(&mut pass, source, 32.0, Color::rgba(1.0, 0.0, 0.0, 1.0));
         assert_eq!(
             glyph.kind,
-            ui_core::draw::GlyphKind::Color,
+            ui_core::render::draw::GlyphKind::Color,
             "a colour icon must not be drawn from its coverage"
         );
     }
@@ -360,14 +372,16 @@ mod tests {
         // A `Custom` source ignores the axes and calls its builder — the escape hatch that
         // keeps the slot open to anything the app can paint.
         let src = IconSource::Custom(|id, ink| {
-            Decl::container(id, ui_core::NodeKind::Box).shapes(vec![ui_core::draw::Shape::Box {
-                corners: ui_core::Corners::all(0.0),
-                fill: ink,
-                gradient: None,
-                border: None,
-                shadow: None,
-                image: None,
-            }])
+            Decl::container(id, ui_core::NodeKind::Box).shapes(vec![
+                ui_core::render::draw::Shape::Box {
+                    corners: ui_core::Corners::all(0.0),
+                    fill: ink,
+                    gradient: None,
+                    border: None,
+                    shadow: None,
+                    image: None,
+                },
+            ])
         });
         let decl = src.fill(1.0).resolve(Id::str("c"), Color::WHITE);
         // A custom mark resolves to whatever its builder produced — here a container.
