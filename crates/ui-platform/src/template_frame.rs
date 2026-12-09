@@ -4564,6 +4564,49 @@ mod tests {
     }
 
     #[test]
+    fn down_leaves_a_single_line_editor_for_the_next_focus_target() {
+        use ui_core::view::{FocusScope, InitialFocus};
+        use ui_core::{ElementRef, TextInput};
+
+        let mut frame = lane("");
+        let first = ElementRef::new();
+        let second = ElementRef::new();
+        let build = |frame: &mut TemplateFrame, time| {
+            frame.build((240, 160), 1.0, time, 0.0, None, |_| {
+                View::column()
+                    .gap(8.0)
+                    .child(
+                        FocusScope::new().initial_focus(InitialFocus::First).child(
+                            TextInput::new()
+                                .bind(&first)
+                                .text_value("a")
+                                .width(200.0)
+                                .height(30.0),
+                        ),
+                    )
+                    .child(
+                        TextInput::new()
+                            .bind(&second)
+                            .text_value("b")
+                            .width(200.0)
+                            .height(30.0),
+                    )
+                    .into()
+            });
+        };
+        build(&mut frame, 0.0);
+        let first_id = frame.reconciler.resolve(&first).expect("the first field");
+        let second_id = frame.reconciler.resolve(&second).expect("the second field");
+        assert_eq!(frame.router.focused(), Some(first_id));
+        assert!(frame.handle(&Event::KeyPressed { key: Key::Down }));
+        assert_eq!(
+            frame.router.focused(),
+            Some(second_id),
+            "Down leaves a single-line field instead of being consumed"
+        );
+    }
+
+    #[test]
     fn keyword_height_transition_reflows_siblings_reverses_and_lands_on_auto() {
         use ui_core::layout::engine::LayoutStore;
         let mut frame = lane(

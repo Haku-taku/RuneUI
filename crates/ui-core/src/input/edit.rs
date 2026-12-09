@@ -653,6 +653,10 @@ impl Editor {
             Some(EditorCommand::InsertNewline | EditorCommand::InsertTab) if !self.multiline() => {
                 None
             }
+            Some(EditorCommand::Move {
+                movement: TextMovement::Line { .. } | TextMovement::Page { .. },
+                ..
+            }) if !self.multiline() => None,
             Some(command) => Some(command),
             None if text => Some(EditorCommand::AwaitText),
             None => None,
