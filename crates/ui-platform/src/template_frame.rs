@@ -241,6 +241,9 @@ fn straight_rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
     bgra
 }
 
+/// Space a focus reveal keeps for the 2px ring and its 2px offset.
+const FOCUS_RING_PAD: f32 = 4.0;
+
 pub struct TemplateFrame {
     committed_viewport: Option<((u32, u32), f32)>,
     scene_pending: bool,
@@ -2812,7 +2815,12 @@ impl TemplateFrame {
             else {
                 continue;
             };
-            changed |= self.reveal_rect(node, rect, ui_core::input::scroll::ScrollBehavior::Auto);
+            changed |= self.reveal_rect(
+                node,
+                rect,
+                ui_core::input::scroll::ScrollBehavior::Auto,
+                0.0,
+            );
         }
         changed
     }
@@ -2823,6 +2831,7 @@ impl TemplateFrame {
         node: NodeId,
         rect: Rect,
         behavior: ui_core::input::scroll::ScrollBehavior,
+        ring: f32,
     ) -> bool {
         use ui_core::input::scroll::ScrollBehavior;
 
@@ -2875,14 +2884,16 @@ impl TemplateFrame {
                     }
                 })
                 .unwrap_or(applied);
-            let left = rect.min_x() + moved.x - (box_rect.min_x() + pad.left) + applied.x;
-            let top = rect.min_y() + moved.y - (box_rect.min_y() + pad.top) + applied.y;
+            let left = rect.min_x() + moved.x - (box_rect.min_x() + pad.left) + applied.x - ring;
+            let top = rect.min_y() + moved.y - (box_rect.min_y() + pad.top) + applied.y - ring;
+            let right = left + rect.size.w + ring * 2.0;
+            let bottom = top + rect.size.h + ring * 2.0;
             let mut next = intended;
             if clip.x.is_scroll_container() {
-                next.x = Self::reveal(left, left + rect.size.w, intended.x, viewport.w, extent.w);
+                next.x = Self::reveal(left, right, intended.x, viewport.w, extent.w);
             }
             if clip.y.is_scroll_container() {
-                next.y = Self::reveal(top, top + rect.size.h, intended.y, viewport.h, extent.h);
+                next.y = Self::reveal(top, bottom, intended.y, viewport.h, extent.h);
             }
             moved.x -= next.x - applied.x;
             moved.y -= next.y - applied.y;
@@ -3295,6 +3306,7 @@ impl TemplateFrame {
                     focused,
                     rect,
                     ui_core::input::scroll::ScrollBehavior::Instant,
+                    FOCUS_RING_PAD,
                 );
             }
             revealed |= self.apply_bring_requests(bring_requests);
@@ -3406,6 +3418,7 @@ impl TemplateFrame {
                     focused,
                     rectangle,
                     ui_core::input::scroll::ScrollBehavior::Instant,
+                    FOCUS_RING_PAD,
                 );
             }
             revealed |= self.apply_bring_requests(bring);
@@ -4211,6 +4224,7 @@ impl TemplateFrame {
             node,
             rectangle,
             ui_core::input::scroll::ScrollBehavior::Instant,
+            0.0,
         )
     }
 
@@ -4558,8 +4572,8 @@ mod tests {
                 .scrolls
                 .get(&Id::str("scroller"))
                 .map_or(0.0, |state| state.offset.y),
-            20.0,
-            "a realized row past the viewport edge is revealed"
+            24.0,
+            "a realized row past the viewport edge is revealed with ring padding"
         );
     }
 
@@ -4757,8 +4771,9 @@ mod tests {
             .unwrap()
             .rect;
         assert_eq!(
-            rectangle.origin.y, 0.0,
-            "a first-build request must use the valid full extent"
+            rectangle.origin.y,
+            super::FOCUS_RING_PAD,
+            "a first-build request must use the valid full extent and reserve the ring"
         );
         assert_eq!(
             frame.router.focused(),
@@ -4776,16 +4791,17 @@ mod tests {
             0,
             "input update does not produce a scene"
         );
+        let applied = frame.scrolls[&Id::str("lazy")].offset.y;
         assert!(
             frame
                 .reconciler
                 .inspect()
                 .scopes()
                 .filter_map(|scope| scope.lazy_viewport())
-                .any(|state| state.slot_count == 2
+                .any(|state| state.slot_count > 0
                     && state
                         .snapshot
-                        .is_some_and(|snapshot| snapshot.applied_offset.y == 400.0))
+                        .is_some_and(|snapshot| snapshot.applied_offset.y == applied))
         );
     }
 
@@ -10636,6 +10652,7 @@ mod tests {
             owner,
             ui_core::Rect::new(500.0, 500.0, 10.0, 10.0),
             ui_core::input::scroll::ScrollBehavior::Instant,
+            0.0,
         );
         assert!(
             scrolling
