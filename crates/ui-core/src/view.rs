@@ -58,6 +58,8 @@ impl Role {
     pub const LIST_BOX: Self = Self("list-box");
     pub const OPTION: Self = Self("option");
     pub const COMBOBOX: Self = Self("combobox");
+    pub const GRID: Self = Self("grid");
+    pub const GRID_CELL: Self = Self("grid-cell");
     pub const LIST_ITEM: Self = Self("list-item");
     pub const MENU: Self = Self("menu");
     pub const MENU_ITEM: Self = Self("menu-item");
@@ -77,6 +79,8 @@ impl Role {
     pub const TEXTBOX: Self = Self("textbox");
     pub const TOOLBAR: Self = Self("toolbar");
     pub const TOOLTIP: Self = Self("tooltip");
+    pub const TREE: Self = Self("tree");
+    pub const TREE_ITEM: Self = Self("tree-item");
 
     pub const fn name(self) -> &'static str {
         self.0

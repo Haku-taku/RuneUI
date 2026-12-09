@@ -49,6 +49,7 @@ mod text_field;
 mod toggle_button;
 mod toolbar;
 mod tooltip;
+mod tree;
 mod virtual_list;
 
 pub use accordion::{Accordion, AccordionItem};
@@ -159,6 +160,7 @@ pub use text_area::TextArea;
 pub use text_field::TextField;
 pub use toolbar::{Toolbar, ToolbarItem};
 pub use tooltip::Tooltip;
+pub use tree::{Tree, TreeItem};
 pub use virtual_list::{VirtualGrid, VirtualItems, VirtualList};
 
 use ui_core::input::event::ActivationKeys;
