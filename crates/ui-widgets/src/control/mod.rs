@@ -47,6 +47,7 @@ mod tabs;
 mod text_area;
 mod text_field;
 mod toggle_button;
+mod toolbar;
 mod tooltip;
 mod virtual_list;
 
@@ -156,6 +157,7 @@ pub use switch::Switch;
 pub use tabs::{TabItem, Tabs};
 pub use text_area::TextArea;
 pub use text_field::TextField;
+pub use toolbar::{Toolbar, ToolbarItem};
 pub use tooltip::Tooltip;
 pub use virtual_list::{VirtualGrid, VirtualItems, VirtualList};
 
