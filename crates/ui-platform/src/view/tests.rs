@@ -6398,6 +6398,63 @@ mod layer_emission_tests {
             "the ring must sit inside the layer, got {group:?}"
         );
     }
+
+    /// A focusable child whose ring reaches outside a clipping scrollport.
+    struct ClippedRing;
+
+    impl App for ClippedRing {
+        fn view(&mut self, _f: &mut ui_core::cx::Cx<'_>) -> Box<dyn crate::Element> {
+            let ring = ui_core::render::draw::FocusVisual {
+                outer: Color::WHITE,
+                outer_width: 2.0,
+                inner: Color::TRANSPARENT,
+                inner_width: 0.0,
+                margin: InsetsT::all(-3.0),
+                radius: 0.0,
+            };
+            let decl = Decl::container(Id::str("root"), NodeKind::Column)
+                .size(SizeClass::fixed(60.0, 60.0))
+                .child(
+                    Decl::container(Id::str("clip"), NodeKind::Column)
+                        .size(SizeClass::fixed(40.0, 40.0))
+                        .clip(ui_core::layout::Clip {
+                            x: ui_core::layout::Overflow::Hidden,
+                            y: ui_core::layout::Overflow::Hidden,
+                        })
+                        .child(
+                            white_box("child")
+                                .size(SizeClass::fixed(40.0, 40.0))
+                                .sense(ui_core::Sense::CLICK | ui_core::Sense::FOCUSABLE)
+                                .focus_visual(Some(ring)),
+                        ),
+                )
+                .child(white_box("after").size(SizeClass::fixed(10.0, 10.0)));
+            crate::from_decl(decl)
+        }
+    }
+
+    #[test]
+    fn a_clipped_focus_ring_paints_above_the_clip() {
+        let mut target = OffscreenTarget::new(60, 60);
+        let mut lp = AppLoop::new(ClippedRing);
+        lp.frame(&mut target, None);
+        lp.dispatch(ui_core::Event::KeyPressed {
+            key: ui_core::Key::Tab,
+        });
+        lp.frame(&mut target, None);
+        let ring = lp
+            .draw_list()
+            .prims
+            .rects
+            .last()
+            .expect("the ring is painted last");
+        assert_eq!(ring.border, Some((Color::WHITE, 2.0)));
+        assert!(
+            ring.rect.min_x() <= -3.0,
+            "the scrollport edge must not cut the ring: {:?}",
+            ring.rect
+        );
+    }
 }
 
 mod sense_subscription_tests {

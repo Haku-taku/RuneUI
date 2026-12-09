@@ -9546,6 +9546,7 @@ impl<A: App> AppLoop<A> {
             }
             self.paint_node(nid, false, &mut deferred);
         }
+        self.paint_focus_overlay(root);
     }
 
     /// Whether this node is a panel the layout handed to a surface of the platform's own.
@@ -9611,6 +9612,7 @@ impl<A: App> AppLoop<A> {
                 }
                 self.paint_node(nid, false, &mut deferred);
             }
+            self.paint_focus_overlay(panel.node);
             self.painting_panel = false;
             std::mem::swap(&mut list, &mut self.list);
             let mut resolved = ui_core::render::draw::DrawList::new(canvas);
@@ -9760,10 +9762,6 @@ impl<A: App> AppLoop<A> {
         // rects are a live press target, so it may never be covered by what it scrolls.
         self.paint_scrollbar(nid);
 
-        // The adorner is drawn outside the box and above the subtree, so children can never
-        // hide it; it is the last thing this node contributes to the frame.
-        self.paint_focus_visual(nid);
-
         if let Some(index) = layer_index {
             // A frost inside reads its parent, which a skipped frame would not supply; such a
             // subtree has to be rebuilt every frame, so it keeps no cache.
@@ -9833,9 +9831,19 @@ impl<A: App> AppLoop<A> {
             self.images.prepare(&mut self.list, spec);
         }
         let images = &self.images;
-        ui_core::render::draw::push_shapes(&mut self.list, nid, node, visual, |spec, dest| {
-            images.prim(spec, dest, corners)
-        });
+        if self.focus_visible && self.focused == Some(node.id) {
+            ui_core::render::draw::push_shapes_without_outline(
+                &mut self.list,
+                nid,
+                node,
+                visual,
+                |spec, dest| images.prim(spec, dest, corners),
+            );
+        } else {
+            ui_core::render::draw::push_shapes(&mut self.list, nid, node, visual, |spec, dest| {
+                images.prim(spec, dest, corners)
+            });
+        }
         // A caret blinks while an input is being edited; the engine owns the clock, so
         // every field on every design system blinks the same way without a timer each.
         // Recorded before the gate: the dark half still owes the engine a wake, or the
@@ -9911,6 +9919,35 @@ impl<A: App> AppLoop<A> {
         }
     }
 
+    /// Draw the focused node's outline and adorner above every clip and layer.
+    ///
+    /// A ring that belongs to the node's own paint is cut by any scrollport or group layer
+    /// above it. The focused node's ring is the one thing the frame draws last, so a list
+    /// edge can hide the row but never the indication of where the keyboard is.
+    fn paint_focus_overlay(&mut self, root: ui_core::NodeId) {
+        if !self.focus_visible {
+            return;
+        }
+        let Some(focused) = self.focused.and_then(|id| self.tree.find_by_id(id)) else {
+            return;
+        };
+        if !self.tree.path_to(focused).contains(&root) {
+            return;
+        }
+        let Some(node) = self.tree.get(focused) else {
+            return;
+        };
+        let visual = self.tree.scaled_visual_rect(focused);
+        ui_core::render::draw::push_outline(
+            &mut self.list,
+            focused,
+            &node.paint,
+            visual,
+            ui_core::render::draw::StrokeStyle::Solid,
+        );
+        self.paint_focus_visual(focused);
+    }
+
     /// Draw the node's focus adorner, if it holds visible focus and asked for one.
     fn paint_focus_visual(&mut self, nid: ui_core::NodeId) {
         if !self.focus_visible {
@@ -9925,14 +9962,11 @@ impl<A: App> AppLoop<A> {
         let Some(visual) = node.data.params().and_then(|p| p.focus_visual) else {
             return;
         };
-        let rect = node.visual_rect();
-        // XAML writes a negative margin when the adorner reaches outside the control.
-        let outer_rect = Rect::new(
-            rect.origin.x + visual.margin.left,
-            rect.origin.y + visual.margin.top,
-            rect.size.w - visual.margin.left - visual.margin.right,
-            rect.size.h - visual.margin.top - visual.margin.bottom,
-        );
+        // XAML writes a negative margin when the adorner reaches outside the control; the
+        // tree applies ancestor scales, so the overlay needs no paint transform.
+        let Some(outer_rect) = self.tree.scaled_adorner_rect(nid) else {
+            return;
+        };
         let base = node_corners(node);
         let ring = |grow: f32| ui_core::foundation::geom::Corners {
             tl: base.tl + grow,

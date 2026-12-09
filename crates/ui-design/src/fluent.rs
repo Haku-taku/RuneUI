@@ -113,6 +113,7 @@ const ADAPTER: &[(CommonColor, Option<&str>)] = &[
         Some("colorPaletteDarkOrangeBackground3"),
     ),
     (CommonColor::FocusRing, Some("colorStrokeFocus2")),
+    (CommonColor::FocusRingInner, Some("colorStrokeFocus1")),
     // Fluent expresses scrims as RGBA overlays the component stacks; no single solid token.
     (CommonColor::Scrim, None),
 ];

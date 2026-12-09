@@ -50,13 +50,15 @@ pub enum CommonColor {
     Warning,
     /// Focus ring.
     FocusRing,
+    /// The contrasting inner stroke of a two-tone focus ring.
+    FocusRingInner,
     /// Scrim behind modals.
     Scrim,
 }
 
 impl CommonColor {
     /// Every role, for coverage sweeps.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::Accent,
         Self::OnAccent,
         Self::AccentContainer,
@@ -79,6 +81,7 @@ impl CommonColor {
         Self::Success,
         Self::Warning,
         Self::FocusRing,
+        Self::FocusRingInner,
         Self::Scrim,
     ];
 
@@ -110,6 +113,7 @@ impl CommonColor {
             Self::Success => "success",
             Self::Warning => "warning",
             Self::FocusRing => "focus_ring",
+            Self::FocusRingInner => "focus_ring_inner",
             Self::Scrim => "scrim",
         }
     }

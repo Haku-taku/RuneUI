@@ -295,6 +295,7 @@ const ADAPTER: &[(CommonColor, &str)] = &[
     (CommonColor::Success, "tertiary"),
     (CommonColor::Warning, "tertiary_container"),
     (CommonColor::FocusRing, "primary"),
+    (CommonColor::FocusRingInner, "surface"),
     (CommonColor::Scrim, "scrim"),
 ];
 

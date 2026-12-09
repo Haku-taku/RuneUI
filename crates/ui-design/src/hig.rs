@@ -125,6 +125,7 @@ impl StyleSystem for HigSystem {
             CommonColor::Accent | CommonColor::TextLink | CommonColor::FocusRing => {
                 Resolution::Value(Resolved::new(self.accent(), ACCENT_SPEC))
             }
+            CommonColor::FocusRingInner => Resolution::Value(derived(neutral(base))),
             CommonColor::OnAccent | CommonColor::OnError => {
                 Resolution::Value(derived(Rgba::from_rgb(0xff, 0xff, 0xff)))
             }

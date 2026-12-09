@@ -839,6 +839,17 @@ pub fn push_shapes(
     push_shapes_of(list, owner, &node.shapes, &node.paint, visual, image);
 }
 
+/// Emit a node's shapes without its outline, leaving the ring for a focus overlay.
+pub fn push_shapes_without_outline(
+    list: &mut DrawList,
+    owner: NodeId,
+    node: &crate::tree::Node,
+    visual: Rect,
+    image: impl FnMut(&crate::tree::ImageSpec, Rect) -> Option<ImagePrim>,
+) {
+    push_shapes_of_without_outline(list, owner, &node.shapes, &node.paint, visual, image);
+}
+
 /// Emit `shapes` for a node at `visual`, its own box taking `paint`'s live fill and curve.
 pub fn push_shapes_of(
     list: &mut DrawList,
@@ -859,7 +870,40 @@ pub fn push_shapes_of(
     );
 }
 
+/// Emit `shapes` for a node without its outline.
+pub fn push_shapes_of_without_outline(
+    list: &mut DrawList,
+    owner: NodeId,
+    shapes: &[Shape],
+    paint: &crate::render::paint::PaintState,
+    visual: Rect,
+    image: impl FnMut(&crate::tree::ImageSpec, Rect) -> Option<ImagePrim>,
+) {
+    push_styled_shapes_with(
+        list,
+        owner,
+        shapes,
+        paint,
+        visual,
+        image,
+        StrokeStyles::SOLID,
+        false,
+    );
+}
+
 fn push_styled_shapes(
+    list: &mut DrawList,
+    owner: NodeId,
+    shapes: &[Shape],
+    paint: &crate::render::paint::PaintState,
+    visual: Rect,
+    image: impl FnMut(&crate::tree::ImageSpec, Rect) -> Option<ImagePrim>,
+    styles: StrokeStyles,
+) {
+    push_styled_shapes_with(list, owner, shapes, paint, visual, image, styles, true);
+}
+
+fn push_styled_shapes_with(
     list: &mut DrawList,
     owner: NodeId,
     shapes: &[Shape],
@@ -867,6 +911,7 @@ fn push_styled_shapes(
     visual: Rect,
     mut image: impl FnMut(&crate::tree::ImageSpec, Rect) -> Option<ImagePrim>,
     styles: StrokeStyles,
+    outline: bool,
 ) {
     let clip = list.clip_now();
     let transform = list.tf();
@@ -1168,31 +1213,45 @@ fn push_styled_shapes(
             }
         }
     }
+    if outline {
+        push_outline(list, owner, paint, visual, styles.outline);
+    }
+}
+
+/// Emit a node's outline ring alone, so an overlay can draw it outside every clip.
+pub fn push_outline(
+    list: &mut DrawList,
+    owner: NodeId,
+    paint: &crate::render::paint::PaintState,
+    visual: Rect,
+    style: StrokeStyle,
+) {
     let width = paint.current.outline_width.unwrap_or(0.0);
     let offset = paint.current.outline_offset.unwrap_or(0.0);
     // A negative offset pulls the ring inward. The band still needs a positive outer
     // reach; an offset at or past `-width` has no edge this rect primitive can express.
     let reach = width + offset;
-    if width > 0.0 && reach > 0.0 {
-        let colour = paint.current.outline_color.unwrap_or(Color::TRANSPARENT);
-        let ring = visual.inflate(reach);
-        let corners = shadow_corners(paint.current.radius, reach);
-        if styles.outline == StrokeStyle::Solid {
-            list.push_rect(
-                owner,
-                RectPrim {
-                    rect: ring,
-                    radius: corners,
-                    fill: Color::TRANSPARENT,
-                    gradient: None,
-                    border: Some((colour, width)),
-                    border_gradient: None,
-                    notch: None,
-                },
-            );
-        } else {
-            push_stroke_pattern(list, owner, ring, corners, colour, width, styles.outline);
-        }
+    if width <= 0.0 || reach <= 0.0 {
+        return;
+    }
+    let colour = paint.current.outline_color.unwrap_or(Color::TRANSPARENT);
+    let ring = visual.inflate(reach);
+    let corners = shadow_corners(paint.current.radius, reach);
+    if style == StrokeStyle::Solid {
+        list.push_rect(
+            owner,
+            RectPrim {
+                rect: ring,
+                radius: corners,
+                fill: Color::TRANSPARENT,
+                gradient: None,
+                border: Some((colour, width)),
+                border_gradient: None,
+                notch: None,
+            },
+        );
+    } else {
+        push_stroke_pattern(list, owner, ring, corners, colour, width, style);
     }
 }
 

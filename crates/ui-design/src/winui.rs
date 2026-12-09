@@ -318,6 +318,10 @@ const ADAPTER: &[(CommonColor, Option<&str>)] = &[
     (CommonColor::Success, Some("SystemFillColorSuccessBrush")),
     (CommonColor::Warning, Some("SystemFillColorCautionBrush")),
     (CommonColor::FocusRing, Some("FocusStrokeColorOuterBrush")),
+    (
+        CommonColor::FocusRingInner,
+        Some("FocusStrokeColorInnerBrush"),
+    ),
     (CommonColor::Scrim, Some("SmokeFillColorDefaultBrush")),
 ];
 

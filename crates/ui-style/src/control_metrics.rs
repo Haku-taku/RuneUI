@@ -86,6 +86,25 @@ impl ControlMetrics {
         icon_size: 0.0,
         font: TextRole::Body,
     };
+
+    /// The two-tone WinUI focus ring: 2 px outside, 1 px contrasting inside.
+    ///
+    /// `outer` is `CommonColor::FocusRing`; `inner` is `CommonColor::FocusRingInner`.
+    /// The engine draws this ring above every clip, so it is safe at a scrollport edge.
+    pub fn focus_visual(
+        &self,
+        outer: ui_core::foundation::geom::Color,
+        inner: ui_core::foundation::geom::Color,
+    ) -> ui_core::render::draw::FocusVisual {
+        ui_core::render::draw::FocusVisual {
+            outer,
+            outer_width: 2.0,
+            inner,
+            inner_width: 1.0,
+            margin: self.focus_margin,
+            radius: self.radius + 2.0,
+        }
+    }
 }
 
 /// Standard and compact rows for every `ControlKind`, indexed by the kind's discriminant.
