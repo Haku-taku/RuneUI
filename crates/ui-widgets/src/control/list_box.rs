@@ -256,6 +256,7 @@ pub struct ListBox {
     read_only: bool,
     follows_focus: bool,
     fixed_rows: Option<FixedOptions>,
+    entry_at_last: bool,
 }
 
 impl ListBox {
@@ -298,6 +299,7 @@ impl ListBox {
             read_only: false,
             follows_focus: false,
             fixed_rows: None,
+            entry_at_last: false,
         }
     }
 
@@ -311,6 +313,12 @@ impl ListBox {
     }
     pub fn selection_follows_focus(mut self, enabled: bool) -> Self {
         self.follows_focus = enabled;
+        self
+    }
+
+    /// Enter at the last eligible option, for a selector opened with Up.
+    pub(super) fn entry_at_last(mut self, enabled: bool) -> Self {
+        self.entry_at_last = enabled;
         self
     }
 
@@ -335,6 +343,7 @@ impl ListBox {
             read_only: false,
             follows_focus: false,
             fixed_rows: None,
+            entry_at_last: false,
         }
     }
 }
@@ -344,11 +353,19 @@ impl Component for ListBox {
         let selected = self.value.get();
         let navigation = cx.use_signal(Id::str("ui-list-box/navigation"), Navigation::default);
         let focused = cx.focused_in_component();
+        let entered = cx.use_signal(Id::str("ui-list-box/entered"), || false);
         let mut state = navigation.get();
         if !focused {
             state.active = selected;
             state.query.clear();
             state.query_time = None;
+            if entered.peek() {
+                entered.set(false);
+            }
+        }
+        if self.entry_at_last && !entered.get() {
+            state.active = self.options.0.eligible.last().copied().or(state.active);
+            entered.set(true);
         }
         state.synchronize(&self.options, selected);
         if navigation.peek() != state {
@@ -447,6 +464,7 @@ impl Component for ListBox {
             scope: cx.scope(),
             read_only,
             focused,
+            focus_visible: cx.focus_visible(),
         };
         let content = if let Some(geometry) = self.fixed_rows {
             let retained = cx.use_signal(Id::str("ui-list-box/virtual-source"), || {
@@ -501,6 +519,7 @@ struct OptionRows {
     scope: Id,
     read_only: bool,
     focused: bool,
+    focus_visible: bool,
 }
 
 impl OptionRows {
@@ -555,7 +574,14 @@ impl OptionRows {
                 "active-option"
             } else {
                 "inactive-option"
-            });
+            })
+            .class(
+                if self.focused && self.focus_visible && state.active == Some(key) {
+                    "keyboard-active"
+                } else {
+                    "keyboard-inactive"
+                },
+            );
         if state.active == Some(key) {
             root = root.bind(&self.reference);
         }

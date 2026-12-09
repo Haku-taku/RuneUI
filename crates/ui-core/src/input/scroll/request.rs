@@ -117,7 +117,7 @@ impl Future for ScrollRequest {
 
 #[doc(hidden)]
 pub struct ScrollOperation {
-    target: TargetRequest,
+    target: ScrollTarget,
     pub options: ScrollToOptions,
     key: Option<(
         crate::CollectionGeneration,
@@ -127,8 +127,21 @@ pub struct ScrollOperation {
     completion: Rc<RefCell<Completion>>,
 }
 
+enum ScrollTarget {
+    Request(TargetRequest),
+    Node(NodeId),
+}
+
 impl ScrollOperation {
     pub(crate) fn new(target: TargetRequest, options: ScrollToOptions) -> (Self, ScrollRequest) {
+        Self::with_target(ScrollTarget::Request(target), options)
+    }
+
+    pub(crate) fn new_node(node: NodeId, options: ScrollToOptions) -> (Self, ScrollRequest) {
+        Self::with_target(ScrollTarget::Node(node), options)
+    }
+
+    fn with_target(target: ScrollTarget, options: ScrollToOptions) -> (Self, ScrollRequest) {
         let completion = Rc::new(RefCell::new(Completion::default()));
         let request = ScrollRequest {
             completion: Rc::clone(&completion),
@@ -197,9 +210,16 @@ impl ScrollOperation {
     }
 
     pub fn resolve(&self, reconciler: &Reconciler) -> Result<NodeId, ScrollError> {
-        let node = reconciler
-            .resolve_request(&self.target)
-            .map_err(ScrollError::Target)?;
+        let node = match &self.target {
+            ScrollTarget::Request(target) => reconciler
+                .resolve_request(target)
+                .map_err(ScrollError::Target)?,
+            ScrollTarget::Node(node) => reconciler
+                .node(*node)
+                .filter(|node| !node.held)
+                .map(|node| node.id)
+                .ok_or(ScrollError::Target(TargetError::Removed))?,
+        };
         if let Some((generation, ..)) = &self.key
             && reconciler.collection_generation(node) != Some(generation)
         {

@@ -44,6 +44,7 @@ const SCROLLING: Id = Id::str("gallery/controls/scrolling");
 const SYSTEM_THEME: Id = Id::str("gallery/theme/system");
 const LIGHT_THEME: Id = Id::str("gallery/theme/light");
 const DARK_THEME: Id = Id::str("gallery/theme/dark");
+const SIDEBAR_WIDTH: f32 = 220.0;
 
 fn main() {
     let styles = ui_css::StyleEnv::new()
@@ -265,8 +266,12 @@ impl Gallery {
 
     fn card_page(cx: &Cx<'_>, page: Id, cards: Vec<View>, after: Vec<View>) -> View {
         let grid = Id::of(("gallery/card-grid", page));
-        let column_count =
-            gallery_card_column_count(cx.constraints_of(grid).map(|value| value.max.w));
+        let available = cx
+            .constraints_of(grid)
+            .map(|value| value.max.w)
+            .filter(|width| width.is_finite())
+            .unwrap_or_else(|| cx.width() as f32 - SIDEBAR_WIDTH);
+        let column_count = gallery_card_column_count(available);
         let mut columns = (0..column_count).map(|_| Vec::new()).collect::<Vec<_>>();
         for (index, card) in cards.into_iter().enumerate() {
             columns[index % column_count].push(card);
@@ -824,7 +829,7 @@ impl Component for Gallery {
                 View::column()
                     .class("gallery-sidebar")
                     .size(SizeClass {
-                        width: AxisSize::fixed(220.0),
+                        width: AxisSize::fixed(SIDEBAR_WIDTH),
                         height: AxisSize::fill(0.0, 0.0),
                         grow_x: Grow::No,
                         grow_y: Grow::No,
@@ -1067,18 +1072,15 @@ impl Component for Gallery {
     }
 }
 
-fn gallery_card_column_count(width: Option<f32>) -> usize {
+fn gallery_card_column_count(width: f32) -> usize {
     const MIN_CARD_WIDTH: f32 = 320.0;
     const PAGE_GUTTERS: f32 = 32.0;
     const COLUMN_GAP: f32 = 12.0;
 
-    match width {
-        Some(width)
-            if width.is_finite() && width < MIN_CARD_WIDTH * 2.0 + PAGE_GUTTERS + COLUMN_GAP =>
-        {
-            1
-        }
-        _ => 2,
+    if width < MIN_CARD_WIDTH * 2.0 + PAGE_GUTTERS + COLUMN_GAP {
+        1
+    } else {
+        2
     }
 }
 
@@ -1155,4 +1157,3 @@ fn section_title(label: &str) -> View {
         .font_weight(Weight::BOLD)
         .into()
 }
-

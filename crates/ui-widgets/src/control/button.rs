@@ -4,7 +4,7 @@ use ui_core::EventHandler;
 use ui_core::view::Role;
 use ui_core::{
     Component, ComponentInputs, Cx, Focusability, Identity, Interactive, NodeElement,
-    ParentElement, RootAttributes, Styled, View,
+    ParentElement, PointerFocus, RootAttributes, Styled, View,
 };
 
 use super::icon::Icon;
@@ -113,6 +113,7 @@ impl Component for Button {
             } else {
                 Focusability::None
             })
+            .pointer_focus(PointerFocus::PreserveEditor)
             .unavailable(self.disabled);
         if let Some(class) = self.variant.class() {
             root = root.class(class);
@@ -136,3 +137,74 @@ impl Component for Button {
 /// The owner node already selects the button, so ids only need to be stable across
 /// frames; two buttons with the same id never share a handler.
 const BUTTON_ACTIVATE: &str = "ui.button.activate";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use ui_core::view::{FocusScope, InitialFocus};
+    use ui_core::{Event, PointerButton, TextInput};
+    use ui_platform::{TextPass, template_frame::TemplateFrame};
+
+    #[test]
+    fn a_command_press_keeps_an_editor_focus_and_caret() {
+        let mut frame = TemplateFrame::with_text(
+            Rc::new(RefCell::new(TextPass::new())),
+            Rc::new(RefCell::new(ui_core::reactive::signal::SignalStore::new())),
+        );
+        frame.set_style_pass(
+            Some(Rc::new(ui_platform::CssStyleResolver::new())),
+            Some(ui_platform::style_pass::root_style_env(
+                None,
+                Some(&super::super::style::style_env()),
+            )),
+        );
+        let editor = ui_core::ElementRef::new();
+        let button = ui_core::ElementRef::new();
+        let typed = Rc::new(RefCell::new(Vec::new()));
+        let clicked = Rc::new(RefCell::new(0));
+        let build = |frame: &mut TemplateFrame, time| {
+            let typed = Rc::clone(&typed);
+            let clicked = Rc::clone(&clicked);
+            frame.build((300, 200), 1.0, time, 0.0, None, |_| {
+                View::column()
+                    .child(
+                        FocusScope::new().initial_focus(InitialFocus::First).child(
+                            TextInput::new()
+                                .bind(&editor)
+                                .text_value("a")
+                                .on_input(move |text| typed.borrow_mut().push(text))
+                                .width(200.0)
+                                .height(30.0),
+                        ),
+                    )
+                    .child(
+                        Button::new("Save")
+                            .bind(&button)
+                            .width(120.0)
+                            .height(40.0)
+                            .on_click(move || *clicked.borrow_mut() += 1),
+                    )
+                    .into()
+            });
+        };
+        build(&mut frame, 0.0);
+        let center = ui_core::Point::new(60.0, 50.0);
+        frame.handle(&Event::PointerPressed {
+            pos: center,
+            button: PointerButton::Primary,
+        });
+        frame.handle(&Event::PointerReleased {
+            pos: center,
+            button: PointerButton::Primary,
+        });
+        assert_eq!(*clicked.borrow(), 1, "the button still activates");
+        frame.handle(&Event::Text("b".into()));
+        assert_eq!(
+            typed.borrow().last().map(String::as_str),
+            Some("ab"),
+            "typing continues in the editor after the command press"
+        );
+    }
+}

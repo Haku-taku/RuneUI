@@ -118,6 +118,7 @@ impl Component for Select {
             .use_signal(Id::str("ui-select/list"), ElementRef::new)
             .get();
         let expanded = opened.get() && !self.disabled && !self.read_only;
+        let entry_last = cx.use_signal(Id::str("ui-select/entry-last"), || false);
         if !expanded && opened.peek() {
             opened.set(false);
         }
@@ -127,7 +128,9 @@ impl Component for Select {
             .find(|option| Some(option.id) == selected)
             .map_or_else(|| self.placeholder.clone(), |option| option.label.clone());
         let toggle = opened.clone();
+        let click_entry = entry_last.clone();
         let keyboard = opened.clone();
+        let keyboard_entry = entry_last.clone();
         let unavailable = self.disabled;
         let read_only = self.read_only;
         let mut button = Button::new("")
@@ -146,6 +149,7 @@ impl Component for Select {
             .disabled(unavailable)
             .on_click(move || {
                 if !read_only {
+                    click_entry.set(false);
                     toggle.set(!expanded);
                 }
             })
@@ -165,6 +169,10 @@ impl Component for Select {
         button = button.on(EventKind::Shortcut, move |event| {
             if event.shortcut == Some(ShortcutId("ui.select.open")) {
                 if !read_only {
+                    keyboard_entry.set(matches!(
+                        event.event,
+                        ui_core::Event::KeyPressed { key: Key::Up }
+                    ));
                     keyboard.set(true);
                 }
                 event.stop();
@@ -185,7 +193,8 @@ impl Component for Select {
                 self.options.clone(),
             )
             .bind(&list)
-            .class("ui-select-options");
+            .class("ui-select-options")
+            .entry_at_last(entry_last.get());
             let content = if let Some(geometry) = self.fixed_rows {
                 listbox =
                     listbox.virtualize_fixed_rows(geometry.height, geometry.gap, geometry.padding);
@@ -317,5 +326,60 @@ mod tests {
                 "restored trigger can reopen the selector"
             );
         }
+    }
+
+    #[test]
+    fn select_up_opens_at_the_last_option_without_selecting_it_first() {
+        let mut frame = TemplateFrame::with_text(
+            Rc::new(RefCell::new(TextPass::new())),
+            Rc::new(RefCell::new(ui_core::reactive::signal::SignalStore::new())),
+        );
+        frame.set_style_pass(
+            Some(Rc::new(ui_platform::CssStyleResolver::new())),
+            Some(ui_platform::style_pass::root_style_env(
+                None,
+                Some(&super::super::style::style_env()),
+            )),
+        );
+        let first = Id::str("first");
+        let last = Id::str("last");
+        let selected = Signal::new(frame.signals(), Id::str("up-value"), || Some(first));
+        let target = ElementRef::new();
+        let build = |frame: &mut TemplateFrame, time| {
+            frame.build((400, 300), 1.0, time, 0.0, None, |_| {
+                View::column()
+                    .child(
+                        FocusScope::new()
+                            .initial_focus(InitialFocus::Target(target.clone()))
+                            .child(
+                                Select::bound(
+                                    "Options",
+                                    selected.clone(),
+                                    [
+                                        SelectOption::new(first, "First"),
+                                        SelectOption::new(last, "Last"),
+                                    ],
+                                )
+                                .bind(&target),
+                            ),
+                    )
+                    .into()
+            });
+        };
+        build(&mut frame, 0.0);
+        frame.handle(&Event::KeyPressed { key: Key::Up });
+        build(&mut frame, 0.1);
+        assert_eq!(
+            selected.get(),
+            Some(first),
+            "opening at the last option does not select it"
+        );
+        frame.handle(&Event::KeyPressed { key: Key::Enter });
+        build(&mut frame, 0.2);
+        assert_eq!(
+            selected.get(),
+            Some(last),
+            "Enter accepts the last option reached by Up"
+        );
     }
 }

@@ -1116,10 +1116,10 @@ pub(crate) fn lower_properties(element: &mut crate::tree::element::ElementData, 
         element.paint.transitions = **transitions;
     }
     if let Some(width) = sink.width.clone() {
-        element.layout.size_class.width = width;
+        overlay_axis(&mut element.layout.size_class.width, width);
     }
     if let Some(height) = sink.height.clone() {
-        element.layout.size_class.height = height;
+        overlay_axis(&mut element.layout.size_class.height, height);
     }
     if let Some(ratio) = sink.aspect_ratio {
         element.layout.aspect_ratio = ratio;
@@ -1138,6 +1138,19 @@ pub(crate) fn lower_properties(element: &mut crate::tree::element::ElementData, 
     if let Some(max) = sink.max_height.clone() {
         element.layout.size_class.height.max = max;
     }
+}
+
+/// A later declaration of `width` does not clear `min-width` or `max-width`.
+fn overlay_axis(current: &mut crate::layout::AxisSize, incoming: crate::layout::AxisSize) {
+    if incoming.min_stated || !current.min_stated {
+        current.min = incoming.min;
+        current.min_stated = incoming.min_stated;
+    }
+    if !matches!(incoming.max, crate::layout::Len::Auto) {
+        current.max = incoming.max;
+    }
+    current.hint = incoming.hint;
+    current.sizing = incoming.sizing;
 }
 
 /// Resolves sheet declarations for one element.
@@ -1189,4 +1202,24 @@ pub(crate) enum Restyle {
     Recascade,
     /// Facts, stylesheet or structure changed: match the element and its subtree.
     Match,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::overlay_axis;
+    use crate::layout::{AxisSize, Len};
+
+    #[test]
+    fn a_width_overlay_keeps_a_declared_minimum_and_maximum() {
+        let mut current = AxisSize::fixed(40.0);
+        current.min = Len::Px(0.0);
+        current.min_stated = true;
+        current.max = Len::Px(560.0);
+
+        overlay_axis(&mut current, AxisSize::fill(0.0, 0.0));
+
+        assert_eq!(current.min, Len::Px(0.0));
+        assert!(current.min_stated);
+        assert_eq!(current.max, Len::Px(560.0));
+    }
 }

@@ -375,15 +375,15 @@ impl<S: LayoutStore> Build<'_, S> {
         if let Some(extent) = self.store.virtual_extent(nid) {
             style = Style {
                 size: TSize {
-                    width: length(extent.w),
+                    width: auto(),
                     height: length(extent.h),
                 },
                 min_size: TSize {
-                    width: length(extent.w),
+                    width: zero(),
                     height: length(extent.h),
                 },
                 max_size: TSize {
-                    width: length(extent.w),
+                    width: auto(),
                     height: length(extent.h),
                 },
                 flex_shrink: 0.0,
@@ -2652,6 +2652,110 @@ mod tests {
         let mut engine = TaffyLayout::new(MonospaceMeasure::default());
         engine.solve(&mut tree, root, Constraints::loose(Size::new(200.0, 40.0)));
         assert_eq!(page_rect(&tree, basis).size.w, 120.0);
+    }
+
+    #[test]
+    fn a_narrow_scrollport_does_not_let_two_columns_force_the_content_wider() {
+        use crate::layout::{Clip, Overflow};
+        use crate::tree::attributes::NodeElement;
+
+        let mut tree =
+            render_page(
+                div()
+                    .row()
+                    .size(SizeClass::fixed(480.0, 900.0))
+                    .child(div().size(SizeClass::fixed(220.0, 900.0)))
+                    .child(
+                        div()
+                            .column()
+                            .node_id(Id::str("content"))
+                            .size(SizeClass {
+                                width: crate::layout::AxisSize::fill(0.0, 0.0),
+                                height: crate::layout::AxisSize::fill(0.0, 0.0),
+                                grow_x: crate::layout::Grow::Split(1.0),
+                                grow_y: crate::layout::Grow::No,
+                            })
+                            .min_width(0.0)
+                            .child(
+                                div()
+                                    .column()
+                                    .clip(Clip {
+                                        x: Overflow::Hidden,
+                                        y: Overflow::Scroll,
+                                    })
+                                    .size(SizeClass {
+                                        width: crate::layout::AxisSize::fill(0.0, 0.0),
+                                        height: crate::layout::AxisSize::fill(0.0, 0.0),
+                                        grow_x: crate::layout::Grow::No,
+                                        grow_y: crate::layout::Grow::Split(1.0),
+                                    })
+                                    .child(
+                                        div()
+                                            .column()
+                                            .node_id(Id::str("page"))
+                                            .size(SizeClass {
+                                                width: crate::layout::AxisSize::sized(Len::Pct(
+                                                    100.0,
+                                                )),
+                                                ..SizeClass::hug(0.0, 0.0)
+                                            })
+                                            .child(
+                                                div()
+                                                    .row()
+                                                    .node_id(Id::str("flow"))
+                                                    .size(SizeClass {
+                                                        width: crate::layout::AxisSize::sized(
+                                                            Len::Pct(100.0),
+                                                        ),
+                                                        ..SizeClass::hug(0.0, 0.0)
+                                                    })
+                                                    .min_width(0.0)
+                                                    .max_width(1132.0)
+                                                    .padding(16.0)
+                                                    .gap(12.0)
+                                                    .child(
+                                                        div()
+                                                            .column()
+                                                            .node_id(Id::str("column-a"))
+                                                            .min_width(0.0)
+                                                            .max_width(560.0)
+                                                            .child(div().size(SizeClass::fixed(
+                                                                322.0, 40.0,
+                                                            ))),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .column()
+                                                            .node_id(Id::str("column-b"))
+                                                            .min_width(0.0)
+                                                            .max_width(560.0)
+                                                            .child(div().size(SizeClass::fixed(
+                                                                322.0, 40.0,
+                                                            ))),
+                                                    ),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            );
+        for id in ["column-a", "column-b"] {
+            let node = tree.find_by_id(Id::str(id)).unwrap();
+            let layout = &mut tree.node_mut(node).unwrap().element.layout;
+            layout.flex_basis = Some(Len::Px(0.0));
+            layout.size_class.grow_x = crate::layout::Grow::Split(1.0);
+        }
+        let flow = tree.find_by_id(Id::str("flow")).unwrap();
+        tree.node_mut(flow).unwrap().element.layout.box_model.sizing =
+            crate::layout::BoxSizing::BorderBox;
+        let root = tree.root().expect("root");
+        let mut engine = TaffyLayout::new(MonospaceMeasure::default());
+        engine.solve(&mut tree, root, Constraints::loose(Size::new(480.0, 900.0)));
+        let content = tree.find_by_id(Id::str("content")).unwrap();
+        assert_eq!(page_rect(&tree, content).size.w, 260.0);
+        let flow = tree.find_by_id(Id::str("flow")).unwrap();
+        assert_eq!(page_rect(&tree, flow).size.w, 260.0);
+        let column = tree.find_by_id(Id::str("column-a")).unwrap();
+        assert_eq!(page_rect(&tree, column).size.w, 108.0);
     }
 
     #[test]

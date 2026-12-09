@@ -60,6 +60,7 @@ enum ShortcutCandidate {
     Edit(NodeId, EditorCommand),
     Ambiguous,
     DismissPopup,
+    ExitExplicitScope,
     Menu(NodeId, crate::view::MenuNavigation, Key),
 }
 
@@ -97,6 +98,7 @@ pub struct Router {
     focused: Option<NodeId>,
     focus_scopes: focus::FocusScopes,
     focus_visible: bool,
+    pending_collection_focus: Option<focus::CollectionFocus>,
     menu_focus_exit: Option<(NodeId, bool)>,
     modifiers: Modifiers,
     /// The binding that fired since the last frame, with the node that declared it.
@@ -608,6 +610,7 @@ impl Router {
                     context.time = now;
                     context.locate(reconciler);
                     if handlers::dispatch(reconciler, EventKind::Text, &mut context) {
+                        self.focus_visible = true;
                         return true;
                     }
                 }
@@ -618,7 +621,11 @@ impl Router {
                 context.modifiers = self.modifiers;
                 context.time = now;
                 context.locate(reconciler);
-                handlers::dispatch(reconciler, EventKind::MenuText, &mut context)
+                let handled = handlers::dispatch(reconciler, EventKind::MenuText, &mut context);
+                if handled {
+                    self.focus_visible = true;
+                }
+                handled
             }
 
             Event::Dnd(dnd) => self.foreign_dnd(reconciler, dnd),
@@ -667,8 +674,21 @@ impl Router {
                 }
                 // A press moves focus to the nearest node that subscribes to it; a press
                 // on inert ground clears focus instead of parking it on a bare box.
-                let target = hit.and_then(|target| focus::focusable_ancestor(reconciler, target));
-                if !hit.is_some_and(|hit| reconciler.popup_retains_pointer_focus(hit)) {
+                let preserve_editor = hit.is_some_and(|target| {
+                    pointer_focus_policy(reconciler, target)
+                        == crate::input::PointerFocus::PreserveEditor
+                }) && self
+                    .focused
+                    .and_then(|node| reconciler.editor(node))
+                    .is_some();
+                let target = if preserve_editor {
+                    self.focused
+                } else {
+                    hit.and_then(|target| focus::focusable_ancestor(reconciler, target))
+                };
+                if preserve_editor {
+                    self.focus_visible = false;
+                } else if !hit.is_some_and(|hit| reconciler.popup_retains_pointer_focus(hit)) {
                     self.request_focus(reconciler, target, false);
                 }
                 self.pressed = hit.map(|target| Press { target });
@@ -792,7 +812,13 @@ impl Router {
             Event::KeyPressed { key: Key::Tab } | Event::KeyRepeated { key: Key::Tab } => {
                 self.keyboard_press = None;
                 self.cancel_selection(reconciler, now);
-                if self.route_shortcut(reconciler, event, Key::Tab) {
+                if let Some((root, _)) = reconciler.input_menu() {
+                    let outer = reconciler.dismiss_menu_chain_on_tab(root);
+                    self.menu_focus_exit = Some((outer, !self.modifiers.shift));
+                    self.command_result = CommandResult::Handled;
+                    return true;
+                }
+                if self.route_editor_tab(reconciler, event) {
                     return true;
                 }
                 if self.modifiers.ctrl || self.modifiers.alt || self.modifiers.logo {
@@ -845,7 +871,24 @@ impl Router {
                         self.modifiers, self.focused, self.hovered
                     );
                 }
-                self.route_shortcut(reconciler, event, *key)
+                if self.route_shortcut(reconciler, event, *key) {
+                    return true;
+                }
+                let direction = match key {
+                    Key::Left => Some(focus::Direction::Left),
+                    Key::Right => Some(focus::Direction::Right),
+                    Key::Up => Some(focus::Direction::Up),
+                    Key::Down => Some(focus::Direction::Down),
+                    _ => None,
+                };
+                if let Some(direction) = direction
+                    && !self.modifiers.ctrl
+                    && !self.modifiers.alt
+                    && !self.modifiers.logo
+                {
+                    return self.focus_spatial(reconciler, direction);
+                }
+                false
             }
             _ => false,
         }
@@ -1093,6 +1136,9 @@ impl Router {
         if key == Key::Escape && popup.is_some() {
             candidates.push(ShortcutCandidate::DismissPopup);
         }
+        if key == Key::Escape && popup.is_none() && self.can_exit_explicit_scope(reconciler) {
+            candidates.push(ShortcutCandidate::ExitExplicitScope);
+        }
         if let Some(candidate) = self.match_shortcuts(
             reconciler,
             key,
@@ -1214,7 +1260,8 @@ impl Router {
             ShortcutCandidate::Ambiguous
             | ShortcutCandidate::Edit(..)
             | ShortcutCandidate::Menu(..)
-            | ShortcutCandidate::DismissPopup => None,
+            | ShortcutCandidate::DismissPopup
+            | ShortcutCandidate::ExitExplicitScope => None,
         }
     }
 
@@ -1233,6 +1280,7 @@ impl Router {
                     {
                         self.menu_navigate(reconciler, event, root, key);
                     }
+                    self.focus_visible = true;
                     CommandResult::Handled
                 }
                 ShortcutCandidate::DismissPopup => {
@@ -1242,30 +1290,22 @@ impl Router {
                         CommandResult::Continue
                     }
                 }
-                ShortcutCandidate::Binding(owner, shortcut, scope) => {
-                    self.fire_shortcut(reconciler, event, owner, shortcut, scope)
-                }
-                ShortcutCandidate::Edit(owner, command) => {
-                    let result = reconciler
-                        .editor(owner)
-                        .map_or(CommandResult::Continue, |editor| {
-                            editor.command_result(command)
-                        });
-                    if result == CommandResult::Handled {
-                        if let EditorCommand::MoveFocus { forward } = command {
-                            self.focus_visible = true;
-                            self.focus_step(reconciler, forward);
-                        } else {
-                            self.editor_command = Some((owner, command));
-                        }
+                ShortcutCandidate::ExitExplicitScope => {
+                    if self.exit_explicit_scope(reconciler) {
+                        CommandResult::Handled
+                    } else {
+                        CommandResult::Continue
                     }
-                    if command == EditorCommand::Ambiguous {
-                        log::warn!(
-                            "ambiguous editor binding: key={key:?} modifiers={:?}",
-                            self.modifiers
-                        );
+                }
+                ShortcutCandidate::Binding(owner, shortcut, scope) => {
+                    let result = self.fire_shortcut(reconciler, event, owner, shortcut, scope);
+                    if scope == ShortcutScope::Node && result != CommandResult::Continue {
+                        self.focus_visible = true;
                     }
                     result
+                }
+                ShortcutCandidate::Edit(owner, command) => {
+                    self.run_editor_command(reconciler, key, owner, command)
                 }
                 ShortcutCandidate::Ambiguous => {
                     log::warn!(
@@ -1280,6 +1320,54 @@ impl Router {
             }
         }
         false
+    }
+
+    /// Tab may only run the focused editor's own mapping, never a node or
+    /// window binding that happens to use the same key.
+    fn route_editor_tab(&mut self, reconciler: &Reconciler, event: &Event) -> bool {
+        let Some(owner) = self.focused.filter(|id| reconciler.accepts_input(*id)) else {
+            return false;
+        };
+        let Some(command) = reconciler
+            .editor(owner)
+            .and_then(|editor| editor.command_for_key(Key::Tab, self.modifiers))
+        else {
+            return false;
+        };
+        if command == EditorCommand::Composition {
+            return self.route_shortcut(reconciler, event, Key::Tab);
+        }
+        self.command_result = self.run_editor_command(reconciler, Key::Tab, owner, command);
+        self.command_result != CommandResult::Continue
+    }
+
+    fn run_editor_command(
+        &mut self,
+        reconciler: &Reconciler,
+        key: Key,
+        owner: NodeId,
+        command: EditorCommand,
+    ) -> CommandResult {
+        let result = reconciler
+            .editor(owner)
+            .map_or(CommandResult::Continue, |editor| {
+                editor.command_result(command)
+            });
+        if result == CommandResult::Handled {
+            if let EditorCommand::MoveFocus { forward } = command {
+                self.focus_visible = true;
+                self.focus_step(reconciler, forward);
+            } else {
+                self.editor_command = Some((owner, command));
+            }
+        }
+        if command == EditorCommand::Ambiguous {
+            log::warn!(
+                "ambiguous editor binding: key={key:?} modifiers={:?}",
+                self.modifiers
+            );
+        }
+        result
     }
 
     fn fire_shortcut(
@@ -1541,6 +1629,20 @@ fn sense_ancestor(reconciler: &Reconciler, start: NodeId, sense: Sense) -> Optio
     None
 }
 
+fn pointer_focus_policy(reconciler: &Reconciler, hit: NodeId) -> crate::input::PointerFocus {
+    let mut current = Some(hit);
+    while let Some(target) = current {
+        let Some(node) = reconciler.node(target) else {
+            break;
+        };
+        if node.element.interaction.pointer_focus != crate::input::PointerFocus::Nearest {
+            return node.element.interaction.pointer_focus;
+        }
+        current = node.parent;
+    }
+    crate::input::PointerFocus::Nearest
+}
+
 /// The nearest ancestor-or-self of the node under `pos` that takes the captured drag.
 ///
 /// A drag carrying no payload is a gesture, not a data transfer: any drop target takes it.
@@ -1588,7 +1690,7 @@ fn drop_target_for_types(reconciler: &Reconciler, types: &[String], pos: Point) 
 
 #[cfg(test)]
 mod tests {
-    use crate::{Interactive, Styled};
+    use crate::{Id, Interactive, NodeElement, Styled};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -1657,6 +1759,104 @@ mod tests {
         );
         let children = reconciler.node(root).expect("root").children.clone();
         (reconciler, children[0], children[1], log)
+    }
+
+    fn virtual_focus_id(index: usize) -> Id {
+        Id::of(("virtual-focus", index))
+    }
+
+    fn laid_out_virtual() -> (Reconciler, NodeId, Vec<NodeId>) {
+        use crate::layout::engine::LayoutStore;
+        use crate::layout::taffy::TaffyLayout;
+
+        struct Rows;
+        impl crate::VirtualGeometry for Rows {
+            fn extent(&self, viewport: Size) -> Result<Size, crate::ViewportBuildError> {
+                Ok(Size::new(viewport.w, 200.0))
+            }
+            fn window(
+                &self,
+                viewport: crate::Rect,
+                overscan: f32,
+            ) -> Result<Vec<Id>, crate::ViewportBuildError> {
+                let axis = crate::layout::virtual_axis::FixedAxis::new(10, 20.0, 0.0, 0.0, 0.0)
+                    .map_err(|_| crate::ViewportBuildError::InvalidExtent)?;
+                Ok(axis
+                    .window(viewport.origin.y, viewport.size.h, overscan)
+                    .map_err(|_| crate::ViewportBuildError::InvalidExtent)?
+                    .realized
+                    .map(Id::of)
+                    .collect())
+            }
+            fn rectangle(&self, identity: Id, viewport: Size) -> Option<crate::Rect> {
+                let index = (0..10usize).find(|index| Id::of(*index) == identity)?;
+                Some(crate::Rect::new(0.0, index as f32 * 20.0, viewport.w, 20.0))
+            }
+            fn key(&self, index: usize) -> Option<Id> {
+                (index < 10).then(|| Id::of(index))
+            }
+            fn position(&self, identity: Id) -> Option<crate::CollectionPosition> {
+                (0..10usize)
+                    .find(|index| Id::of(*index) == identity)
+                    .map(|index| crate::CollectionPosition { index, count: 10 })
+            }
+        }
+
+        let mut anim = AnimStore::new();
+        let mut cx = Cx::new(&mut anim, 0, 100, 100, 0.0, 0.0, 1.0, None);
+        let mut reconciler = Reconciler::new();
+        let build = Rc::new(
+            |identity: Id, _: crate::VirtualConstraints| -> crate::view::View {
+                div()
+                    .node_id(virtual_focus_id(
+                        (0..10usize)
+                            .find(|index| Id::of(*index) == identity)
+                            .unwrap_or_default(),
+                    ))
+                    .width(100.0)
+                    .height(20.0)
+                    .focusability(crate::input::Focusability::Sequential)
+                    .into()
+            },
+        );
+        let viewport = crate::VirtualViewport::new(Rc::new(Rows), build)
+            .width(100.0)
+            .height(100.0);
+        reconciler.render(viewport, &mut cx);
+        let root = reconciler.root().expect("virtual list declares a root");
+        let constraints = Constraints::loose(Size::new(100.0, 100.0));
+        let mut engine = TaffyLayout::new(MonospaceMeasure::default());
+        engine.solve(&mut reconciler, root, constraints);
+        assert!(reconciler.realize_viewports(&mut cx, 1.0, &[]).unwrap());
+        engine.solve(&mut reconciler, root, constraints);
+        let nodes = (0..10)
+            .filter_map(|index| LayoutStore::find_by_id(&reconciler, virtual_focus_id(index)))
+            .collect();
+        (reconciler, root, nodes)
+    }
+
+    fn reveal_next_virtual_row(reconciler: &mut Reconciler, root: NodeId) {
+        use crate::layout::engine::LayoutStore;
+        use crate::layout::taffy::TaffyLayout;
+
+        let operations = reconciler.take_scroll_operations();
+        assert_eq!(operations.len(), 1, "one reveal is queued");
+        let node = operations[0].resolve(reconciler).expect("the scroller");
+        assert_eq!(node, root);
+        let options = operations[0]
+            .options(reconciler, node, Default::default())
+            .expect("the next row has geometry");
+        assert_eq!(options.y, Some(20.0), "the next row is revealed");
+        LayoutStore::set_scroll(reconciler, root, Point::new(0.0, 20.0));
+        let mut anim = AnimStore::new();
+        let mut cx = Cx::new(&mut anim, 0, 100, 100, 0.0, 0.0, 1.0, None);
+        assert!(reconciler.realize_viewports(&mut cx, 1.0, &[]).unwrap());
+        let mut engine = TaffyLayout::new(MonospaceMeasure::default());
+        engine.solve(
+            reconciler,
+            root,
+            Constraints::loose(Size::new(100.0, 100.0)),
+        );
     }
 
     fn press(pos: Point) -> Event {
@@ -3191,6 +3391,132 @@ mod tests {
     }
 
     #[test]
+    fn a_node_shortcut_restores_the_keyboard_ring_after_pointer_focus() {
+        let target = crate::ElementRef::new();
+        let hits = Rc::new(RefCell::new(0));
+        let texts = Rc::new(RefCell::new(0));
+        let mut anim = AnimStore::new();
+        let mut cx = Cx::new(&mut anim, 0, 400, 300, 0.0, 0.0, 1.0, None);
+        let mut reconciler = Reconciler::new();
+        let counted = hits.clone();
+        let typed = texts.clone();
+        reconciler.render(
+            div()
+                .bind(&target)
+                .width(40.0)
+                .height(40.0)
+                .sense(Sense::FOCUSABLE)
+                .focusability(crate::input::Focusability::Sequential)
+                .shortcut(
+                    KeyChord::new(Key::Down, Modifiers::NONE),
+                    ShortcutId("next"),
+                )
+                .on(crate::input::handlers::EventKind::Shortcut, move |event| {
+                    if event.shortcut == Some(ShortcutId("next")) {
+                        *counted.borrow_mut() += 1;
+                        event.stop();
+                    }
+                })
+                .on(crate::input::handlers::EventKind::Text, move |event| {
+                    *typed.borrow_mut() += 1;
+                    event.stop();
+                }),
+            &mut cx,
+        );
+        let root = reconciler.root().unwrap();
+        let mut engine = BuiltinLayout::new(MonospaceMeasure::default());
+        engine.solve(
+            &mut reconciler,
+            root,
+            Constraints::loose(Size::new(400.0, 300.0)),
+        );
+        let target = reconciler.resolve(&target).unwrap();
+        let mut router = Router::new();
+        router.handle(&reconciler, &press(Point::new(10.0, 10.0)), 0.0);
+        assert_eq!(router.focused(), Some(target));
+        assert!(!router.focus_visible(), "pointer focus shows no ring");
+        router.handle(&reconciler, &Event::KeyPressed { key: Key::Down }, 0.1);
+        assert_eq!(*hits.borrow(), 1, "the node shortcut runs");
+        assert!(
+            router.focus_visible(),
+            "keyboard use restores the ring after pointer focus"
+        );
+        router.handle(&reconciler, &press(Point::new(10.0, 10.0)), 0.2);
+        assert!(!router.focus_visible());
+        router.handle(&reconciler, &Event::Text("a".into()), 0.3);
+        assert_eq!(*texts.borrow(), 1, "typeahead text reaches the control");
+        assert!(
+            router.focus_visible(),
+            "typeahead restores the ring after pointer focus"
+        );
+    }
+
+    #[test]
+    fn arrows_move_focus_by_visual_direction() {
+        let (reconciler, left, right, _) = laid_out();
+        let mut router = Router::new();
+        assert!(router.focus(&reconciler, left));
+
+        assert!(router.handle(&reconciler, &Event::KeyPressed { key: Key::Right }, 0.1));
+        assert_eq!(
+            router.focused(),
+            Some(right),
+            "Right moves to the neighbour"
+        );
+        assert!(router.focus_visible(), "keyboard navigation shows the ring");
+        assert!(router.handle(&reconciler, &Event::KeyPressed { key: Key::Left }, 0.2));
+        assert_eq!(router.focused(), Some(left), "Left moves back");
+        assert!(
+            !router.handle(&reconciler, &Event::KeyPressed { key: Key::Down }, 0.3),
+            "Down has no target and must not jump"
+        );
+        assert_eq!(router.focused(), Some(left));
+    }
+
+    #[test]
+    fn tab_at_the_virtual_window_bottom_reveals_the_next_row() {
+        use crate::layout::engine::LayoutStore;
+
+        let (mut reconciler, root, focus) = laid_out_virtual();
+        let mut router = Router::new();
+        assert!(router.focus(&reconciler, focus[4]));
+        assert!(router.handle(&reconciler, &Event::KeyPressed { key: Key::Tab }, 0.1));
+        assert_eq!(
+            router.focused(),
+            Some(focus[4]),
+            "the next row is not mounted yet"
+        );
+        reveal_next_virtual_row(&mut reconciler, root);
+        router.settle_focus(&reconciler, []);
+        let next = LayoutStore::find_by_id(&reconciler, virtual_focus_id(5))
+            .expect("the revealed row is mounted");
+        assert_eq!(
+            router.focused(),
+            Some(next),
+            "Tab continues inside the list"
+        );
+    }
+
+    #[test]
+    fn an_arrow_at_the_virtual_window_bottom_reveals_the_next_row() {
+        use crate::layout::engine::LayoutStore;
+
+        let (mut reconciler, root, focus) = laid_out_virtual();
+        let mut router = Router::new();
+        assert!(router.focus(&reconciler, focus[4]));
+        assert!(router.handle(&reconciler, &Event::KeyPressed { key: Key::Down }, 0.1));
+        reveal_next_virtual_row(&mut reconciler, root);
+        router.settle_focus(&reconciler, []);
+        let next = LayoutStore::find_by_id(&reconciler, virtual_focus_id(5))
+            .expect("the revealed row is mounted");
+        assert_eq!(
+            router.focused(),
+            Some(next),
+            "Down continues inside the list"
+        );
+    }
+
+    #[test]
     fn focus_constraints_follow_logical_mounts_not_visual_order() {
         use crate::{
             ElementRef, FocusScope, Focusability, InitialFocus, Keyed, NodeElement, ParentElement,
@@ -3636,6 +3962,94 @@ mod tests {
             "another runtime cannot reuse the old constraint stack"
         );
         assert_eq!(router.focused(), Some(other_left));
+    }
+
+    #[test]
+    fn enter_opens_an_explicit_scope_and_escape_restores_its_invoker() {
+        use crate::input::handlers::EventKind;
+        use crate::{ElementRef, FocusScope, Focusability, Keyed, NodeElement, ParentElement};
+
+        let mut anim = AnimStore::new();
+        let mut cx = Cx::new(&mut anim, 0, 400, 300, 0.0, 0.0, 1.0, None);
+        let mut reconciler = Reconciler::new();
+        let mut router = Router::new();
+        let mut engine = BuiltinLayout::new(MonospaceMeasure::default());
+        let invoker = ElementRef::new();
+        let inner_first = ElementRef::new();
+        let inner_last = ElementRef::new();
+        let peer = ElementRef::new();
+        let open = ShortcutId("test.open-inner");
+        let entry = inner_first.clone();
+        reconciler.render(
+            div()
+                .column()
+                .child(
+                    div()
+                        .bind(&invoker)
+                        .size(SizeClass::fixed(40.0, 40.0))
+                        .focusability(Focusability::Sequential)
+                        .shortcut(KeyChord::new(Key::Enter, Modifiers::NONE), open)
+                        .on(EventKind::Shortcut, move |ctx| {
+                            if ctx.shortcut == Some(open) {
+                                ctx.focus(&entry);
+                            }
+                        }),
+                )
+                .child(
+                    FocusScope::new()
+                        .key("inner")
+                        .explicit_entry(true)
+                        .child(
+                            div()
+                                .bind(&inner_first)
+                                .size(SizeClass::fixed(40.0, 40.0))
+                                .focusability(Focusability::Programmatic),
+                        )
+                        .child(
+                            div()
+                                .bind(&inner_last)
+                                .size(SizeClass::fixed(40.0, 40.0))
+                                .focusability(Focusability::Programmatic),
+                        ),
+                )
+                .child(
+                    div()
+                        .bind(&peer)
+                        .size(SizeClass::fixed(40.0, 40.0))
+                        .focusability(Focusability::Sequential),
+                ),
+            &mut cx,
+        );
+        let root = reconciler.root().expect("root");
+        engine.solve(
+            &mut reconciler,
+            root,
+            Constraints::loose(Size::new(400.0, 300.0)),
+        );
+        let invoker_id = reconciler.resolve(&invoker).unwrap();
+        let inner_first_id = reconciler.resolve(&inner_first).unwrap();
+        let peer_id = reconciler.resolve(&peer).unwrap();
+
+        assert!(router.focus(&reconciler, invoker_id));
+        assert!(router.handle(&reconciler, &Event::KeyPressed { key: Key::Enter }, 0.1));
+        router.settle_focus(&reconciler, reconciler.take_focus_requests());
+        assert_eq!(
+            router.focused(),
+            Some(inner_first_id),
+            "Enter moves into the dormant inner scope"
+        );
+        assert!(router.handle(&reconciler, &Event::KeyPressed { key: Key::Escape }, 0.2));
+        assert_eq!(
+            router.focused(),
+            Some(invoker_id),
+            "Escape leaves one level and restores the invoker"
+        );
+        assert!(router.handle(&reconciler, &Event::KeyPressed { key: Key::Tab }, 0.3));
+        assert_eq!(
+            router.focused(),
+            Some(peer_id),
+            "a dormant scope is not an implicit tab stop"
+        );
     }
 
     /// A drag source carrying text, a target taking text, and a log of the transitions.
@@ -4297,17 +4711,20 @@ mod tests {
         );
     }
 
-    /// Navigation is a fallback after the command route declines Tab.
+    /// Tab is focus navigation only: no node, window or application binding may run.
     #[test]
-    fn tab_negotiates_commands_before_default_focus_navigation() {
+    fn tab_only_moves_focus_and_ignores_bindings() {
         use crate::tree::attributes::ParentElement;
 
-        let (reconciler, _, right, log) = laid_out_scoped();
+        let (reconciler, left, right, log) = laid_out_scoped();
         let mut router = Router::new();
         router.focus(&reconciler, right);
         assert!(router.handle(&reconciler, &Event::KeyPressed { key: Key::Tab }, 0.0));
-        assert_eq!(router.focused(), Some(right));
-        assert_eq!(*log.borrow(), ["tab"]);
+        assert_eq!(router.focused(), Some(left), "Tab wraps to the other stop");
+        assert!(
+            log.borrow().is_empty(),
+            "the window Tab binding did not run"
+        );
         assert_eq!(router.command_result(), CommandResult::Handled);
 
         let (reconciler, left, right, _) = laid_out();
@@ -4323,7 +4740,6 @@ mod tests {
         router.handle(&reconciler, &Event::Modifiers(Modifiers::NONE), 0.3);
         assert!(router.handle(&reconciler, &Event::KeyPressed { key: Key::Tab }, 0.4));
         assert_eq!(router.focused(), Some(right));
-        assert_eq!(router.command_result(), CommandResult::Handled);
         router.handle(
             &reconciler,
             &Event::Modifiers(Modifiers {
@@ -4335,8 +4751,8 @@ mod tests {
         router.handle(&reconciler, &Event::KeyPressed { key: Key::Tab }, 0.6);
         assert_eq!(router.focused(), Some(left));
 
-        let decision = Rc::new(std::cell::Cell::new(CommandResult::Disabled));
-        let binding_decision = Rc::clone(&decision);
+        let fired = Rc::new(RefCell::new(0));
+        let binding_fired = Rc::clone(&fired);
         let mut anim = AnimStore::new();
         let mut cx = Cx::new(&mut anim, 0, 400, 300, 0.0, 0.0, 1.0, None);
         let mut reconciler = Reconciler::new();
@@ -4350,10 +4766,10 @@ mod tests {
                         .height(40.0)
                         .shortcut(
                             KeyChord::new(Key::Tab, Modifiers::NONE),
-                            ShortcutId("negotiate-tab"),
+                            ShortcutId("ignored-tab"),
                         )
-                        .on(EventKind::Shortcut, move |context| {
-                            context.set_command_result(binding_decision.get())
+                        .on(EventKind::Shortcut, move |_| {
+                            *binding_fired.borrow_mut() += 1
                         }),
                 )
                 .child(div().sense(Sense::FOCUSABLE).width(40.0).height(40.0)),
@@ -4371,11 +4787,8 @@ mod tests {
         let mut router = Router::new();
         router.focus(&reconciler, left);
         router.handle(&reconciler, &Event::KeyPressed { key: Key::Tab }, 0.7);
-        assert_eq!(router.focused(), Some(left));
-        assert_eq!(router.command_result(), CommandResult::Disabled);
-        decision.set(CommandResult::Continue);
-        router.handle(&reconciler, &Event::KeyPressed { key: Key::Tab }, 0.8);
         assert_eq!(router.focused(), Some(right));
+        assert_eq!(*fired.borrow(), 0, "the node Tab binding did not run");
         assert_eq!(router.take_shortcut(), None);
     }
 

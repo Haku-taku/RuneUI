@@ -699,10 +699,6 @@ impl<'a> Cx<'a> {
         self.scope = scope;
     }
 
-    pub(crate) fn set_identity_parent(&mut self, parent: Option<Id>) {
-        self.identity_parent = parent;
-    }
-
     pub(crate) fn restore_env(&mut self, env: Option<std::sync::Arc<crate::env::Env>>) {
         self.env = env;
     }
@@ -1139,6 +1135,14 @@ impl<'a> Cx<'a> {
         let output = build(self);
         self.component_inputs = previous;
         output
+    }
+
+    /// Install a component's inputs for its whole subtree; returns the outer set.
+    pub(crate) fn replace_component_inputs(
+        &mut self,
+        inputs: crate::view::ComponentInputs,
+    ) -> crate::view::ComponentInputs {
+        std::mem::replace(&mut self.component_inputs, inputs)
     }
 
     /// The cell for `part` in the component being built.

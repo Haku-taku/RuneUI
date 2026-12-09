@@ -1,14 +1,44 @@
 use std::rc::Weak;
 
 use crate::foundation::collections::FastMap;
+use crate::foundation::geom::Rect;
 use crate::foundation::id::NodeId;
 use crate::input::Focusability;
 use crate::input::sense::Sense;
-use crate::tree::reconcile::{FocusScopeId, FocusScopeInfo, Reconciler};
+use crate::tree::reconcile::{CollectionSnapshot, FocusScopeId, FocusScopeInfo, Reconciler};
 use crate::tree::reference::MountedTarget;
 use crate::view::{InitialFocus, RestoreFocus};
 
 use super::Router;
+
+#[derive(Clone, Copy)]
+pub(super) enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Clone, Copy)]
+enum CollectionStep {
+    Next,
+    Previous,
+    Spatial(Direction),
+}
+
+#[derive(Clone)]
+pub(super) struct CollectionFocus {
+    root: NodeId,
+    generation: crate::CollectionGeneration,
+    target: crate::Id,
+    step: CollectionStep,
+}
+
+enum CollectionAdvance {
+    Focus(NodeId),
+    Scroll(crate::Id),
+    None,
+}
 
 #[derive(Default)]
 pub(super) struct FocusScopes {
@@ -16,6 +46,7 @@ pub(super) struct FocusScopes {
     active: Vec<FocusScopeId>,
     last: FastMap<FocusScopeId, NodeId>,
     history: Vec<FocusHistory>,
+    entered: Vec<(FocusScopeId, Option<NodeId>)>,
 }
 
 struct FocusHistory {
@@ -36,17 +67,24 @@ enum ReturnFocus {
 
 impl FocusScopes {
     fn update(&mut self, scopes: &[FocusScopeInfo<'_>]) {
+        let entered: Vec<_> = self.entered.iter().map(|(mount, _)| *mount).collect();
         self.active.retain(|mount| {
             scopes.iter().any(|scope| {
-                scope.mount == *mount && scope.policy.contain_focus && scope.constraint_active
+                scope.mount == *mount
+                    && scope.policy.contain_focus
+                    && scope.constraint_active
+                    && (!scope.policy.explicit_entry || entered.contains(mount))
             })
         });
         self.last
             .retain(|mount, _| scopes.iter().any(|scope| scope.mount == *mount));
-        for scope in scopes
-            .iter()
-            .filter(|scope| scope.policy.contain_focus && scope.constraint_active)
-        {
+        self.entered
+            .retain(|(mount, _)| scopes.iter().any(|scope| scope.mount == *mount));
+        for scope in scopes.iter().filter(|scope| {
+            scope.policy.contain_focus
+                && scope.constraint_active
+                && (!scope.policy.explicit_entry || entered.contains(&scope.mount))
+        }) {
             if self.active.contains(&scope.mount) {
                 continue;
             }
@@ -58,6 +96,37 @@ impl FocusScopes {
             self.active.insert(position, scope.mount);
         }
         self.active.sort_by_key(|mount| mount.activation);
+    }
+
+    fn entered(&self, mount: FocusScopeId) -> bool {
+        self.entered.iter().any(|(entered, _)| *entered == mount)
+    }
+
+    /// Record the focus that crossed into each explicit-entry scope.
+    ///
+    /// Entries are a stack: leaving a scope drops it and everything nested
+    /// deeper, while moving between siblings keeps the enclosing scope.
+    fn remember_entry(
+        &mut self,
+        scopes: &[FocusScopeInfo<'_>],
+        previous: Option<NodeId>,
+        target: Option<NodeId>,
+    ) {
+        let inside: Vec<_> = target
+            .map(|target| {
+                scopes
+                    .iter()
+                    .filter(|scope| scope.policy.explicit_entry && scope.members.contains(&target))
+                    .map(|scope| scope.mount)
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.entered.retain(|(mount, _)| inside.contains(mount));
+        for mount in inside {
+            if !self.entered(mount) {
+                self.entered.push((mount, previous));
+            }
+        }
     }
 
     fn allows(&self, scopes: &[FocusScopeInfo<'_>], target: NodeId) -> bool {
@@ -79,6 +148,15 @@ impl FocusScopes {
                 None => return true,
             }
         }
+    }
+
+    /// A dormant explicit-entry scope is invisible to Tab and arrow traversal.
+    fn entry_allowed(&self, scopes: &[FocusScopeInfo<'_>], target: NodeId) -> bool {
+        scopes.iter().all(|scope| {
+            !scope.policy.explicit_entry
+                || !scope.members.contains(&target)
+                || self.entered(scope.mount)
+        })
     }
 
     fn remember(&mut self, scopes: &[FocusScopeInfo<'_>], target: Option<NodeId>) {
@@ -189,6 +267,7 @@ impl Router {
         self.reset_focus_runtime(reconciler);
         let scopes = reconciler.focus_scopes();
         self.focus_scopes.update(&scopes);
+        let pending = self.resolve_pending_collection_focus(reconciler);
         let returning = self.focus_scopes.return_target(reconciler, &scopes);
         let (retained, mut retired): (Vec<_>, Vec<_>) = self
             .focus_scopes
@@ -245,6 +324,9 @@ impl Router {
             if scope.policy.contain_focus && !scope.constraint_active {
                 continue;
             }
+            if scope.policy.explicit_entry && !self.focus_scopes.entered(scope.mount) {
+                continue;
+            }
             let target = scope
                 .initial_target
                 .filter(|target| eligible(reconciler, *target, false))
@@ -292,10 +374,16 @@ impl Router {
                 eligible(reconciler, *target, false) && self.focus_scopes.allows(&scopes, *target)
             })
             .last();
-        if let Some(target) = explicit.or(entering).or(returning) {
+        if explicit.is_some() {
+            self.pending_collection_focus = None;
+        }
+        if let Some(target) = explicit.or(pending).or(entering).or(returning) {
             if self.focused != Some(target) {
                 self.keyboard_press = None;
             }
+            self.focus_scopes
+                .remember_entry(&scopes, self.focused, Some(target));
+            self.focus_scopes.update(&scopes);
             self.focused = Some(target);
             self.focus_visible = true;
         }
@@ -326,6 +414,7 @@ impl Router {
             self.keyboard_press = None;
             self.focused = None;
             self.focus_visible = false;
+            self.pending_collection_focus = None;
             self.menu_focus_exit = None;
         }
     }
@@ -352,7 +441,9 @@ impl Router {
                 })
                 .or_else(|| {
                     let scope = scopes.iter().find(|scope| scope.mount == *mount)?;
-                    if !scope.automatic_entry {
+                    if !scope.automatic_entry
+                        || (scope.policy.explicit_entry && !self.focus_scopes.entered(scope.mount))
+                    {
                         return None;
                     }
                     scope
@@ -387,6 +478,7 @@ impl Router {
         target: Option<NodeId>,
         visible: bool,
     ) -> bool {
+        self.pending_collection_focus = None;
         let scopes = reconciler.focus_scopes();
         match target {
             Some(target)
@@ -398,6 +490,9 @@ impl Router {
             None if !self.focus_scopes.active.is_empty() => return false,
             _ => {}
         }
+        let previous = self.focused;
+        self.focus_scopes.remember_entry(&scopes, previous, target);
+        self.focus_scopes.update(&scopes);
         let changed = self.focused != target;
         if self.focused != target {
             self.keyboard_press = None;
@@ -412,6 +507,60 @@ impl Router {
         self.focus_scopes.remember(&scopes, target);
         self.sync_embedded_focus(reconciler);
         changed
+    }
+
+    /// Whether Escape would leave an explicit-entry scope around the focus.
+    pub(super) fn can_exit_explicit_scope(&self, reconciler: &Reconciler) -> bool {
+        let Some(focused) = self.focused else {
+            return false;
+        };
+        let scopes = reconciler.focus_scopes();
+        self.focus_scopes.entered.iter().any(|(mount, _)| {
+            scopes
+                .iter()
+                .any(|scope| scope.mount == *mount && scope.members.contains(&focused))
+        })
+    }
+
+    /// Leave the innermost entered explicit scope and restore its invoker.
+    pub(super) fn exit_explicit_scope(&mut self, reconciler: &Reconciler) -> bool {
+        let Some(focused) = self.focused else {
+            return false;
+        };
+        let scopes = reconciler.focus_scopes();
+        let Some(position) = self.focus_scopes.entered.iter().rposition(|(mount, _)| {
+            scopes
+                .iter()
+                .any(|scope| scope.mount == *mount && scope.members.contains(&focused))
+        }) else {
+            return false;
+        };
+        let (mount, invoker) = self.focus_scopes.entered.remove(position);
+        self.focus_scopes.entered.truncate(position);
+        self.focus_scopes.update(&scopes);
+        let scope = scopes.iter().find(|scope| scope.mount == mount);
+        let restore = invoker
+            .filter(|target| {
+                eligible(reconciler, *target, false) && self.focus_scopes.allows(&scopes, *target)
+            })
+            .or_else(|| {
+                let scope = scope?;
+                scope.members.iter().find_map(|member| {
+                    let mut current = reconciler.node(*member)?.parent;
+                    while let Some(id) = current {
+                        if !scope.members.contains(&id)
+                            && eligible(reconciler, id, false)
+                            && self.focus_scopes.allows(&scopes, id)
+                        {
+                            return Some(id);
+                        }
+                        current = reconciler.node(id)?.parent;
+                    }
+                    None
+                })
+            });
+        self.request_focus(reconciler, restore, true);
+        true
     }
 
     pub(super) fn focus_step(&mut self, reconciler: &Reconciler, forward: bool) -> bool {
@@ -435,6 +584,7 @@ impl Router {
             .filter(|(_, target)| {
                 eligible(reconciler, *target, true)
                     && self.focus_scopes.allows(&scopes, *target)
+                    && self.focus_scopes.entry_allowed(&scopes, *target)
                     && looping.is_none_or(|scope| scope.members.contains(target))
             })
             .collect();
@@ -451,6 +601,29 @@ impl Router {
                 .rev()
                 .find(|(position, _)| current.is_none_or(|current| *position < current))
         };
+        let next_target = next.map(|(_, target)| *target);
+        if let Some(focused) = self.focused
+            && let Some((snapshot, key)) = reconciler.collection_snapshot(focused)
+        {
+            let stays =
+                next_target.is_some_and(|target| reconciler.element_within(target, snapshot.root));
+            if !stays {
+                let step = if forward {
+                    CollectionStep::Next
+                } else {
+                    CollectionStep::Previous
+                };
+                match self.collection_advance(reconciler, &scopes, &snapshot, key, step) {
+                    CollectionAdvance::Focus(target) => {
+                        return self.request_focus(reconciler, Some(target), true);
+                    }
+                    CollectionAdvance::Scroll(target) => {
+                        return self.request_collection_key(reconciler, &snapshot, target, step);
+                    }
+                    CollectionAdvance::None => {}
+                }
+            }
+        }
         let wraps = looping.is_some() || self.focus_scopes.active.is_empty();
         let next = next.or_else(|| {
             wraps
@@ -458,6 +631,256 @@ impl Router {
                 .flatten()
         });
         next.is_some_and(|(_, next)| self.request_focus(reconciler, Some(*next), true))
+    }
+
+    /// Move focus to the nearest stop in a visual direction.
+    pub(super) fn focus_spatial(&mut self, reconciler: &Reconciler, direction: Direction) -> bool {
+        self.focus_visible = true;
+        let scopes = reconciler.focus_scopes();
+        let items: Vec<_> = document_order(reconciler)
+            .into_iter()
+            .filter(|target| {
+                eligible(reconciler, *target, false)
+                    && self.focus_scopes.allows(&scopes, *target)
+                    && self.focus_scopes.entry_allowed(&scopes, *target)
+            })
+            .filter_map(|target| {
+                let rect = reconciler.node(target)?.element.state.visual_rect();
+                (!rect.is_empty()).then_some((target, rect))
+            })
+            .collect();
+        let Some((current, from)) = self
+            .focused
+            .and_then(|focused| items.iter().find(|(target, _)| *target == focused).copied())
+        else {
+            let Some((first, _)) = items.first() else {
+                return false;
+            };
+            return self.request_focus(reconciler, Some(*first), true);
+        };
+        if let Some((snapshot, key)) = reconciler.collection_snapshot(current) {
+            let inside = items
+                .iter()
+                .filter(|(target, _)| {
+                    *target != current && reconciler.element_within(*target, snapshot.root)
+                })
+                .filter_map(|(target, rect)| {
+                    spatial_score(from, *rect, direction).map(|score| (score, *target))
+                })
+                .min_by(|left, right| {
+                    left.0
+                        .0
+                        .total_cmp(&right.0.0)
+                        .then(left.0.1.total_cmp(&right.0.1))
+                        .then(left.0.2.total_cmp(&right.0.2))
+                });
+            if let Some((_, target)) = inside {
+                return self.request_focus(reconciler, Some(target), true);
+            }
+            match self.collection_advance(
+                reconciler,
+                &scopes,
+                &snapshot,
+                key,
+                CollectionStep::Spatial(direction),
+            ) {
+                CollectionAdvance::Focus(target) => {
+                    return self.request_focus(reconciler, Some(target), true);
+                }
+                CollectionAdvance::Scroll(target) => {
+                    return self.request_collection_key(
+                        reconciler,
+                        &snapshot,
+                        target,
+                        CollectionStep::Spatial(direction),
+                    );
+                }
+                CollectionAdvance::None => {}
+            }
+        }
+        let best = items
+            .iter()
+            .filter(|(target, _)| *target != current)
+            .filter_map(|(target, rect)| {
+                spatial_score(from, *rect, direction).map(|score| (score, *target))
+            })
+            .min_by(|left, right| {
+                left.0
+                    .0
+                    .total_cmp(&right.0.0)
+                    .then(left.0.1.total_cmp(&right.0.1))
+                    .then(left.0.2.total_cmp(&right.0.2))
+            });
+        best.is_some_and(|(_, target)| self.request_focus(reconciler, Some(target), true))
+    }
+
+    fn collection_advance(
+        &self,
+        reconciler: &Reconciler,
+        scopes: &[FocusScopeInfo<'_>],
+        snapshot: &CollectionSnapshot,
+        from: crate::Id,
+        step: CollectionStep,
+    ) -> CollectionAdvance {
+        let Some(position) = snapshot.position(from) else {
+            return CollectionAdvance::None;
+        };
+        match step {
+            CollectionStep::Next | CollectionStep::Previous => {
+                let forward = matches!(step, CollectionStep::Next);
+                let mut index = position.index as isize + if forward { 1 } else { -1 };
+                while index >= 0 && (index as usize) < position.count {
+                    let Some(key) = snapshot.key(index as usize) else {
+                        break;
+                    };
+                    if let Some(slot) = reconciler.collection_slot(snapshot.root, key) {
+                        if let Some(target) =
+                            self.focusable_within(reconciler, scopes, slot, forward, true)
+                        {
+                            return CollectionAdvance::Focus(target);
+                        }
+                    } else if snapshot.rect(key).is_some() {
+                        return CollectionAdvance::Scroll(key);
+                    }
+                    index += if forward { 1 } else { -1 };
+                }
+                CollectionAdvance::None
+            }
+            CollectionStep::Spatial(direction) => {
+                let Some(from_rect) = snapshot.visual_rect(from) else {
+                    return CollectionAdvance::None;
+                };
+                let mut candidates = Vec::new();
+                for index in 0..position.count {
+                    let Some(key) = snapshot.key(index) else {
+                        continue;
+                    };
+                    if key == from {
+                        continue;
+                    }
+                    let Some(rect) = snapshot.visual_rect(key) else {
+                        continue;
+                    };
+                    if let Some(score) = spatial_score(from_rect, rect, direction) {
+                        candidates.push((score, index, key));
+                    }
+                }
+                candidates.sort_by(|left, right| {
+                    left.0
+                        .0
+                        .total_cmp(&right.0.0)
+                        .then(left.0.1.total_cmp(&right.0.1))
+                        .then(left.0.2.total_cmp(&right.0.2))
+                        .then(left.1.cmp(&right.1))
+                });
+                for (_, _, key) in candidates {
+                    if let Some(slot) = reconciler.collection_slot(snapshot.root, key) {
+                        if let Some(target) =
+                            self.focusable_within(reconciler, scopes, slot, true, false)
+                        {
+                            return CollectionAdvance::Focus(target);
+                        }
+                    } else {
+                        return CollectionAdvance::Scroll(key);
+                    }
+                }
+                CollectionAdvance::None
+            }
+        }
+    }
+
+    fn focusable_within(
+        &self,
+        reconciler: &Reconciler,
+        scopes: &[FocusScopeInfo<'_>],
+        root: NodeId,
+        forward: bool,
+        sequential: bool,
+    ) -> Option<NodeId> {
+        let mut candidates: Vec<_> = document_order(reconciler)
+            .into_iter()
+            .filter(|target| {
+                reconciler.element_within(*target, root)
+                    && eligible(reconciler, *target, sequential)
+                    && self.focus_scopes.allows(scopes, *target)
+            })
+            .collect();
+        if !forward {
+            candidates.reverse();
+        }
+        candidates.into_iter().next()
+    }
+
+    fn request_collection_key(
+        &mut self,
+        reconciler: &Reconciler,
+        snapshot: &CollectionSnapshot,
+        target: crate::Id,
+        step: CollectionStep,
+    ) -> bool {
+        if snapshot.rect(target).is_none() {
+            return false;
+        }
+        reconciler.scroll_node_to_key(
+            snapshot.root,
+            snapshot.generation.clone(),
+            target,
+            crate::input::scroll::ScrollAlignment::Nearest,
+            crate::input::scroll::ScrollBehavior::Instant,
+        );
+        self.pending_collection_focus = Some(CollectionFocus {
+            root: snapshot.root,
+            generation: snapshot.generation.clone(),
+            target,
+            step,
+        });
+        true
+    }
+
+    fn resolve_pending_collection_focus(&mut self, reconciler: &Reconciler) -> Option<NodeId> {
+        let pending = self.pending_collection_focus.take()?;
+        let snapshot = reconciler.collection_snapshot_root(pending.root)?;
+        if snapshot.generation != pending.generation {
+            return None;
+        }
+        let scopes = reconciler.focus_scopes();
+        if let Some(slot) = reconciler.collection_slot(pending.root, pending.target) {
+            let forward = !matches!(pending.step, CollectionStep::Previous);
+            let sequential = !matches!(pending.step, CollectionStep::Spatial(_));
+            if let Some(target) =
+                self.focusable_within(reconciler, &scopes, slot, forward, sequential)
+            {
+                return Some(target);
+            }
+        } else if snapshot.rect(pending.target).is_some() {
+            reconciler.scroll_node_to_key(
+                pending.root,
+                pending.generation.clone(),
+                pending.target,
+                crate::input::scroll::ScrollAlignment::Nearest,
+                crate::input::scroll::ScrollBehavior::Instant,
+            );
+            self.pending_collection_focus = Some(pending);
+            return None;
+        } else {
+            return None;
+        }
+        match self.collection_advance(reconciler, &scopes, &snapshot, pending.target, pending.step)
+        {
+            CollectionAdvance::Focus(target) => Some(target),
+            CollectionAdvance::Scroll(target) => {
+                reconciler.scroll_node_to_key(
+                    pending.root,
+                    pending.generation.clone(),
+                    target,
+                    crate::input::scroll::ScrollAlignment::Nearest,
+                    crate::input::scroll::ScrollBehavior::Instant,
+                );
+                self.pending_collection_focus = Some(CollectionFocus { target, ..pending });
+                None
+            }
+            CollectionAdvance::None => None,
+        }
     }
 
     pub(super) fn menu_navigate(
@@ -509,6 +932,46 @@ impl Router {
             self.request_focus(reconciler, Some(*target), true);
         }
     }
+}
+
+/// How well `to` sits in `direction` from `from`, as (band miss, gap, misalignment).
+///
+/// Lexicographic order keeps a candidate in the current visual band when one exists,
+/// then prefers the smallest gap, then the closest alignment.
+fn spatial_score(from: Rect, to: Rect, direction: Direction) -> Option<(f32, f32, f32)> {
+    let (a, b) = (from.center(), to.center());
+    let (gap, misalign, band) = match direction {
+        Direction::Right => (
+            to.min_x() - from.max_x(),
+            (b.y - a.y).abs(),
+            to.min_y() < from.max_y() && to.max_y() > from.min_y(),
+        ),
+        Direction::Left => (
+            from.min_x() - to.max_x(),
+            (b.y - a.y).abs(),
+            to.min_y() < from.max_y() && to.max_y() > from.min_y(),
+        ),
+        Direction::Down => (
+            to.min_y() - from.max_y(),
+            (b.x - a.x).abs(),
+            to.min_x() < from.max_x() && to.max_x() > from.min_x(),
+        ),
+        Direction::Up => (
+            from.min_y() - to.max_y(),
+            (b.x - a.x).abs(),
+            to.min_x() < from.max_x() && to.max_x() > from.min_x(),
+        ),
+    };
+    let beyond = match direction {
+        Direction::Right => b.x > a.x,
+        Direction::Left => b.x < a.x,
+        Direction::Down => b.y > a.y,
+        Direction::Up => b.y < a.y,
+    };
+    if gap < 0.0 && !beyond {
+        return None;
+    }
+    Some((if band { 0.0 } else { 1.0 }, gap.max(0.0), misalign))
 }
 
 pub(super) fn focusable_ancestor(reconciler: &Reconciler, start: NodeId) -> Option<NodeId> {

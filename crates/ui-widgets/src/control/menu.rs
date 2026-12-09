@@ -495,6 +495,7 @@ impl Menu {
         }));
         let items = state.items(depth);
         let active = state.active(depth);
+        let keyboard_active = cx.focus_visible() && depth + 1 == state.depth();
         let last_active = cx.use_signal(Id::of(("ui-menu-visible", depth)), || None::<Id>);
         let fixed = self.fixed_geometry(state, depth);
         if active != last_active.get() {
@@ -528,7 +529,15 @@ impl Menu {
             let node = cx.scope().with(("ui-menu-item", depth, item.id));
             let active = state.active(depth) == Some(item.id);
             let row = self
-                .row(item, state, signal, depth, Some(&reference), check_column)
+                .row(
+                    item,
+                    state,
+                    signal,
+                    depth,
+                    Some(&reference),
+                    check_column,
+                    keyboard_active,
+                )
                 .node_id(node);
             if active {
                 popup = popup.active_descendant(&reference);
@@ -593,6 +602,7 @@ impl Menu {
             height,
             gap,
             padding,
+            keyboard_active: cx.focus_visible() && depth + 1 == state.depth(),
         };
         let extent = items.len() as f32 * (height + gap) - if items.is_empty() { 0.0 } else { gap }
             + padding * 2.0;
@@ -619,6 +629,7 @@ impl Menu {
         depth: usize,
         reference: Option<&ui_core::ElementRef>,
         check_column: bool,
+        keyboard_active: bool,
     ) -> MenuEntry {
         use ui_core::{EventKind, ShortcutId};
         let compact = item.compact && matches!(item.kind, MenuRow::Item);
@@ -628,7 +639,12 @@ impl Menu {
             .check_column(check_column)
             .focusability(Focusability::None)
             .class("ui-menu-command")
-            .selected(active);
+            .class(if active { "active" } else { "inactive" })
+            .class(if active && keyboard_active {
+                "keyboard-active"
+            } else {
+                "keyboard-inactive"
+            });
         if let Some(reference) = reference {
             row = row.bind(reference);
         }
@@ -717,6 +733,7 @@ struct FixedMenuRows {
     height: f32,
     gap: f32,
     padding: f32,
+    keyboard_active: bool,
 }
 
 impl FixedMenuRows {
@@ -730,6 +747,7 @@ impl FixedMenuRows {
             && self.height == other.height
             && self.gap == other.gap
             && self.padding == other.padding
+            && self.keyboard_active == other.keyboard_active
     }
 
     fn surface(&self) -> Result<super::VirtualList, ui_core::ViewportBuildError> {
@@ -757,6 +775,7 @@ impl FixedMenuRows {
                         rows.depth,
                         reference,
                         check_column,
+                        rows.keyboard_active,
                     )
                     .node_id(node)
                     .class("ui-menu-fixed-entry")
@@ -1210,6 +1229,39 @@ mod tests {
         assert!(
             requests.borrow().is_empty(),
             "disabled applies to arrow shortcuts and activation alike"
+        );
+    }
+
+    #[test]
+    fn menu_active_row_reports_active_without_claiming_selection() {
+        let mut frame = TemplateFrame::with_text(
+            Rc::new(RefCell::new(TextPass::new())),
+            Rc::new(RefCell::new(ui_core::reactive::signal::SignalStore::new())),
+        );
+        frame.build((300, 200), 1.0, 0.0, 0.0, None, |_| {
+            Menu::new(
+                ui_core::Point::new(10.0, 10.0),
+                [
+                    MenuItem::new(Id::str("first"), "First"),
+                    MenuItem::new(Id::str("second"), "Second"),
+                ],
+            )
+            .into()
+        });
+        let active = frame
+            .inspect()
+            .elements()
+            .find(|element| {
+                element.style().is_some_and(|style| {
+                    style.role == Some(Role::MENU_ITEM)
+                        && style.classes.contains(&ui_core::view::Class::str("active"))
+                })
+            })
+            .expect("the menu opens with one active row");
+        let style = active.style().expect("the row declares style facts");
+        assert!(
+            !style.states.contains(ui_core::view::ControlState::SELECTED),
+            "active navigation is not selection"
         );
     }
 }

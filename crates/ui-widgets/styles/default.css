@@ -208,7 +208,7 @@
         border-radius: 4px;
         cursor: pointer;
 
-        &:hover, &:focus-visible, &:selected {
+        &:hover, &:focus-visible, &.active {
             background-color: var(--ui-surface-muted, #fafaf9);
         }
 
@@ -216,7 +216,8 @@
             background-color: var(--ui-selection, #315cd81f);
         }
 
-        &:focus-visible {
+        &:focus-visible,
+        &.keyboard-active {
             outline: 2px solid var(--ui-focus, #315cd8);
             outline-offset: -2px;
         }
@@ -623,7 +624,8 @@
 
         &:hover { background-color: var(--ui-surface-muted, #fafaf9); }
         &:selected { background-color: var(--ui-accent-soft, #e8edff); }
-        &.active-option { outline: 1px solid var(--ui-focus, #315cd8); outline-offset: -1px; }
+        &.active-option { background-color: var(--ui-surface-muted, #fafaf9); }
+        &.keyboard-active { outline: 2px solid var(--ui-focus, #315cd8); outline-offset: -2px; }
         &:disabled { opacity: 0.45; cursor: default; }
     }
 

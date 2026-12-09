@@ -38,8 +38,11 @@ use crate::tree::attributes::{
 use crate::tree::output::{OutputItem, Receiver};
 use crate::tree::state::ComputedState;
 use crate::tree::template::{ElementId, ElementTree};
+use crate::view::Children;
+#[cfg(test)]
+use crate::view::PreparedChild;
+#[cfg(test)]
 use crate::view::build::BuildSession;
-use crate::view::{Children, PreparedChild};
 
 /// One element: what its template declares, plus the state the passes compute.
 ///
@@ -508,6 +511,7 @@ pub struct Interaction {
     pub(crate) cursor: Option<CursorShape>,
     pub(crate) sense: Sense,
     pub(crate) focusability: crate::input::Focusability,
+    pub(crate) pointer_focus: crate::input::PointerFocus,
     pub(crate) drag: Option<Rc<DragData>>,
     pub(crate) drag_out: bool,
     pub(crate) drop_types: Option<Rc<Vec<String>>>,
@@ -529,6 +533,7 @@ impl PartialEq for Interaction {
             && self.cursor == other.cursor
             && self.sense == other.sense
             && self.focusability == other.focusability
+            && self.pointer_focus == other.pointer_focus
             && crate::input::dnd::drag_data_eq(&self.drag, &other.drag)
             && self.drag_out == other.drag_out
             && self.drop_types == other.drop_types
@@ -1176,6 +1181,11 @@ impl ElementDeclaration {
         self.identity.key
     }
 
+    /// Take this element's children for the build stack; their regions exist later.
+    pub(crate) fn take_child_list(&mut self) -> Children {
+        std::mem::take(&mut self.children)
+    }
+
     pub(crate) fn with_children(mut self, children: Children) -> Self {
         if !children.is_empty() {
             self.children.push(children);
@@ -1183,6 +1193,7 @@ impl ElementDeclaration {
         self
     }
 
+    #[cfg(test)]
     fn build_children(
         this: &mut Self,
         cx: &mut Cx<'_>,
@@ -1202,28 +1213,44 @@ impl ElementDeclaration {
             .collect()
     }
 
+    /// Declare the element and build its own children; the traversal uses
+    /// [`ElementDeclaration::declare_with`] so deep trees never recurse.
+    #[cfg(test)]
     pub(crate) fn declare(self, cx: &mut Cx<'_>, tree: &mut ElementTree) -> ElementId {
         let mut this = Box::new(self);
         let children = ElementDeclaration::build_children(&mut this, cx, tree);
+        let projections = this.projections.clone();
+        ElementDeclaration::declare_with(*this, children, projections, cx, tree)
+    }
+
+    /// Declare the element over child regions the build stack already finished.
+    pub(crate) fn declare_with(
+        mut self,
+        children: Vec<OutputItem<ElementId, crate::tree::output::FrameRegionId>>,
+        projections: Vec<crate::view::PreparedProjection>,
+        cx: &mut Cx<'_>,
+        tree: &mut ElementTree,
+    ) -> ElementId {
+        self.projections = projections;
         let spans = tree.regions.spans_in(&children);
-        let paragraph = match &this.payload {
+        let paragraph = match &self.payload {
             ElementPayload::Paragraph(text) => Some(text.clone()),
             _ => None,
         };
-        match &this.payload {
+        match &self.payload {
             ElementPayload::Container(_) | ElementPayload::Custom(_) => {
                 tree.invalid_output |= !spans.is_empty();
             }
             ElementPayload::Editable(_) => tree.invalid_output |= !children.is_empty(),
             ElementPayload::Paragraph(_) => {}
         }
-        let attributes = ElementDeclaration::materialize(this.payload, &spans);
+        let attributes = ElementDeclaration::materialize(self.payload, &spans);
         let mut element = attributes.into_data();
         let preserved = (
-            this.virtual_layout,
-            this.template,
-            this.identity.key,
-            std::mem::take(&mut this.root),
+            self.virtual_layout,
+            self.template,
+            self.identity.key,
+            std::mem::take(&mut self.root),
         );
         element.virtual_layout = preserved.0;
         let root = tree.declare_root(element);
@@ -1240,7 +1267,7 @@ impl ElementDeclaration {
             Receiver {
                 items: children,
                 paragraph,
-                projections: this.projections.clone(),
+                projections: self.projections,
             },
         );
         root

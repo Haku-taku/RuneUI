@@ -4,8 +4,8 @@ use ui_core::input::handlers::EventKind;
 use ui_core::input::shortcut::{KeyChord, ShortcutId};
 use ui_core::view::Role;
 use ui_core::{
-    Component, ComponentInputs, Cx, Identity, Interactive, Key, Modifiers, NodeElement,
-    ParentElement, RootAttributes, Sense, Signal, View,
+    Component, ComponentInputs, Cx, Focusability, Identity, Interactive, Key, Modifiers,
+    NodeElement, ParentElement, RootAttributes, Sense, Signal, View,
 };
 use ui_css::InlineStyle;
 use ui_platform::CssViewExt;
@@ -91,17 +91,22 @@ impl Component for Slider {
             .class("ui-slider")
             .role(Role::SLIDER)
             .sense(Sense::CLICK | Sense::DRAG | Sense::FOCUSABLE)
+            .focusability(Focusability::Sequential)
             .disabled(self.disabled)
             .css(style);
-        for (key, name) in [
-            (Key::Left, "decrease"),
-            (Key::Down, "decrease"),
-            (Key::Right, "increase"),
-            (Key::Up, "increase"),
-            (Key::Home, "minimum"),
-            (Key::End, "maximum"),
+        for key in [
+            Key::Left,
+            Key::Down,
+            Key::Right,
+            Key::Up,
+            Key::Home,
+            Key::End,
+            Key::PageDown,
+            Key::PageUp,
         ] {
-            root = root.shortcut(KeyChord::new(key, Modifiers::NONE), ShortcutId(name));
+            if let Some(command) = command_for_key(key) {
+                root = root.shortcut(KeyChord::new(key, Modifiers::NONE), ShortcutId(command));
+            }
         }
         root = root
             .child(ui_core::div().class("rail"))
@@ -136,15 +141,44 @@ impl Component for Slider {
         });
         let keyed = state;
         root = root.on(EventKind::Shortcut, move |event| {
-            match event.shortcut.map(|id| id.0) {
-                Some("decrease") => keyed.set(keyed.value.peek() - keyed.step),
-                Some("increase") => keyed.set(keyed.value.peek() + keyed.step),
-                Some("minimum") => keyed.set(keyed.min),
-                Some("maximum") => keyed.set(keyed.max),
-                _ => {}
+            let Some(command) = event.shortcut.map(|id| id.0) else {
+                return;
+            };
+            if let Some(next) = keyed_value(
+                keyed.value.peek(),
+                keyed.min,
+                keyed.max,
+                keyed.step,
+                command,
+            ) {
+                keyed.set(next);
             }
         });
         root
+    }
+}
+
+fn command_for_key(key: Key) -> Option<&'static str> {
+    match key {
+        Key::Left | Key::Down => Some("decrease"),
+        Key::Right | Key::Up => Some("increase"),
+        Key::Home => Some("minimum"),
+        Key::End => Some("maximum"),
+        Key::PageDown => Some("page-decrease"),
+        Key::PageUp => Some("page-increase"),
+        _ => None,
+    }
+}
+
+fn keyed_value(value: f32, min: f32, max: f32, step: f32, command: &str) -> Option<f32> {
+    match command {
+        "decrease" => Some(value - step),
+        "increase" => Some(value + step),
+        "page-decrease" => Some(value - step * 10.0),
+        "page-increase" => Some(value + step * 10.0),
+        "minimum" => Some(min),
+        "maximum" => Some(max),
+        _ => None,
     }
 }
 
@@ -196,7 +230,8 @@ pub fn snap(value: f32, min: f32, max: f32, step: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::snap;
+    use super::{command_for_key, keyed_value, snap};
+    use ui_core::Key;
 
     #[test]
     fn a_pointer_value_snaps_to_the_declared_step_and_range() {
@@ -206,5 +241,20 @@ mod tests {
         assert_eq!(snap(-5.0, 0.0, 100.0, 1.0), 0.0);
         assert_eq!(snap(120.0, 0.0, 100.0, 1.0), 100.0);
         assert_eq!(snap(f32::NAN, 10.0, 20.0, 1.0), 10.0);
+    }
+
+    #[test]
+    fn page_keys_move_by_ten_steps_and_clamp_to_the_range() {
+        let page_up = command_for_key(Key::PageUp).expect("PageUp has a slider command");
+        let page_down = command_for_key(Key::PageDown).expect("PageDown has a slider command");
+        assert_eq!(page_up, "page-increase");
+        assert_eq!(page_down, "page-decrease");
+        let up = keyed_value(50.0, 0.0, 100.0, 1.0, page_up).expect("page command changes value");
+        assert_eq!(snap(up, 0.0, 100.0, 1.0), 60.0);
+        let down =
+            keyed_value(50.0, 0.0, 100.0, 1.0, page_down).expect("page command changes value");
+        assert_eq!(snap(down, 0.0, 100.0, 1.0), 40.0);
+        let top = keyed_value(95.0, 0.0, 100.0, 1.0, page_up).expect("page command changes value");
+        assert_eq!(snap(top, 0.0, 100.0, 1.0), 100.0);
     }
 }

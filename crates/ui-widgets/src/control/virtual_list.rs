@@ -100,6 +100,9 @@ impl CollectionGeometry {
 }
 
 impl VirtualGeometry for CollectionGeometry {
+    fn key(&self, index: usize) -> Option<Id> {
+        self.items.key(index)
+    }
     fn position(&self, identity: Id) -> Option<ui_core::CollectionPosition> {
         Some(ui_core::CollectionPosition {
             index: self.items.index(identity)?,

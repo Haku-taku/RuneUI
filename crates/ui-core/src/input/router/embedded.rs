@@ -333,7 +333,11 @@ impl Router {
             }
             Event::KeyPressed { key } | Event::KeyRepeated { key } => {
                 let owner = self.embedded_focus.clone()?;
-                if self.route_shortcut(tree, event, *key) {
+                if *key == Key::Tab {
+                    if tree.input_menu().is_some() {
+                        return None;
+                    }
+                } else if self.route_shortcut(tree, event, *key) {
                     if !self.embedded_shortcuts.contains(key) {
                         self.embedded_shortcuts.push(*key);
                     }

@@ -202,20 +202,9 @@ impl Component for Combobox {
             (Key::Down, "ui.combobox.next"),
             (Key::Up, "ui.combobox.previous"),
             (Key::Enter, "ui.combobox.accept"),
-            (Key::Tab, "ui.combobox.tab"),
         ] {
             input = input.shortcut(KeyChord::new(key, Modifiers::NONE), ShortcutId(command));
         }
-        input = input.shortcut(
-            KeyChord::new(
-                Key::Tab,
-                Modifiers {
-                    shift: true,
-                    ..Modifiers::NONE
-                },
-            ),
-            ShortcutId("ui.combobox.tab"),
-        );
         for key in [Key::Left, Key::Right, Key::Home, Key::End] {
             for shift in [false, true] {
                 input = input.shortcut(
@@ -245,18 +234,12 @@ impl Component for Combobox {
                 "ui.combobox.next"
                     | "ui.combobox.previous"
                     | "ui.combobox.accept"
-                    | "ui.combobox.tab"
                     | "ui.combobox.edit"
             ) {
                 return;
             }
             if command == "ui.combobox.edit" {
                 keyboard.update(|state| state.navigation.active = None);
-                event.set_command_result(ui_core::CommandResult::Continue);
-                return;
-            }
-            if command == "ui.combobox.tab" {
-                keyboard.update(|state| state.open = false);
                 event.set_command_result(ui_core::CommandResult::Continue);
                 return;
             }
@@ -346,6 +329,7 @@ impl Component for Combobox {
                 reference,
                 scope: cx.scope(),
                 read_only,
+                focus_visible: cx.focus_visible(),
             };
             let mut attributes = RootAttributes::default()
                 .bind(&list)
@@ -428,6 +412,7 @@ struct ComboRows {
     reference: ElementRef,
     scope: Id,
     read_only: bool,
+    focus_visible: bool,
 }
 
 impl ComboRows {
@@ -467,21 +452,27 @@ impl ComboRows {
         let query = self.query.clone();
         let read_only = self.read_only;
         let active = state.navigation.active == Some(key);
+        let selected = self.value.get() == Some(key);
         let mut row = ui_core::div()
             .key(key)
             .node_id(self.scope.with(("ui-combobox/option", key)))
             .class("ui-list-box-option")
             .role(Role::OPTION)
             .accessible_name(option.label.clone())
-            .selected(active)
+            .selected(selected)
             .semantics(ui_core::input::event::Semantics {
-                selected: Some(active),
+                selected: Some(selected),
                 ..Default::default()
             })
             .class(if active {
                 "active-option"
             } else {
                 "inactive-option"
+            })
+            .class(if active && self.focus_visible {
+                "keyboard-active"
+            } else {
+                "keyboard-inactive"
             })
             .unavailable(option.disabled);
         if active {

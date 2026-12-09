@@ -35,6 +35,8 @@ pub enum RestoreFocus {
 pub(crate) struct FocusScopePolicy {
     pub loop_focus: bool,
     pub contain_focus: bool,
+    /// Stay dormant until a focus request lands inside, then Escape returns.
+    pub explicit_entry: bool,
     pub initial_focus: InitialFocus,
     pub restore_focus: RestoreFocus,
 }
@@ -51,6 +53,15 @@ impl FocusScope {
 
     pub fn contain_focus(mut self, enabled: bool) -> Self {
         self.policy.contain_focus = enabled;
+        self
+    }
+
+    /// Enter on a focus request and leave on Escape, restoring the invoker.
+    ///
+    /// A dormant scope does not take the initial focus when it mounts, so an
+    /// always-present inner composite can wait for its owner's activation.
+    pub fn explicit_entry(mut self, enabled: bool) -> Self {
+        self.policy.explicit_entry = enabled;
         self
     }
 

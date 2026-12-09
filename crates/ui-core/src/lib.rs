@@ -104,6 +104,7 @@ pub use foundation::cursor::{CursorIcon, CursorImage, CursorShape};
 pub use foundation::geom::{Color, CornerShape, Corners, Insets, Point, Rect, Size};
 pub use foundation::id::{Id, NodeId};
 pub use input::Focusability;
+pub use input::PointerFocus;
 pub use input::change::Change;
 pub use input::dnd::{
     DndEvent, DragData, DragItem, DropEffect, DropEffects, DropOutcome, DropReport, Performer,

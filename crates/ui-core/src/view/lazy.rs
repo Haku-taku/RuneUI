@@ -4,7 +4,7 @@ use std::any::Any;
 use std::rc::Rc;
 
 use crate::foundation::collections::{FastMap, FastSet};
-use crate::layout::{Clip, Len, LenInsets, Overflow};
+use crate::layout::{Len, LenInsets};
 use crate::tree::attributes::{
     Identity, InteractionAttributes, Interactive, Keyed, NodeAttributes, NodeElement,
     ParentElement, RootAttributes, StyleAttributes, Styled,
@@ -205,10 +205,6 @@ impl ViewportContent {
                     .key(slot.identity)
                     .absolute()
                     .width(slot.rectangle.size.w)
-                    .clip(Clip {
-                        x: Overflow::Hidden,
-                        y: Overflow::Hidden,
-                    })
                     .child(slot.content.clone());
                 if !independent {
                     declaration = declaration.inset(LenInsets {
@@ -275,6 +271,12 @@ trait Recipe: Any {
         None
     }
     fn key_rectangle(&self, _identity: Id, _viewport: Size) -> Option<Rect> {
+        None
+    }
+    fn key(&self, _index: usize) -> Option<Id> {
+        None
+    }
+    fn position(&self, _identity: Id) -> Option<CollectionPosition> {
         None
     }
     fn natural_height(&self) -> bool {
@@ -400,6 +402,12 @@ impl LazyDeclaration {
     }
     pub(crate) fn key_rectangle(&self, identity: Id, viewport: Size) -> Option<Rect> {
         self.0.key_rectangle(identity, viewport)
+    }
+    pub(crate) fn key(&self, index: usize) -> Option<Id> {
+        self.0.key(index)
+    }
+    pub(crate) fn position(&self, identity: Id) -> Option<CollectionPosition> {
+        self.0.position(identity)
     }
     pub(crate) fn same(&self, other: &Self) -> bool {
         self.0.same(&*other.0)
@@ -645,6 +653,10 @@ pub trait VirtualGeometry: 'static {
     fn extent(&self, viewport: Size) -> Result<Size, ViewportBuildError>;
     fn window(&self, viewport: Rect, overscan: f32) -> Result<Vec<Id>, ViewportBuildError>;
     fn rectangle(&self, identity: Id, viewport: Size) -> Option<Rect>;
+    /// The key at a logical index, independent of realization.
+    fn key(&self, _index: usize) -> Option<Id> {
+        None
+    }
     /// Logical order for list semantics; index is zero-based and less than count.
     fn position(&self, _identity: Id) -> Option<CollectionPosition> {
         None
@@ -857,6 +869,12 @@ where
     fn key_rectangle(&self, identity: Id, viewport: Size) -> Option<Rect> {
         self.geometry.rectangle(identity, viewport)
     }
+    fn key(&self, index: usize) -> Option<Id> {
+        self.geometry.key(index)
+    }
+    fn position(&self, identity: Id) -> Option<CollectionPosition> {
+        self.geometry.position(identity)
+    }
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -1007,6 +1025,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::Overflow;
     use crate::layout::engine::LayoutStore;
     use crate::{AnimStore, Constraints, Cx, EventKind, LayoutEngine, Reconciler};
 
@@ -1447,5 +1466,183 @@ mod tests {
             vec![Err(ViewportBuildError::InvalidSlotGeometry); rectangles.len()],
             "negative origins, extent overflow and collapsed f32 ends must all be rejected"
         );
+    }
+
+    #[test]
+    fn a_measured_slot_keeps_the_viewport_width_and_its_full_height() {
+        use crate::layout::virtual_axis::IndexedAxis;
+        #[derive(Clone)]
+        struct Rows(IndexedAxis);
+        impl VirtualGeometry for Rows {
+            fn extent(&self, viewport: Size) -> Result<Size, ViewportBuildError> {
+                Ok(Size::new(viewport.w, self.0.extent()))
+            }
+            fn window(
+                &self,
+                rectangle: Rect,
+                overscan: f32,
+            ) -> Result<Vec<Id>, ViewportBuildError> {
+                Ok(self
+                    .0
+                    .window(rectangle.origin.y, rectangle.size.h, overscan)
+                    .map_err(|_| ViewportBuildError::InvalidExtent)?
+                    .realized
+                    .map(Id::of)
+                    .collect())
+            }
+            fn rectangle(&self, key: Id, viewport: Size) -> Option<Rect> {
+                let index = (0..10usize).find(|index| Id::of(index) == key)?;
+                let (top, height) = self.0.interval(index)?;
+                Some(Rect::new(0.0, top, viewport.w, height))
+            }
+            fn natural_height(&self) -> bool {
+                true
+            }
+            fn measured(
+                &self,
+                sizes: &[(Id, Size)],
+                _: Size,
+            ) -> Result<Option<Rc<dyn VirtualGeometry>>, ViewportBuildError> {
+                let mut axis = self.0.clone();
+                let mut changed = false;
+                for (key, size) in sizes {
+                    let Some(index) = (0..10usize).find(|index| Id::of(index) == *key) else {
+                        continue;
+                    };
+                    if !axis.is_measured(index)
+                        || axis
+                            .interval(index)
+                            .is_some_and(|(_, height)| (height - size.h).abs() > 0.01)
+                    {
+                        axis = axis
+                            .measured(index, size.h)
+                            .map_err(|_| ViewportBuildError::InvalidExtent)?;
+                        changed = true;
+                    }
+                }
+                Ok(changed.then(|| Rc::new(Self(axis)) as Rc<dyn VirtualGeometry>))
+            }
+        }
+        let viewport = VirtualViewport::new(
+            Rc::new(Rows(
+                IndexedAxis::estimated(10, 20.0, 0.0, 0.0, 0.0).unwrap(),
+            )),
+            Rc::new(|key, _: VirtualConstraints| {
+                crate::div()
+                    .node_id(key)
+                    .padding(7.0)
+                    .width(100.0)
+                    .child(View::text(
+                        "a row whose text wraps keeps every line it was given and the list \
+                         remembers the height layout measured",
+                    ))
+                    .into()
+            }),
+        )
+        .width(120.0)
+        .height(100.0)
+        .padding(6.0);
+        let mut reconciler = Reconciler::new();
+        let mut animation = AnimStore::new();
+        let mut cx = Cx::new(&mut animation, 0, 120, 100, 0.0, 0.0, 1.0, None);
+        reconciler.render(viewport.clone(), &mut cx);
+        let root = reconciler.root().unwrap();
+        let mut engine = crate::layout::taffy::TaffyLayout::new(
+            crate::layout::engine::MonospaceMeasure::default(),
+        );
+        let bounds = Rect::new(0.0, 0.0, 120.0, 100.0);
+        for _ in 0..4 {
+            engine.solve(&mut reconciler, root, Constraints::loose(bounds.size));
+            let _ = reconciler.realize_viewports(&mut cx, 1.0, &[]);
+            let _ = reconciler.measure_virtual_viewports(1.0, &[]);
+        }
+        let host = LayoutStore::layout_children(&reconciler, root)
+            .into_iter()
+            .find(|node| LayoutStore::virtual_extent(&reconciler, *node).is_some())
+            .unwrap();
+        let host_geometry = LayoutStore::geometry(&reconciler, host).unwrap();
+        let root_geometry = LayoutStore::geometry(&reconciler, root).unwrap();
+        let viewport_width = root_geometry.rect.size.w
+            - root_geometry.used_inset.left
+            - root_geometry.used_inset.right;
+        assert_eq!(host_geometry.rect.size.w, viewport_width);
+        assert_eq!(
+            LayoutStore::virtual_extent(&reconciler, host),
+            Some(Size::new(viewport_width, 1079.9999))
+        );
+        for slot in LayoutStore::layout_children(&reconciler, host) {
+            let geometry = LayoutStore::geometry(&reconciler, slot).unwrap();
+            assert_eq!(geometry.clip.x, Overflow::Visible);
+            assert_eq!(geometry.clip.y, Overflow::Visible);
+            let child = LayoutStore::layout_children(&reconciler, slot)
+                .into_iter()
+                .find_map(|child| LayoutStore::geometry(&reconciler, child))
+                .expect("the slot content is laid out");
+            assert!(
+                child.rect.size.h <= geometry.rect.size.h + f32::EPSILON,
+                "a measured slot must be tall enough for its content"
+            );
+        }
+    }
+
+    #[test]
+    fn a_virtual_slot_does_not_clip_its_focus_ring() {
+        struct Rows;
+        impl VirtualGeometry for Rows {
+            fn extent(&self, viewport: Size) -> Result<Size, ViewportBuildError> {
+                Ok(Size::new(viewport.w, 40.0))
+            }
+            fn window(&self, rectangle: Rect, _: f32) -> Result<Vec<Id>, ViewportBuildError> {
+                let axis = crate::layout::virtual_axis::FixedAxis::new(2, 20.0, 0.0, 0.0, 0.0)
+                    .map_err(|_| ViewportBuildError::InvalidExtent)?;
+                Ok(axis
+                    .window(rectangle.origin.y, rectangle.size.h, 0.0)
+                    .map_err(|_| ViewportBuildError::InvalidExtent)?
+                    .realized
+                    .map(Id::of)
+                    .collect())
+            }
+            fn rectangle(&self, key: Id, viewport: Size) -> Option<Rect> {
+                let index = (0..2usize).find(|index| Id::of(*index) == key)?;
+                Some(Rect::new(0.0, index as f32 * 20.0, viewport.w, 20.0))
+            }
+        }
+        let viewport = VirtualViewport::new(
+            Rc::new(Rows),
+            Rc::new(|key, _: VirtualConstraints| {
+                crate::div().node_id(key).width(100.0).height(20.0).into()
+            }),
+        )
+        .width(100.0)
+        .height(40.0);
+        let mut reconciler = Reconciler::new();
+        let mut animation = AnimStore::new();
+        let mut cx = Cx::new(&mut animation, 0, 100, 40, 0.0, 0.0, 1.0, None);
+        reconciler.render(viewport, &mut cx);
+        let root = reconciler.root().unwrap();
+        let mut engine = crate::layout::taffy::TaffyLayout::new(
+            crate::layout::engine::MonospaceMeasure::default(),
+        );
+        let bounds = Rect::new(0.0, 0.0, 100.0, 40.0);
+        engine.solve(&mut reconciler, root, Constraints::loose(bounds.size));
+        let _ = reconciler.realize_viewports(&mut cx, 1.0, &[]);
+        engine.solve(&mut reconciler, root, Constraints::loose(bounds.size));
+        let host = LayoutStore::layout_children(&reconciler, root)
+            .into_iter()
+            .find(|node| LayoutStore::virtual_extent(&reconciler, *node).is_some())
+            .unwrap();
+        for slot in LayoutStore::layout_children(&reconciler, host) {
+            let geometry = LayoutStore::geometry(&reconciler, slot).unwrap();
+            assert_eq!(
+                geometry.clip.x,
+                Overflow::Visible,
+                "a horizontal slot clip cuts the focus ring"
+            );
+            assert_eq!(
+                geometry.clip.y,
+                Overflow::Visible,
+                "a vertical slot clip cuts the focus ring"
+            );
+        }
     }
 }

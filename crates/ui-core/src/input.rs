@@ -30,6 +30,16 @@ pub enum Focusability {
     Sequential,
 }
 
+/// How a primary press resolves logical focus for a control.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PointerFocus {
+    /// Focus the nearest focusable ancestor of the hit target.
+    #[default]
+    Nearest,
+    /// Keep focus in an editor that already owns it.
+    PreserveEditor,
+}
+
 /// Host-provided limits for continuing a pointer button's click sequence.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PointerTiming {

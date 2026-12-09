@@ -969,6 +969,13 @@ impl TemplateFrame {
         let ran = self
             .router
             .handle_with_samples(&self.reconciler, event, now, samples);
+        if !ran && self.keyboard_scroll(event, now) {
+            self.collect_clipboard_reads();
+            self.collect_embedded_host_output();
+            self.routing_changed |= before != self.route_key();
+            self.update_cursor();
+            return true;
+        }
         if let Event::Dnd(dnd) = event {
             match dnd {
                 ui_core::DndEvent::Finished { outcome } => {
@@ -2069,6 +2076,57 @@ impl TemplateFrame {
         }
         self.geometry_pending |= advanced;
         Some(rest)
+    }
+
+    /// Move the focused scroll chain by one keyboard step.
+    ///
+    /// The router runs first: a control that owns the arrow, or a spatial target in that
+    /// direction, keeps the key. Only then does the nearest engine-owned scroller move.
+    fn keyboard_scroll(&mut self, event: &Event, now: f64) -> bool {
+        let key = match event {
+            Event::KeyPressed { key } | Event::KeyRepeated { key } => *key,
+            _ => return false,
+        };
+        let modifiers = self.router.modifiers();
+        if modifiers.ctrl || modifiers.alt || modifiers.logo {
+            return false;
+        }
+        const STEP: f32 = 40.0;
+        let delta = match key {
+            ui_core::Key::Up => Point::new(0.0, -STEP),
+            ui_core::Key::Down => Point::new(0.0, STEP),
+            ui_core::Key::Left => Point::new(-STEP, 0.0),
+            ui_core::Key::Right => Point::new(STEP, 0.0),
+            _ => return false,
+        };
+        let Some(mut current) = self.router.focused() else {
+            return false;
+        };
+        let mut rest = delta;
+        let mut moved = false;
+        loop {
+            let Some(node) = self.reconciler.node(current) else {
+                break;
+            };
+            if node.sense().contains(Sense::SCROLL) && !node.sense().contains(Sense::SCROLL_OWNED) {
+                break;
+            }
+            if self.owns_scroll(current)
+                && let Some(left) = self.scroll_owned_delta(current, rest, true, false, now)
+            {
+                moved |= left != rest;
+                rest = left;
+            }
+            if rest == Point::ZERO {
+                break;
+            }
+            let Some(parent) = self.reconciler.visual_parent(current) else {
+                break;
+            };
+            current = parent;
+        }
+        self.geometry_pending |= moved;
+        moved
     }
 
     /// Send a wheel step to the scrollers under `pos`, innermost first, passing on what
@@ -4339,7 +4397,7 @@ mod tests {
     use ui_core::{Interactive, Keyed, NodeElement, ParentElement, Styled};
 
     use ui_core::view::View;
-    use ui_core::{CursorShape, Id, LayoutEngine, Point};
+    use ui_core::{CursorShape, Event, Id, Key, LayoutEngine, Point};
 
     use super::TemplateFrame;
     use crate::style_pass::{CssStyleResolver, root_style_env};
@@ -4356,6 +4414,73 @@ mod tests {
             Some(root_style_env(None, Some(&styles))),
         );
         lane
+    }
+
+    #[test]
+    fn an_unhandled_arrow_scrolls_the_focused_scroll_chain() {
+        use ui_core::layout::{Clip, Overflow};
+        use ui_core::view::{FocusScope, InitialFocus};
+        use ui_core::{Focusability, Sense};
+
+        let mut frame = lane("");
+        let build = |frame: &mut TemplateFrame, time| {
+            frame.build((200, 100), 1.0, time, 0.0, None, |_| {
+                View::column()
+                    .child(
+                        View::column()
+                            .node_id(Id::str("scroller"))
+                            .width(200.0)
+                            .height(100.0)
+                            .clip(Clip {
+                                x: Overflow::Hidden,
+                                y: Overflow::Scroll,
+                            })
+                            .sense(Sense::SCROLL_OWNED)
+                            .child(
+                                FocusScope::new().initial_focus(InitialFocus::First).child(
+                                    View::column().child(
+                                        ui_core::div()
+                                            .width(200.0)
+                                            .height(40.0)
+                                            .focusability(Focusability::Sequential),
+                                    ),
+                                ),
+                            )
+                            .child(ui_core::div().width(200.0).height(460.0)),
+                    )
+                    .into()
+            });
+        };
+        build(&mut frame, 0.0);
+        let focused = frame
+            .router
+            .focused()
+            .expect("the scroller child is focused");
+        let scroller = ui_core::layout::engine::LayoutStore::find_by_id(
+            &frame.reconciler,
+            Id::str("scroller"),
+        )
+        .expect("the scroller is laid out");
+        assert!(frame.owns_scroll(scroller), "the test node owns its scroll");
+        assert!(
+            frame
+                .scroll_range(scroller)
+                .is_some_and(|(_, extent, viewport)| extent.h > viewport.h),
+            "the test content must overflow its viewport"
+        );
+        assert!(frame.handle(&Event::KeyPressed { key: Key::Down }));
+        assert_eq!(
+            frame.scrolls[&Id::str("scroller")].offset.y,
+            40.0,
+            "an unhandled arrow moves the nearest engine-owned scroller"
+        );
+        assert_eq!(
+            frame.router.focused(),
+            Some(focused),
+            "scrolling does not move keyboard focus"
+        );
+        assert!(frame.handle(&Event::KeyPressed { key: Key::Up }));
+        assert_eq!(frame.scrolls[&Id::str("scroller")].offset.y, 0.0);
     }
 
     #[test]

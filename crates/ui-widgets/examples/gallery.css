@@ -75,11 +75,13 @@
 
 .gallery-page {
   width: 100%;
+  min-width: 0;
   min-height: 100%;
 }
 
 .gallery-card-flow {
   box-sizing: border-box;
+  min-width: 0;
   align-items: flex-start;
   justify-content: center;
   align-self: center;
@@ -206,6 +208,7 @@
 }
 
 .gallery-row {
+  box-sizing: border-box;
   padding: 7px 10px;
 }
 

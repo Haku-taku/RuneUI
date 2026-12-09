@@ -159,3 +159,110 @@ impl Component for Dialog {
         popup
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::Button;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use ui_core::view::FocusScope;
+    use ui_core::{Event, Key, Modifiers, Signal, Slotted};
+    use ui_platform::{TextPass, template_frame::TemplateFrame};
+
+    #[test]
+    fn modal_dialog_loops_tab_closes_on_escape_and_restores_the_invoker() {
+        let mut frame = TemplateFrame::with_text(
+            Rc::new(RefCell::new(TextPass::new())),
+            Rc::new(RefCell::new(ui_core::reactive::signal::SignalStore::new())),
+        );
+        frame.set_style_pass(
+            Some(Rc::new(ui_platform::CssStyleResolver::new())),
+            Some(ui_platform::style_pass::root_style_env(
+                None,
+                Some(&crate::control::style::style_env()),
+            )),
+        );
+        let open = Signal::new(frame.signals(), Id::str("dialog-open"), || false);
+        let trigger = ElementRef::new();
+        let first = Rc::new(RefCell::new(0));
+        let second = Rc::new(RefCell::new(0));
+        let build = |frame: &mut TemplateFrame, time| {
+            let open_for_trigger = open.clone();
+            let open_for_close = open.clone();
+            let first = Rc::clone(&first);
+            let second = Rc::clone(&second);
+            frame.build((400, 300), 1.0, time, 0.0, None, |_| {
+                let is_open = open.get();
+                View::column()
+                    .child(
+                        FocusScope::new()
+                            .initial_focus(ui_core::view::InitialFocus::First)
+                            .child(
+                                Button::new("Open")
+                                    .bind(&trigger)
+                                    .on_click(move || open_for_trigger.set(true)),
+                            )
+                            .child_if(is_open, || {
+                                Dialog::new("Dialog")
+                                    .on_close(move |_| open_for_close.set(false))
+                                    .child(ui_core::text("Body"))
+                                    .slot(
+                                        Dialog::ACTIONS,
+                                        View::row()
+                                            .child(
+                                                Button::new("First")
+                                                    .on_click(move || *first.borrow_mut() += 1),
+                                            )
+                                            .child(
+                                                Button::new("Second")
+                                                    .on_click(move || *second.borrow_mut() += 1),
+                                            ),
+                                    )
+                            }),
+                    )
+                    .into()
+            });
+        };
+
+        build(&mut frame, 0.0);
+        frame.handle(&Event::KeyPressed { key: Key::Enter });
+        build(&mut frame, 0.1);
+        assert!(open.get(), "the invoker opened the dialog");
+
+        frame.handle(&Event::KeyPressed { key: Key::Enter });
+        assert_eq!(
+            *first.borrow(),
+            1,
+            "the dialog starts at its first sequential target"
+        );
+        frame.handle(&Event::KeyPressed { key: Key::Tab });
+        frame.handle(&Event::KeyPressed { key: Key::Enter });
+        assert_eq!(*second.borrow(), 1, "Tab stays inside the modal");
+        frame.handle(&Event::KeyPressed { key: Key::Tab });
+        frame.handle(&Event::KeyPressed { key: Key::Enter });
+        assert_eq!(*first.borrow(), 2, "Tab loops at the end of the modal");
+        frame.handle(&Event::Modifiers(Modifiers {
+            shift: true,
+            ..Modifiers::NONE
+        }));
+        frame.handle(&Event::KeyPressed { key: Key::Tab });
+        frame.handle(&Event::Modifiers(Modifiers::NONE));
+        frame.handle(&Event::KeyPressed { key: Key::Enter });
+        assert_eq!(
+            *second.borrow(),
+            2,
+            "Shift+Tab loops backwards inside the modal"
+        );
+
+        frame.handle(&Event::KeyPressed { key: Key::Escape });
+        build(&mut frame, 0.2);
+        assert!(!open.get(), "Escape requests the owner to close the dialog");
+        frame.handle(&Event::KeyPressed { key: Key::Enter });
+        build(&mut frame, 0.3);
+        assert!(
+            open.get(),
+            "closing restores focus to the button that opened the dialog"
+        );
+    }
+}

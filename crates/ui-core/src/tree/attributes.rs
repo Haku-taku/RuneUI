@@ -59,6 +59,7 @@ pub(crate) struct InteractionValues {
     pub(crate) indication: Option<crate::input::indication::IndicationValue>,
     pub(crate) sense: Sense,
     pub(crate) focusability: Option<crate::input::Focusability>,
+    pub(crate) pointer_focus: Option<crate::input::PointerFocus>,
     pub(crate) disabled: Option<bool>,
     pub(crate) unavailable: bool,
     pub(crate) activation_keys: Option<crate::input::event::ActivationKeys>,
@@ -75,6 +76,7 @@ impl PartialEq for InteractionValues {
             && self.indication == other.indication
             && self.sense == other.sense
             && self.focusability == other.focusability
+            && self.pointer_focus == other.pointer_focus
             && self.unavailable == other.unavailable
             && self.activation_keys == other.activation_keys
             && self.semantics == other.semantics
@@ -225,6 +227,9 @@ impl InteractionValues {
         self.semantics.overlay(&upper.semantics);
         if upper.focusability.is_some() {
             self.focusability = upper.focusability;
+        }
+        if upper.pointer_focus.is_some() {
+            self.pointer_focus = upper.pointer_focus;
         }
         if upper.disabled.is_some() {
             self.disabled = upper.disabled;
@@ -605,6 +610,9 @@ impl InteractionValues {
         }
         if let Some(focusability) = self.focusability {
             element.interaction.focusability = focusability;
+        }
+        if let Some(pointer_focus) = self.pointer_focus {
+            element.interaction.pointer_focus = pointer_focus;
         }
         if let Some(disabled) = self.disabled {
             element.interaction.disabled = disabled;
@@ -1126,6 +1134,11 @@ pub trait Interactive: Sized {
 
     fn focusability(mut self, focusability: crate::input::Focusability) -> Self {
         self.interaction_attributes_mut().values.focusability = Some(focusability);
+        self
+    }
+
+    fn pointer_focus(mut self, pointer_focus: crate::input::PointerFocus) -> Self {
+        self.interaction_attributes_mut().values.pointer_focus = Some(pointer_focus);
         self
     }
 

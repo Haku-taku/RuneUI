@@ -1,16 +1,15 @@
 //! A two-state switch under the retained view protocol.
 
 use ui_core::input::handlers::EventKind;
-use ui_core::input::shortcut::{KeyChord, ShortcutId};
-use ui_core::view::Role;
+use ui_core::view::{Callback, Role};
 use ui_core::{
-    Component, Cx, Identity, Interactive, Key, Modifiers, NodeElement, ParentElement,
-    RootAttributes, Sense, Signal, View,
+    Component, Cx, Focusability, Identity, Interactive, NodeElement, ParentElement, RootAttributes,
+    Sense, Signal, View,
 };
 use ui_css::InlineStyle;
 use ui_platform::CssViewExt;
 
-use super::custom_property;
+use super::{activate_action, custom_property};
 
 /// One switch: a caller-owned boolean, a track and a thumb.
 ///
@@ -56,34 +55,26 @@ impl Switch {
 impl Component for Switch {
     fn view(&self, cx: &mut Cx<'_>) -> impl Into<View> {
         let drag = cx.use_signal(ui_core::Id::str("drag"), InlineStyle::default);
-        let mut root = ui_core::div()
-            .class("ui-switch")
-            .role(Role::SWITCH)
-            .checked_signal(self.checked.clone())
-            .sense(Sense::CLICK | Sense::DRAG | Sense::FOCUSABLE)
-            .disabled(self.disabled)
-            .shortcut(
-                KeyChord::new(Key::Space, Modifiers::NONE),
-                ShortcutId("toggle"),
-            )
-            .shortcut(
-                KeyChord::new(Key::Enter, Modifiers::NONE),
-                ShortcutId("toggle"),
-            )
-            .child(ui_core::div().class("track"))
-            .child(ui_core::div().class("halo").css_signal(drag.clone()))
-            .child(ui_core::div().class("thumb").css_signal(drag.clone()));
+        let checked = self.checked.clone();
+        let mut root = activate_action(
+            ui_core::div()
+                .class("ui-switch")
+                .role(Role::SWITCH)
+                .checked_signal(self.checked.clone())
+                .sense(Sense::CLICK | Sense::DRAG | Sense::FOCUSABLE)
+                .focusability(Focusability::Sequential)
+                .disabled(self.disabled)
+                .child(ui_core::div().class("track"))
+                .child(ui_core::div().class("halo").css_signal(drag.clone()))
+                .child(ui_core::div().class("thumb").css_signal(drag.clone())),
+            true,
+            true,
+            "ui.switch.toggle",
+            Callback::new(move |_| checked.update(|value| *value = !*value)),
+        );
         if !drag.get().declarations().is_empty() {
             root = root.class("dragging");
         }
-        let checked = self.checked.clone();
-        root = root.on(EventKind::Click, move |_| {
-            checked.update(|value| *value = !*value)
-        });
-        let checked = self.checked.clone();
-        root = root.on(EventKind::Shortcut, move |_| {
-            checked.update(|value| *value = !*value)
-        });
         let position = drag.clone();
         root = root.on(
             EventKind::DragStarted | EventKind::DragMoved,
@@ -117,5 +108,54 @@ fn set_from_pointer(checked: &Signal<bool>, event: &ui_core::EventCtx<'_>) {
         if checked.peek() != next {
             checked.set(next);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Switch;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use ui_core::view::{FocusScope, InitialFocus};
+    use ui_core::{Event, Id, Key, ParentElement, Signal, View};
+    use ui_platform::{TextPass, template_frame::TemplateFrame};
+
+    #[test]
+    fn holding_space_toggles_a_switch_once() {
+        let mut frame = TemplateFrame::with_text(
+            Rc::new(RefCell::new(TextPass::new())),
+            Rc::new(RefCell::new(ui_core::reactive::signal::SignalStore::new())),
+        );
+        frame.set_style_pass(
+            Some(Rc::new(ui_platform::CssStyleResolver::new())),
+            Some(ui_platform::style_pass::root_style_env(
+                None,
+                Some(&super::super::style::style_env()),
+            )),
+        );
+        let checked = Signal::new(frame.signals(), Id::str("checked"), || false);
+        frame.build((200, 100), 1.0, 0.0, 0.0, None, |_| {
+            View::column()
+                .child(
+                    FocusScope::new()
+                        .initial_focus(InitialFocus::First)
+                        .child(Switch::new(checked.clone())),
+                )
+                .into()
+        });
+        frame.handle(&Event::KeyPressed { key: Key::Space });
+        assert!(!checked.get(), "Space activates on release");
+        frame.handle(&Event::KeyReleased { key: Key::Space });
+        assert!(checked.get(), "Space toggles the switch");
+        frame.handle(&Event::KeyPressed { key: Key::Space });
+        frame.handle(&Event::KeyRepeated { key: Key::Space });
+        assert!(
+            checked.get(),
+            "holding Space must not toggle the switch again"
+        );
+        frame.handle(&Event::KeyReleased { key: Key::Space });
+        assert!(!checked.get(), "the held sequence toggles exactly once");
+        frame.handle(&Event::KeyPressed { key: Key::Enter });
+        assert!(checked.get(), "Enter remains an optional activation key");
     }
 }

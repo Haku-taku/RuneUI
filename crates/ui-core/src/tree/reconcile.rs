@@ -33,6 +33,35 @@ use crate::view::build::BuildSession;
 
 mod popup;
 
+/// One collection's geometry as focus navigation sees it.
+pub(crate) struct CollectionSnapshot {
+    pub root: NodeId,
+    pub generation: crate::CollectionGeneration,
+    pub viewport: crate::Size,
+    /// Where content coordinate zero sits on the surface.
+    pub origin: Point,
+    declaration: crate::view::lazy::LazyDeclaration,
+}
+
+impl CollectionSnapshot {
+    pub fn key(&self, index: usize) -> Option<Id> {
+        self.declaration.key(index)
+    }
+
+    pub fn position(&self, identity: Id) -> Option<crate::CollectionPosition> {
+        self.declaration.position(identity)
+    }
+
+    pub fn rect(&self, identity: Id) -> Option<Rect> {
+        self.declaration.key_rectangle(identity, self.viewport)
+    }
+
+    pub fn visual_rect(&self, identity: Id) -> Option<Rect> {
+        self.rect(identity)
+            .map(|rectangle| rectangle.translate(self.origin))
+    }
+}
+
 struct EnterStage {
     classes: crate::view::StageClasses,
     owner: std::rc::Rc<()>,
@@ -880,6 +909,101 @@ impl Reconciler {
                 .then(|| scope.lazy.as_ref()?.declaration.generation())
                 .flatten()
         })
+    }
+
+    fn collection_boundary(&self, root: NodeId) -> Option<&crate::view::lazy::LazyBoundary> {
+        self.scopes.values().find_map(|scope| {
+            (self.regions.root(scope.output) == Some(root))
+                .then_some(scope.lazy.as_ref())
+                .flatten()
+        })
+    }
+
+    /// The geometry and surface placement of one collection root.
+    pub(crate) fn collection_snapshot_root(&self, root: NodeId) -> Option<CollectionSnapshot> {
+        let lazy = self.collection_boundary(root)?;
+        let generation = lazy.declaration.generation()?.clone();
+        let node = self.node(root)?;
+        let layout = &node.element.state.layout;
+        let inset = layout.used_inset;
+        let viewport = crate::Size::new(
+            (layout.border_box.size.w - inset.left - inset.right).max(0.0),
+            (layout.border_box.size.h - inset.top - inset.bottom).max(0.0),
+        );
+        let scroll = node.element.layout.scroll;
+        let origin = Point::new(
+            layout.border_box.origin.x + inset.left - scroll.x,
+            layout.border_box.origin.y + inset.top - scroll.y,
+        );
+        Some(CollectionSnapshot {
+            root,
+            generation,
+            viewport,
+            origin,
+            declaration: lazy.effective().clone(),
+        })
+    }
+
+    /// The nearest collection containing `node`, with the key of its slot.
+    pub(crate) fn collection_snapshot(&self, node: NodeId) -> Option<(CollectionSnapshot, Id)> {
+        let mut current = Some(node);
+        let mut key = None;
+        while let Some(id) = current {
+            let node = self.node(id)?;
+            match node.element.virtual_layout {
+                Some(
+                    crate::view::lazy::VirtualLayout::Slot(identity, _)
+                    | crate::view::lazy::VirtualLayout::MeasuredSlot(identity, _),
+                ) if key.is_none() => key = Some(identity),
+                Some(crate::view::lazy::VirtualLayout::Extent(_)) => {
+                    let key = key?;
+                    let snapshot = self.collection_snapshot_root(node.parent?)?;
+                    snapshot.position(key)?;
+                    return Some((snapshot, key));
+                }
+                _ => {}
+            }
+            current = node.parent;
+        }
+        None
+    }
+
+    /// The live slot hosting `key`, when the collection has realized it.
+    pub(crate) fn collection_slot(&self, root: NodeId, key: Id) -> Option<NodeId> {
+        self.nodes()
+            .find(|node| {
+                !node.held
+                    && self.element_within(node.id, root)
+                    && matches!(
+                        node.element.virtual_layout,
+                        Some(
+                            crate::view::lazy::VirtualLayout::Slot(identity, _)
+                                | crate::view::lazy::VirtualLayout::MeasuredSlot(identity, _)
+                        ) if identity == key
+                    )
+            })
+            .map(|node| node.id)
+    }
+
+    /// Scroll a collection root to one key without an author reference.
+    pub(crate) fn scroll_node_to_key(
+        &self,
+        root: NodeId,
+        generation: crate::CollectionGeneration,
+        key: Id,
+        alignment: crate::input::scroll::ScrollAlignment,
+        behavior: crate::input::scroll::ScrollBehavior,
+    ) {
+        let (operation, _request) = crate::input::scroll::request::ScrollOperation::new_node(
+            root,
+            crate::input::scroll::ScrollToOptions {
+                behavior,
+                ..Default::default()
+            },
+        );
+        self.scroll_operations
+            .borrow_mut()
+            .push(operation.collection(generation, key, alignment));
     }
 
     /// Queue a handler's scroll request against an author `Id`.
@@ -2595,9 +2719,9 @@ impl Reconciler {
             let sizes: Vec<_> = hosts
                 .into_iter()
                 .flat_map(|host| crate::layout::engine::LayoutStore::layout_children(self, host))
-                .filter_map(|identity| {
-                    let node = self.node(identity)?;
-                    if self.within_held(identity) || node.element.state.layout.dirty {
+                .filter_map(|slot| {
+                    let node = self.node(slot)?;
+                    if self.within_held(slot) || node.element.state.layout.dirty {
                         return None;
                     }
                     let Some(crate::view::lazy::VirtualLayout::MeasuredSlot(identity, _)) =
