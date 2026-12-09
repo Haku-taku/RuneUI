@@ -212,14 +212,10 @@ impl Component for Grid {
         let focused = cx.focused_in_component();
         let active = cx.use_signal(Id::str("ui-grid/active"), || None::<Id>);
         let first = first_eligible(&self.cells);
-        let current = if focused {
-            active
-                .get()
-                .filter(|id| eligible(&self.cells, *id))
-                .or(first)
-        } else {
-            first
-        };
+        let current = active
+            .get()
+            .filter(|id| eligible(&self.cells, *id))
+            .or(first);
         if active.peek() != current {
             active.set(current);
         }

@@ -118,11 +118,7 @@ impl Component for Toolbar {
             .iter()
             .find(|item| !item.disabled)
             .map(|item| item.id);
-        let current = if focused {
-            active.get().filter(|id| eligible(*id)).or(first)
-        } else {
-            first
-        };
+        let current = active.get().filter(|id| eligible(*id)).or(first);
         if active.peek() != current {
             active.set(current);
         }
@@ -160,11 +156,22 @@ impl Component for Toolbar {
         }
 
         for item in &self.items {
+            let active_item = current == Some(item.id);
             let mut button = ui_core::div()
                 .row()
                 .cross_align(0.0)
                 .cross_pos(0.5)
                 .class("ui-toolbar-item")
+                .class(if active_item {
+                    "active-item"
+                } else {
+                    "inactive-item"
+                })
+                .class(if focused && active_item && cx.focus_visible() {
+                    "keyboard-active"
+                } else {
+                    "pointer-active"
+                })
                 .role(Role::BUTTON)
                 .key(item.id)
                 .accessible_name(item.label.clone())
