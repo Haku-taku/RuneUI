@@ -256,6 +256,7 @@ pub struct ListBox {
     read_only: bool,
     follows_focus: bool,
     fixed_rows: Option<FixedOptions>,
+    scroll_height: Option<f32>,
     entry_at_last: bool,
 }
 
@@ -299,6 +300,7 @@ impl ListBox {
             read_only: false,
             follows_focus: false,
             fixed_rows: None,
+            scroll_height: None,
             entry_at_last: false,
         }
     }
@@ -328,6 +330,12 @@ impl ListBox {
         self
     }
 
+    /// Keep the border and focus ring fixed while the rows scroll inside them.
+    pub fn scroll_height(mut self, height: f32) -> Self {
+        self.scroll_height = (height.is_finite() && height > 0.0).then_some(height);
+        self
+    }
+
     pub(super) fn with_source(
         name: String,
         value: ValueBinding<Option<Id>>,
@@ -343,6 +351,7 @@ impl ListBox {
             read_only: false,
             follows_focus: false,
             fixed_rows: None,
+            scroll_height: None,
             entry_at_last: false,
         }
     }
@@ -494,14 +503,17 @@ impl Component for ListBox {
                     .overscan(geometry.height * 2.0),
             )
         } else {
-            ui_core::div()
-                .column()
-                .children(
-                    self.options
-                        .iter()
-                        .map(|option| inputs.row(option, selected, &state)),
-                )
-                .into()
+            let rows = ui_core::div().column().children(
+                self.options
+                    .iter()
+                    .map(|option| inputs.row(option, selected, &state)),
+            );
+            match self.scroll_height {
+                Some(height) => View::from(
+                    ui_core::div().child(super::Scroll::vertical().max_height(height).child(rows)),
+                ),
+                None => rows.into(),
+            }
         };
         View::from(OptionSurface {
             root,
@@ -724,6 +736,49 @@ mod tests {
             selected.get(),
             Some(first),
             "focused committed text reaches typeahead without a menu"
+        );
+    }
+
+    #[test]
+    fn scroll_height_puts_the_scrollport_inside_the_list_box() {
+        let mut frame = TemplateFrame::with_text(
+            Rc::new(RefCell::new(TextPass::new())),
+            ui_core::SignalStore::shared(),
+        );
+        let selected = Signal::new(frame.signals(), Id::str("scrolling-value"), || None);
+        let list = ListBox::bound(
+            "Options",
+            selected,
+            (0..30usize).map(|index| SelectOption::new(Id::of(index), format!("Item {index}"))),
+        )
+        .scroll_height(120.0);
+        frame.build((400, 300), 1.0, 0.0, 0.0, None, |_| {
+            View::column().child(list.clone()).into()
+        });
+        let inspector = frame.inspect();
+        let list_box = inspector
+            .elements()
+            .find(|element| {
+                element
+                    .style()
+                    .is_some_and(|style| style.role == Some(Role::LIST_BOX))
+            })
+            .expect("the list box root")
+            .id();
+        let scroll = inspector
+            .elements()
+            .find(|element| {
+                element.style().is_some_and(|style| {
+                    style
+                        .classes
+                        .contains(&ui_core::view::Class::str("ui-scroll"))
+                })
+            })
+            .expect("the list box's own scrollport");
+        assert_eq!(
+            scroll.parent(),
+            Some(list_box),
+            "the border must stay outside the scrolling content"
         );
     }
 

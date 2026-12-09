@@ -254,12 +254,11 @@ fn value_selection(cx: &mut Cx<'_>) -> View {
             )
         }))
         .child(
-            Scroll::vertical().height(220.0).child(
-                ListBox::bound(cx.tr("kit-select-name"), selected, options)
-                    .read_only(is_read_only)
-                    .disabled(is_disabled)
-                    .selection_follows_focus(follows_focus),
-            ),
+            ListBox::bound(cx.tr("kit-select-name"), selected, options)
+                .read_only(is_read_only)
+                .disabled(is_disabled)
+                .selection_follows_focus(follows_focus)
+                .scroll_height(220.0),
         )
         .child(Button::new(cx.tr("kit-radio-clear")).on_click(move || clear.set(None)))
         .child(View::text(label).class("gallery-value"))
