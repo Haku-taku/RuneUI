@@ -69,6 +69,7 @@ impl Role {
     pub const PROGRESS: Self = Self("progress");
     pub const RADIO: Self = Self("radio");
     pub const RADIO_GROUP: Self = Self("radio-group");
+    pub const ROW: Self = Self("row");
     pub const SCROLL_REGION: Self = Self("scroll-region");
     pub const SEPARATOR: Self = Self("separator");
     pub const SLIDER: Self = Self("slider");
