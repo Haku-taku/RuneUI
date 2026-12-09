@@ -3474,6 +3474,68 @@ mod tests {
     }
 
     #[test]
+    fn spatial_arrows_stay_inside_the_focused_scroll_container() {
+        use crate::layout::{Clip, Overflow};
+        use crate::{ElementRef, Focusability, Sense};
+
+        let mut anim = AnimStore::new();
+        let mut cx = Cx::new(&mut anim, 0, 400, 300, 0.0, 0.0, 1.0, None);
+        let mut reconciler = Reconciler::new();
+        let mut router = Router::new();
+        let mut engine = BuiltinLayout::new(MonospaceMeasure::default());
+        let child = ElementRef::new();
+        let peer = ElementRef::new();
+        reconciler.render(
+            div()
+                .column()
+                .child(
+                    div()
+                        .column()
+                        .width(200.0)
+                        .height(60.0)
+                        .clip(Clip {
+                            x: Overflow::Hidden,
+                            y: Overflow::Scroll,
+                        })
+                        .sense(Sense::SCROLL_OWNED)
+                        .child(
+                            div()
+                                .bind(&child)
+                                .width(200.0)
+                                .height(40.0)
+                                .focusability(Focusability::Sequential),
+                        )
+                        .child(div().width(200.0).height(160.0)),
+                )
+                .child(
+                    div()
+                        .bind(&peer)
+                        .width(200.0)
+                        .height(40.0)
+                        .focusability(Focusability::Sequential),
+                ),
+            &mut cx,
+        );
+        let root = reconciler.root().expect("root");
+        engine.solve(
+            &mut reconciler,
+            root,
+            Constraints::loose(Size::new(400.0, 300.0)),
+        );
+        let child_id = reconciler.resolve(&child).unwrap();
+        assert!(router.focus(&reconciler, child_id));
+        assert!(
+            !router.handle(&reconciler, &Event::KeyPressed { key: Key::Down }, 0.1),
+            "the scroller claims the arrow instead of moving focus outside"
+        );
+        assert_eq!(
+            router.focused(),
+            Some(child_id),
+            "focus stays in the scroll container"
+        );
+    }
+
+    #[test]
     fn tab_at_the_virtual_window_bottom_reveals_the_next_row() {
         use crate::layout::engine::LayoutStore;
 

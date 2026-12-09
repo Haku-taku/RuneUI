@@ -637,12 +637,16 @@ impl Router {
     pub(super) fn focus_spatial(&mut self, reconciler: &Reconciler, direction: Direction) -> bool {
         self.focus_visible = true;
         let scopes = reconciler.focus_scopes();
+        let bounds = self
+            .focused
+            .and_then(|focused| scroll_bounds(reconciler, focused));
         let items: Vec<_> = document_order(reconciler)
             .into_iter()
             .filter(|target| {
                 eligible(reconciler, *target, false)
                     && self.focus_scopes.allows(&scopes, *target)
                     && self.focus_scopes.entry_allowed(&scopes, *target)
+                    && bounds.is_none_or(|root| reconciler.element_within(*target, root))
             })
             .filter_map(|target| {
                 let rect = reconciler.node(target)?.element.state.visual_rect();
@@ -980,6 +984,23 @@ pub(super) fn focusable_ancestor(reconciler: &Reconciler, start: NodeId) -> Opti
         let node = reconciler.node(target)?;
         if eligible(reconciler, target, false) {
             return Some(target);
+        }
+        current = node.parent;
+    }
+    None
+}
+
+/// The nearest engine-owned scroller above `from`; an app-owned one ends the chain.
+fn scroll_bounds(reconciler: &Reconciler, from: NodeId) -> Option<NodeId> {
+    let mut current = Some(from);
+    while let Some(id) = current {
+        let node = reconciler.node(id)?;
+        let sense = node.sense();
+        if sense.contains(Sense::SCROLL_OWNED) {
+            return Some(id);
+        }
+        if sense.contains(Sense::SCROLL) {
+            return None;
         }
         current = node.parent;
     }
