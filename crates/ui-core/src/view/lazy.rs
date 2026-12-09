@@ -282,6 +282,9 @@ trait Recipe: Any {
     fn natural_height(&self) -> bool {
         false
     }
+    fn focus_mode(&self) -> CollectionFocusMode {
+        CollectionFocusMode::Sequence
+    }
     fn measured(
         &self,
         _sizes: &[(Id, Size)],
@@ -389,6 +392,9 @@ impl LazyDeclaration {
     }
     pub(crate) fn natural_height(&self) -> bool {
         self.0.natural_height()
+    }
+    pub(crate) fn focus_mode(&self) -> CollectionFocusMode {
+        self.0.focus_mode()
     }
     pub(crate) fn measured(
         &self,
@@ -682,6 +688,17 @@ pub struct CollectionPosition {
     pub count: usize,
 }
 
+/// How a virtual collection presents its items to sequential focus navigation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CollectionFocusMode {
+    /// Every focusable item is its own tab stop; Tab bridges realized windows.
+    #[default]
+    Sequence,
+    /// The collection is one tab stop entered at its last focused item; arrows
+    /// move between items and Tab leaves the collection.
+    Composite,
+}
+
 /// Content constraints exclude placement; natural-height items have no tight height.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VirtualConstraints {
@@ -701,6 +718,7 @@ pub struct VirtualViewport<Geometry, Build> {
     build: Rc<Build>,
     overscan: f32,
     pins: Vec<Id>,
+    focus_mode: CollectionFocusMode,
 }
 
 impl<Geometry, Build> Clone for VirtualViewport<Geometry, Build> {
@@ -713,6 +731,7 @@ impl<Geometry, Build> Clone for VirtualViewport<Geometry, Build> {
             build: self.build.clone(),
             overscan: self.overscan,
             pins: self.pins.clone(),
+            focus_mode: self.focus_mode,
         }
     }
 }
@@ -731,6 +750,7 @@ impl<Geometry, Build> VirtualViewport<Geometry, Build> {
             build,
             overscan: 0.0,
             pins: Vec::new(),
+            focus_mode: CollectionFocusMode::Sequence,
         }
     }
 
@@ -750,6 +770,12 @@ impl<Geometry, Build> VirtualViewport<Geometry, Build> {
         if !self.pins.contains(&identity) {
             self.pins.push(identity);
         }
+        self
+    }
+
+    /// Choose whether the collection is one composite tab stop or a sequence of stops.
+    pub fn focus_mode(mut self, mode: CollectionFocusMode) -> Self {
+        self.focus_mode = mode;
         self
     }
 }
@@ -781,6 +807,7 @@ struct CollectionRecipe<Build> {
     build: Rc<Build>,
     overscan: f32,
     pins: Vec<Id>,
+    focus_mode: CollectionFocusMode,
 }
 
 impl<Build> CollectionRecipe<Build> {
@@ -836,11 +863,15 @@ where
                 build: self.build.clone(),
                 overscan: self.overscan,
                 pins: self.pins.clone(),
+                focus_mode: self.focus_mode,
             }))
         })
     }
     fn natural_height(&self) -> bool {
         self.geometry.natural_height()
+    }
+    fn focus_mode(&self) -> CollectionFocusMode {
+        self.focus_mode
     }
     fn measured(
         &self,
@@ -861,6 +892,7 @@ where
             build: self.build.clone(),
             overscan: self.overscan,
             pins: self.pins.clone(),
+            focus_mode: self.focus_mode,
         }))))
     }
     fn generation(&self) -> Option<&CollectionGeneration> {
@@ -885,6 +917,7 @@ where
                 && Rc::ptr_eq(&self.build, &other.build)
                 && self.overscan == other.overscan
                 && self.pins == other.pins
+                && self.focus_mode == other.focus_mode
         })
     }
     fn independent_extent(&self) -> bool {
@@ -1016,6 +1049,7 @@ where
                 build: value.build,
                 overscan: value.overscan,
                 pins: value.pins,
+                focus_mode: value.focus_mode,
             }))),
             ..View::empty()
         }

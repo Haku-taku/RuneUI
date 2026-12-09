@@ -5,9 +5,9 @@ use std::rc::Rc;
 
 use ui_core::layout::virtual_axis::{FixedAxis, IndexedAxis};
 use ui_core::{
-    CollectionGeneration, Id, Identity, InteractionAttributes, Interactive, Keyed, NodeAttributes,
-    NodeElement, Rect, Size, StyleAttributes, Styled, View, ViewportBuildError, VirtualConstraints,
-    VirtualGeometry, VirtualViewport,
+    CollectionFocusMode, CollectionGeneration, Id, Identity, InteractionAttributes, Interactive,
+    Keyed, NodeAttributes, NodeElement, Rect, Size, StyleAttributes, Styled, View,
+    ViewportBuildError, VirtualConstraints, VirtualGeometry, VirtualViewport,
 };
 
 /// Stable keys with a shared index, prepared once when the collection changes.
@@ -319,6 +319,12 @@ impl VirtualList {
         self.viewport = self.viewport.pin(identity);
         self
     }
+
+    /// Declare one composite tab stop instead of a sequence of item stops.
+    pub fn focus_mode(mut self, mode: CollectionFocusMode) -> Self {
+        self.viewport = self.viewport.focus_mode(mode);
+        self
+    }
 }
 
 /// A fixed-column grid using the same scroll owner, keys and slot layout protocol.
@@ -354,6 +360,10 @@ impl VirtualGrid {
     }
     pub fn pin(mut self, identity: Id) -> Self {
         self.list = self.list.pin(identity);
+        self
+    }
+    pub fn focus_mode(mut self, mode: CollectionFocusMode) -> Self {
+        self.list = self.list.focus_mode(mode);
         self
     }
 }

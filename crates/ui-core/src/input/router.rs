@@ -99,6 +99,8 @@ pub struct Router {
     focus_scopes: focus::FocusScopes,
     focus_visible: bool,
     pending_collection_focus: Option<focus::CollectionFocus>,
+    /// The last focused key of a composite collection, so Tab re-enters there.
+    last_composite_focus: Option<(crate::CollectionGeneration, crate::Id)>,
     menu_focus_exit: Option<(NodeId, bool)>,
     modifiers: Modifiers,
     /// The binding that fired since the last frame, with the node that declared it.
@@ -1833,6 +1835,99 @@ mod tests {
             .filter_map(|index| LayoutStore::find_by_id(&reconciler, virtual_focus_id(index)))
             .collect();
         (reconciler, root, nodes)
+    }
+
+    fn laid_out_composite_virtual() -> (Reconciler, NodeId, NodeId, Vec<NodeId>) {
+        use crate::layout::engine::LayoutStore;
+        use crate::layout::taffy::TaffyLayout;
+
+        struct Rows;
+        impl crate::VirtualGeometry for Rows {
+            fn extent(&self, viewport: Size) -> Result<Size, crate::ViewportBuildError> {
+                Ok(Size::new(viewport.w, 200.0))
+            }
+            fn window(
+                &self,
+                viewport: crate::Rect,
+                overscan: f32,
+            ) -> Result<Vec<Id>, crate::ViewportBuildError> {
+                let axis = crate::layout::virtual_axis::FixedAxis::new(10, 20.0, 0.0, 0.0, 0.0)
+                    .map_err(|_| crate::ViewportBuildError::InvalidExtent)?;
+                Ok(axis
+                    .window(viewport.origin.y, viewport.size.h, overscan)
+                    .map_err(|_| crate::ViewportBuildError::InvalidExtent)?
+                    .realized
+                    .map(Id::of)
+                    .collect())
+            }
+            fn rectangle(&self, identity: Id, viewport: Size) -> Option<crate::Rect> {
+                let index = (0..10usize).find(|index| Id::of(*index) == identity)?;
+                Some(crate::Rect::new(0.0, index as f32 * 20.0, viewport.w, 20.0))
+            }
+            fn key(&self, index: usize) -> Option<Id> {
+                (index < 10).then(|| Id::of(index))
+            }
+            fn position(&self, identity: Id) -> Option<crate::CollectionPosition> {
+                (0..10usize)
+                    .find(|index| Id::of(*index) == identity)
+                    .map(|index| crate::CollectionPosition { index, count: 10 })
+            }
+        }
+
+        let mut anim = AnimStore::new();
+        let mut cx = Cx::new(&mut anim, 0, 100, 200, 0.0, 0.0, 1.0, None);
+        let mut reconciler = Reconciler::new();
+        let build = Rc::new(
+            |identity: Id, _: crate::VirtualConstraints| -> crate::view::View {
+                div()
+                    .node_id(virtual_focus_id(
+                        (0..10usize)
+                            .find(|index| Id::of(*index) == identity)
+                            .unwrap_or_default(),
+                    ))
+                    .width(100.0)
+                    .height(20.0)
+                    .focusability(crate::input::Focusability::Sequential)
+                    .into()
+            },
+        );
+        let viewport = crate::VirtualViewport::new(Rc::new(Rows), build)
+            .width(100.0)
+            .height(100.0)
+            .focus_mode(crate::CollectionFocusMode::Composite);
+        let before = Id::of("composite-before");
+        let after = Id::of("composite-after");
+        let view = crate::View::column()
+            .width(100.0)
+            .height(200.0)
+            .child(
+                div()
+                    .node_id(before)
+                    .width(100.0)
+                    .height(20.0)
+                    .focusability(crate::input::Focusability::Sequential),
+            )
+            .child(viewport)
+            .child(
+                div()
+                    .node_id(after)
+                    .width(100.0)
+                    .height(20.0)
+                    .focusability(crate::input::Focusability::Sequential),
+            );
+        reconciler.render(view, &mut cx);
+        let root = reconciler.root().expect("the scene declares a root");
+        let constraints = Constraints::loose(Size::new(100.0, 200.0));
+        let mut engine = TaffyLayout::new(MonospaceMeasure::default());
+        engine.solve(&mut reconciler, root, constraints);
+        assert!(reconciler.realize_viewports(&mut cx, 1.0, &[]).unwrap());
+        engine.solve(&mut reconciler, root, constraints);
+        let before = LayoutStore::find_by_id(&reconciler, before).expect("the before control");
+        let after = LayoutStore::find_by_id(&reconciler, after).expect("the after control");
+        let nodes = (0..10)
+            .filter_map(|index| LayoutStore::find_by_id(&reconciler, virtual_focus_id(index)))
+            .collect();
+        (reconciler, before, after, nodes)
     }
 
     fn reveal_next_virtual_row(reconciler: &mut Reconciler, root: NodeId) {
@@ -3575,6 +3670,46 @@ mod tests {
             router.focused(),
             Some(next),
             "Down continues inside the list"
+        );
+    }
+
+    #[test]
+    fn a_composite_collection_is_one_tab_stop_and_tab_leaves_it() {
+        let (reconciler, before, after, rows) = laid_out_composite_virtual();
+        assert!(rows.len() >= 2, "the viewport realizes more than one row");
+        let mut router = Router::new();
+        assert!(router.focus(&reconciler, before));
+        assert!(router.handle(&reconciler, &Event::KeyPressed { key: Key::Tab }, 0.1));
+        assert_eq!(
+            router.focused(),
+            Some(rows[0]),
+            "Tab enters the collection at its first item"
+        );
+        assert!(router.handle(&reconciler, &Event::KeyPressed { key: Key::Down }, 0.1));
+        assert_eq!(
+            router.focused(),
+            Some(rows[1]),
+            "arrows still move between collection items"
+        );
+        assert!(router.handle(&reconciler, &Event::KeyPressed { key: Key::Tab }, 0.1));
+        assert_eq!(
+            router.focused(),
+            Some(after),
+            "Tab leaves the collection instead of visiting every item"
+        );
+        assert!(!router.handle(
+            &reconciler,
+            &Event::Modifiers(Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            }),
+            0.1
+        ));
+        assert!(router.handle(&reconciler, &Event::KeyPressed { key: Key::Tab }, 0.1));
+        assert_eq!(
+            router.focused(),
+            Some(rows[1]),
+            "Shift+Tab re-enters at the last focused item"
         );
     }
 

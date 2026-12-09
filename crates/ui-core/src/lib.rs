@@ -168,11 +168,12 @@ extern crate self as ui_core;
 
 pub use ui_macros::{Component, Interactive, Keyed, NodeElement, ParentElement, Slotted, Styled};
 pub use view::{
-    Child, Children, CollectionGeneration, CollectionPosition, Component, ComponentDefinition,
-    ComponentInputs, EventBindings, EventError, EventHandler, EventProps, FocusScope, InitialFocus,
-    LazyViewport, MenuNavigation, Popup, PopupAnchor, PopupDismissReason, Provided, Reactive,
-    RestoreFocus, View, ViewportBuildError, ViewportContent, ViewportExtentState, ViewportSlot,
-    ViewportSnapshot, VirtualConstraints, VirtualGeometry, VirtualViewport,
+    Child, Children, CollectionFocusMode, CollectionGeneration, CollectionPosition, Component,
+    ComponentDefinition, ComponentInputs, EventBindings, EventError, EventHandler, EventProps,
+    FocusScope, InitialFocus, LazyViewport, MenuNavigation, Popup, PopupAnchor, PopupDismissReason,
+    Provided, Reactive, RestoreFocus, View, ViewportBuildError, ViewportContent,
+    ViewportExtentState, ViewportSlot, ViewportSnapshot, VirtualConstraints, VirtualGeometry,
+    VirtualViewport,
 };
 
 pub use tree::attributes::{

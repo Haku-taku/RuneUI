@@ -37,6 +37,7 @@ mod popup;
 pub(crate) struct CollectionSnapshot {
     pub root: NodeId,
     pub generation: crate::CollectionGeneration,
+    pub focus_mode: crate::CollectionFocusMode,
     pub viewport: crate::Size,
     /// Where content coordinate zero sits on the surface.
     pub origin: Point,
@@ -938,6 +939,7 @@ impl Reconciler {
         Some(CollectionSnapshot {
             root,
             generation,
+            focus_mode: lazy.effective().focus_mode(),
             viewport,
             origin,
             declaration: lazy.effective().clone(),

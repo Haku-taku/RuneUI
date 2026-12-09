@@ -26,6 +26,21 @@ enum CollectionStep {
     Spatial(Direction),
 }
 
+/// One sequential stop: an ordinary focusable node or a composite collection.
+enum TabStop {
+    Target(NodeId),
+    Composite(CollectionSnapshot),
+}
+
+impl TabStop {
+    fn target(&self) -> Option<NodeId> {
+        match self {
+            Self::Target(target) => Some(*target),
+            Self::Composite(_) => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct CollectionFocus {
     root: NodeId,
@@ -415,6 +430,7 @@ impl Router {
             self.focused = None;
             self.focus_visible = false;
             self.pending_collection_focus = None;
+            self.last_composite_focus = None;
             self.menu_focus_exit = None;
         }
     }
@@ -428,6 +444,7 @@ impl Router {
             && self.focus_scopes.allows(&scopes, target)
         {
             self.focus_scopes.remember(&scopes, Some(target));
+            self.remember_composite_focus(reconciler);
             return;
         }
         let target = self.focus_scopes.active.last().and_then(|mount| {
@@ -467,6 +484,7 @@ impl Router {
         }
         self.focused = target;
         self.focus_scopes.remember(&scopes, target);
+        self.remember_composite_focus(reconciler);
         if target.is_none() {
             self.focus_visible = false;
         }
@@ -506,7 +524,21 @@ impl Router {
         }
         self.focus_scopes.remember(&scopes, target);
         self.sync_embedded_focus(reconciler);
+        self.remember_composite_focus(reconciler);
         changed
+    }
+
+    /// Remember the focused key of a composite collection for its next entry.
+    fn remember_composite_focus(&mut self, reconciler: &Reconciler) {
+        let Some(focused) = self.focused else {
+            return;
+        };
+        let Some((snapshot, key)) = reconciler.collection_snapshot(focused) else {
+            return;
+        };
+        if snapshot.focus_mode == crate::CollectionFocusMode::Composite {
+            self.last_composite_focus = Some((snapshot.generation, key));
+        }
     }
 
     /// Whether Escape would leave an explicit-entry scope around the focus.
@@ -577,7 +609,18 @@ impl Router {
             })
         });
         let order = document_order(reconciler);
-        let stops: Vec<_> = order
+        // A composite collection is one stop. While focus is inside it, Tab
+        // leaves from the collection's position in document order.
+        let composite = self
+            .focused
+            .and_then(|target| composite_collection(reconciler, target));
+        let current = match &composite {
+            Some(snapshot) => order.iter().position(|id| *id == snapshot.root),
+            None => self
+                .focused
+                .and_then(|target| order.iter().position(|id| *id == target)),
+        };
+        let mut stops: Vec<(usize, TabStop)> = order
             .iter()
             .copied()
             .enumerate()
@@ -586,11 +629,23 @@ impl Router {
                     && self.focus_scopes.allows(&scopes, *target)
                     && self.focus_scopes.entry_allowed(&scopes, *target)
                     && looping.is_none_or(|scope| scope.members.contains(target))
+                    && !is_composite_member(reconciler, *target)
             })
+            .map(|(position, target)| (position, TabStop::Target(target)))
             .collect();
-        let current = self
-            .focused
-            .and_then(|target| order.iter().position(|id| *id == target));
+        for (position, root) in order.iter().copied().enumerate() {
+            let Some(snapshot) = reconciler.collection_snapshot_root(root) else {
+                continue;
+            };
+            if snapshot.focus_mode == crate::CollectionFocusMode::Composite
+                && self.focus_scopes.allows(&scopes, root)
+                && self.focus_scopes.entry_allowed(&scopes, root)
+                && looping.is_none_or(|scope| scope.members.contains(&root))
+            {
+                stops.push((position, TabStop::Composite(snapshot)));
+            }
+        }
+        stops.sort_by_key(|(position, _)| *position);
         let next = if forward {
             stops
                 .iter()
@@ -601,9 +656,11 @@ impl Router {
                 .rev()
                 .find(|(position, _)| current.is_none_or(|current| *position < current))
         };
-        let next_target = next.map(|(_, target)| *target);
-        if let Some(focused) = self.focused
+        let next_target = next.and_then(|(_, stop)| stop.target());
+        if composite.is_none()
+            && let Some(focused) = self.focused
             && let Some((snapshot, key)) = reconciler.collection_snapshot(focused)
+            && snapshot.focus_mode == crate::CollectionFocusMode::Sequence
         {
             let stays =
                 next_target.is_some_and(|target| reconciler.element_within(target, snapshot.root));
@@ -630,7 +687,70 @@ impl Router {
                 .then(|| if forward { stops.first() } else { stops.last() })
                 .flatten()
         });
-        next.is_some_and(|(_, next)| self.request_focus(reconciler, Some(*next), true))
+        let Some((_, stop)) = next else {
+            return false;
+        };
+        match stop {
+            TabStop::Target(target) => self.request_focus(reconciler, Some(*target), true),
+            TabStop::Composite(snapshot) => {
+                self.enter_composite(reconciler, &scopes, snapshot, forward)
+            }
+        }
+    }
+
+    /// Enter a composite collection at its last focused item, then its first.
+    fn enter_composite(
+        &mut self,
+        reconciler: &Reconciler,
+        scopes: &[FocusScopeInfo<'_>],
+        snapshot: &CollectionSnapshot,
+        forward: bool,
+    ) -> bool {
+        let step = if forward {
+            CollectionStep::Next
+        } else {
+            CollectionStep::Previous
+        };
+        if let Some((generation, key)) = &self.last_composite_focus
+            && *generation == snapshot.generation
+        {
+            if let Some(slot) = reconciler.collection_slot(snapshot.root, *key) {
+                if let Some(target) =
+                    self.focusable_within(reconciler, scopes, slot, forward, false)
+                {
+                    return self.request_focus(reconciler, Some(target), true);
+                }
+            } else if snapshot.rect(*key).is_some() {
+                return self.request_collection_key(reconciler, snapshot, *key, step);
+            }
+        }
+        if let Some(target) = document_order(reconciler).into_iter().find(|target| {
+            reconciler.element_within(*target, snapshot.root)
+                && eligible(reconciler, *target, false)
+                && self.focus_scopes.allows(scopes, *target)
+        }) {
+            return self.request_focus(reconciler, Some(target), true);
+        }
+        let Some(first) = snapshot.key(0) else {
+            return false;
+        };
+        let Some(count) = snapshot.position(first).map(|position| position.count) else {
+            return false;
+        };
+        let Some(last_index) = count.checked_sub(1) else {
+            return false;
+        };
+        let Some(key) = (if forward {
+            Some(first)
+        } else {
+            snapshot.key(last_index)
+        }) else {
+            return false;
+        };
+        if snapshot.rect(key).is_none() {
+            return false;
+        }
+        self.request_collection_key(reconciler, snapshot, key, step)
     }
 
     /// Move focus to the nearest stop in a visual direction.
@@ -1005,6 +1125,20 @@ fn scroll_bounds(reconciler: &Reconciler, from: NodeId) -> Option<NodeId> {
         current = node.parent;
     }
     None
+}
+
+/// The composite collection containing `node`, if its nearest collection is one.
+fn composite_collection(reconciler: &Reconciler, node: NodeId) -> Option<CollectionSnapshot> {
+    let (snapshot, _) = reconciler.collection_snapshot(node)?;
+    (snapshot.focus_mode == crate::CollectionFocusMode::Composite).then_some(snapshot)
+}
+
+/// Whether `node` belongs to a composite collection and is not its own tab stop.
+fn is_composite_member(reconciler: &Reconciler, node: NodeId) -> bool {
+    composite_collection(reconciler, node).is_some()
+        || reconciler
+            .collection_snapshot_root(node)
+            .is_some_and(|snapshot| snapshot.focus_mode == crate::CollectionFocusMode::Composite)
 }
 
 fn eligible(reconciler: &Reconciler, target: NodeId, sequential: bool) -> bool {

@@ -16,9 +16,9 @@ pub use event::{EventBindings, EventError, EventHandler, EventProps};
 pub(crate) use event::{EventBuildGuard, EventRuntime};
 pub(crate) mod lazy;
 pub use lazy::{
-    CollectionGeneration, CollectionPosition, LazyViewport, ViewportBuildError, ViewportContent,
-    ViewportExtentState, ViewportSlot, ViewportSnapshot, VirtualConstraints, VirtualGeometry,
-    VirtualViewport,
+    CollectionFocusMode, CollectionGeneration, CollectionPosition, LazyViewport,
+    ViewportBuildError, ViewportContent, ViewportExtentState, ViewportSlot, ViewportSnapshot,
+    VirtualConstraints, VirtualGeometry, VirtualViewport,
 };
 pub(crate) use lazy::{LazyBoundary, LazyContent, LazyDeclaration};
 mod popup;
