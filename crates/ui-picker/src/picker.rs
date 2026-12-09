@@ -1116,8 +1116,12 @@ impl PickerState {
     /// longer exists, so the menu is read through this rather than from the field.
     pub(crate) fn open_crumb_menu(&mut self) -> Option<PathBuf> {
         let menu = self.crumb_menu.clone()?;
-        let alive = self.model.path().ancestors().any(|segment| segment == menu)
-            && self.crumb_has_children(&menu);
+        let on_trail = self.model.path().ancestors().any(|segment| segment == menu);
+        let alive = on_trail
+            && !matches!(
+                self.model.subfolders(&menu),
+                Subfolders::Ready(folders) if folders.is_empty()
+            );
         if !alive {
             self.crumb_menu = None;
         }
@@ -4065,6 +4069,34 @@ mod tests {
         frame_at(&mut state, &mut store, 20.0);
         assert!(state.shortcut(TOGGLE, Modifiers::NONE).is_none());
         assert_eq!(state.model.path(), Path::new("/root/sub"));
+    }
+
+    /// A menu opened on the current folder must wait for its listing instead of reading
+    /// `Loading` as "no subfolders".
+    #[test]
+    fn a_crumb_menu_survives_a_loading_listing() {
+        let answers = Answers(RefCell::new(HashMap::new()));
+        let mut state = PickerState::new(PickerOptions::new(
+            answers,
+            "/root",
+            pack_of,
+            ui_core::Env::root(),
+        ));
+        state.crumb_menu = Some(PathBuf::from("/root"));
+        assert_eq!(
+            state.open_crumb_menu(),
+            Some(PathBuf::from("/root")),
+            "a listing that is still loading must not dismiss its menu"
+        );
+    }
+
+    #[test]
+    fn a_crumb_menu_closes_when_the_ready_folder_has_no_subfolders() {
+        let mut state = state_with("/root", &[]);
+        state.model.poll();
+        state.crumb_menu = Some(PathBuf::from("/root"));
+        assert_eq!(state.open_crumb_menu(), None);
+        assert_eq!(state.crumb_menu, None);
     }
 
     /// A target offers itself only for a drop that would change something, while entering a
