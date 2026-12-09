@@ -259,6 +259,8 @@ pub struct TemplateFrame {
     geometry_pending: bool,
     /// A router fact moved; its readers re-declare and the style pass reruns.
     routing_changed: bool,
+    /// The focus the last build revealed, so a `handle` move still scrolls.
+    revealed_focus: Option<ui_core::NodeId>,
     /// Something in the node model is still travelling.
     animating: bool,
     /// Input is held by a modal above this window.
@@ -327,6 +329,7 @@ impl TemplateFrame {
             input_pending: true,
             geometry_pending: true,
             routing_changed: false,
+            revealed_focus: None,
             animating: false,
             blocked: false,
             native_focused: true,
@@ -2918,7 +2921,11 @@ impl TemplateFrame {
             .into_iter()
             .filter_map(|id| LayoutStore::find_by_id(&self.reconciler, id))
             .chain(self.reconciler.take_focus_requests());
-        self.router.settle_focus(&self.reconciler, targets)
+        let changed = self.router.settle_focus(&self.reconciler, targets);
+        let focused = self.router.focused();
+        let moved = changed || (self.router.focus_visible() && focused != self.revealed_focus);
+        self.revealed_focus = focused;
+        moved
     }
 
     /// The routing facts a frame repaints on; compared before and after an event.
@@ -4481,6 +4488,79 @@ mod tests {
         );
         assert!(frame.handle(&Event::KeyPressed { key: Key::Up }));
         assert_eq!(frame.scrolls[&Id::str("scroller")].offset.y, 0.0);
+    }
+
+    #[test]
+    fn tab_to_a_realized_offscreen_row_scrolls_it_into_view() {
+        use ui_core::layout::{Clip, Overflow};
+        use ui_core::view::{FocusScope, InitialFocus};
+        use ui_core::{Focusability, Sense};
+
+        let mut frame = lane("");
+        let row = |index: usize| {
+            ui_core::div()
+                .node_id(Id::of(("reveal-row", index)))
+                .width(200.0)
+                .height(40.0)
+                .focusability(Focusability::Sequential)
+        };
+        let build = |frame: &mut TemplateFrame, time| {
+            frame.build((200, 100), 1.0, time, 0.0, None, |_| {
+                View::column()
+                    .child(
+                        View::column()
+                            .node_id(Id::str("scroller"))
+                            .width(200.0)
+                            .height(100.0)
+                            .clip(Clip {
+                                x: Overflow::Hidden,
+                                y: Overflow::Scroll,
+                            })
+                            .sense(Sense::SCROLL_OWNED)
+                            .child(
+                                FocusScope::new().initial_focus(InitialFocus::First).child(
+                                    View::column()
+                                        .child(row(0))
+                                        .child(row(1))
+                                        .child(row(2))
+                                        .child(row(3)),
+                                ),
+                            ),
+                    )
+                    .into()
+            });
+        };
+        build(&mut frame, 0.0);
+        assert_eq!(
+            frame.router.focused(),
+            Some(
+                ui_core::layout::engine::LayoutStore::find_by_id(
+                    &frame.reconciler,
+                    Id::of(("reveal-row", 0usize))
+                )
+                .expect("the first row is laid out")
+            )
+        );
+        assert!(frame.handle(&Event::KeyPressed { key: Key::Tab }));
+        build(&mut frame, 0.1);
+        assert_eq!(
+            frame
+                .scrolls
+                .get(&Id::str("scroller"))
+                .map_or(0.0, |state| state.offset.y),
+            0.0,
+            "a row already inside the viewport does not scroll"
+        );
+        assert!(frame.handle(&Event::KeyPressed { key: Key::Tab }));
+        build(&mut frame, 0.2);
+        assert_eq!(
+            frame
+                .scrolls
+                .get(&Id::str("scroller"))
+                .map_or(0.0, |state| state.offset.y),
+            20.0,
+            "a realized row past the viewport edge is revealed"
+        );
     }
 
     #[test]
