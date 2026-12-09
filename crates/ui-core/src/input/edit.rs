@@ -678,11 +678,25 @@ impl Editor {
         }
         let filter = self.filter.as_ref();
         let outcome = match event {
-            Event::Ime(update) => self.update(|editor| editor.apply_ime(update, filter)),
-            Event::Text(text) => self.update(|editor| editor.commit(text, filter)),
+            Event::Ime(update) => {
+                if self.multiline() {
+                    self.update(|editor| editor.apply_ime(update, filter))
+                } else {
+                    let mut update = update.clone();
+                    if let Some(commit) = &mut update.commit {
+                        *commit = self.single_line(commit).into_owned();
+                    }
+                    self.update(|editor| editor.apply_ime(&update, filter))
+                }
+            }
+            Event::Text(text) => {
+                let text = self.single_line(text);
+                self.update(|editor| editor.commit(&text, filter))
+            }
             Event::Paste(crate::input::clipboard::ClipboardContent::Text(text)) => {
+                let text = self.single_line(text);
                 self.update(|editor| {
-                    editor.replace(editor.value.selection.range(), text, None, filter)
+                    editor.replace(editor.value.selection.range(), &text, None, filter)
                 })
             }
             Event::Preedit(preedit) => self.update(|editor| EditOutcome {
@@ -708,6 +722,18 @@ impl Editor {
         };
         self.notify(&outcome);
         Some(outcome)
+    }
+
+    fn single_line<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.multiline() || !(text.contains('\r') || text.contains('\n')) {
+            std::borrow::Cow::Borrowed(text)
+        } else {
+            std::borrow::Cow::Owned(
+                text.chars()
+                    .filter(|character| !matches!(character, '\r' | '\n'))
+                    .collect(),
+            )
+        }
     }
 
     /// Execute model-only actions. Clipboard and visual navigation are host services.
@@ -836,6 +862,43 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_single_line_editor_strips_line_breaks_from_text_paste_and_ime() {
+        let service = Editor::local("ab");
+        service.handle(&Event::Text("c\nd\r\ne".into()), Modifiers::default());
+        assert_eq!(service.with(|editor| editor.value().text.clone()), "abcde");
+
+        service.handle(
+            &Event::Paste(crate::input::clipboard::ClipboardContent::Text(
+                "f\r\ng".into(),
+            )),
+            Modifiers::default(),
+        );
+        assert_eq!(
+            service.with(|editor| editor.value().text.clone()),
+            "abcdefg"
+        );
+
+        service.handle(
+            &Event::Ime(ImeUpdate {
+                commit: Some("h\ni".into()),
+                ..ImeUpdate::default()
+            }),
+            Modifiers::default(),
+        );
+        assert_eq!(
+            service.with(|editor| editor.value().text.clone()),
+            "abcdefghi"
+        );
+
+        service.set_multiline(true);
+        service.handle(&Event::Text("\nj".into()), Modifiers::default());
+        assert_eq!(
+            service.with(|editor| editor.value().text.clone()),
+            "abcdefghi\nj"
+        );
+    }
 
     #[test]
     fn composition_is_provisional_and_only_the_candidate_commit_enters_history() {
