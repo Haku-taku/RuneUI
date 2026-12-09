@@ -11500,6 +11500,45 @@ mod tests {
     }
 
     #[test]
+    fn display_and_edit_text_share_the_same_horizontal_origin() {
+        use ui_core::render::draw::paint_reconciler_into;
+        use ui_core::TextInput;
+
+        let mut lane = lane("");
+        lane.build((400, 200), 1.0, 0.0, 0.0, None, |_| {
+            View::column()
+                .gap(8.0)
+                .child(View::text("Same text").class("inline"))
+                .child(
+                    TextInput::new()
+                        .text_value("Same text")
+                        .class("inline")
+                        .height(22.0),
+                )
+                .into()
+        });
+        let viewport = ui_core::Rect::new(0.0, 0.0, 400.0, 200.0);
+        let mut list = ui_core::render::draw::DrawList::new(viewport);
+        paint_reconciler_into(&mut list, &lane.reconciler, viewport);
+        let mut origins = Vec::new();
+        for text in &list.prims.texts {
+            if text
+                .block
+                .runs
+                .iter()
+                .any(|run| run.text == "Same text")
+            {
+                origins.push(text.origin.x);
+            }
+        }
+        assert_eq!(origins.len(), 2, "both branches painted one run");
+        assert_eq!(
+            origins[0], origins[1],
+            "display and edit must start at the same x"
+        );
+    }
+
+    #[test]
     fn a_wheel_during_a_drag_scrolls_under_the_drag_pointer() {
         let mut lane = lane(
             ".page { width: 120px; height: 80px; margin: 40px; overflow-y: scroll; } \

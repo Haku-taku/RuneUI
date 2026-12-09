@@ -384,7 +384,7 @@
     color: var(--picker-on-accent, #10131a);
 }
 
-.picker-button.primary:hover {
+.picker-button.primary:not(:disabled):hover {
     background-color: var(--picker-accent, #8ab4f8);
     color: var(--picker-on-accent, #10131a);
     opacity: 0.9;
