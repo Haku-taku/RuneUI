@@ -254,6 +254,11 @@ pub struct TemplateFrame {
     signals: SharedSignals,
     surface: SurfaceHost,
     pointer: Option<Point>,
+    /// Where an operating-system drag last reported its pointer.
+    ///
+    /// A drag session does not send pointer motion, so this is the only live position for
+    /// edge scrolling and for a wheel that arrives while the drag holds the pointer.
+    drag_pointer: Option<Point>,
     cursor: CursorIcon,
     /// This frame's canvases, resolved during the build and handed to the presenter.
     canvases: Vec<CanvasFrame>,
@@ -327,6 +332,7 @@ impl TemplateFrame {
             signals,
             surface,
             pointer: None,
+            drag_pointer: None,
             cursor: CursorIcon::Shape(CursorShape::Arrow),
             canvases: Vec::new(),
             input_pending: true,
@@ -887,6 +893,19 @@ impl TemplateFrame {
         if self.blocked {
             return false;
         }
+        if let Event::Dnd(dnd) = event {
+            match dnd {
+                ui_core::DndEvent::Entered { pos, .. }
+                | ui_core::DndEvent::Over { pos }
+                | ui_core::DndEvent::Dropped { pos, .. } => {
+                    self.pointer = Some(*pos);
+                    self.drag_pointer = Some(*pos);
+                }
+                ui_core::DndEvent::Left | ui_core::DndEvent::Finished { .. } => {
+                    self.drag_pointer = None;
+                }
+            }
+        }
         self.validate_editor_selection(now);
         let escape = matches!(
             event,
@@ -965,7 +984,8 @@ impl TemplateFrame {
             if *delta == Point::ZERO {
                 return false;
             }
-            let moved = self.wheel_chain(*pos, *delta, *input, now);
+            let pos = self.drag_pointer.unwrap_or(*pos);
+            let moved = self.wheel_chain(pos, *delta, *input, now);
             if moved {
                 self.geometry_pending = true;
             }
@@ -11477,6 +11497,50 @@ mod tests {
         forbidden_impact.advance(1.1, ui_core::MotionPreference::default());
         assert_eq!(forbidden_impact.visual_offset(), forbidden_impact.offset);
         assert!(!forbidden_impact.is_animating());
+    }
+
+    #[test]
+    fn a_wheel_during_a_drag_scrolls_under_the_drag_pointer() {
+        let mut lane = lane(
+            ".page { width: 120px; height: 80px; margin: 40px; overflow-y: scroll; } \
+             .tail { height: 400px; }",
+        );
+        let scroller = Id::str("drag-scroll");
+        let view = || {
+            View::column()
+                .class("page")
+                .node_id(scroller)
+                .child(View::column().class("tail"))
+                .into()
+        };
+        lane.build((200, 200), 1.0, 0.0, 0.0, None, |_| view());
+        let _ = lane.handle_at(
+            &Event::Dnd(ui_core::DndEvent::Entered {
+                pos: Point::new(60.0, 60.0),
+                types: vec!["text/plain".into()],
+                effects: ui_core::DropEffects::ALL,
+            }),
+            1.0,
+        );
+        let before = lane
+            .scrolls
+            .get(&scroller)
+            .map_or(0.0, |state| state.offset.y);
+        assert!(lane.handle_at(&Event::wheel(Point::new(0.0, 0.0), 40.0), 1.1,));
+        lane.build(
+            (200, 200),
+            1.0,
+            1.2,
+            1.0,
+            Some(Point::new(60.0, 60.0)),
+            |_| view(),
+        );
+        assert!(
+            lane.scrolls
+                .get(&scroller)
+                .is_some_and(|state| state.offset.y > before),
+            "the wheel uses the drag pointer, not a stale pointer position"
+        );
     }
 
     #[test]
